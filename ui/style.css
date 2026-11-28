@@ -795,7 +795,19 @@ h2 {
 .message {
   width:fit-content;
   max-width:88%;
-  margin:8px 0
+  margin:8px 0;
+  content-visibility:auto;
+  contain-intrinsic-size:auto 96px
+}
+
+.load-older-messages {
+  display:block;
+  margin:0 auto 12px;
+  color:var(--muted)
+}
+
+.load-older-messages:hover {
+  color:var(--text)
 }
 
 .message.user {
@@ -919,14 +931,29 @@ h2 {
   color:var(--muted)
 }
 
-.chat-info {
-  border-inline-start: 3px solid var(--accent);
-  padding: 3px 12px;
-  font-size: calc(13px * var(--font-scale,1));
-  overflow-wrap: anywhere;
-}
+.chat-info { overflow-wrap: anywhere; }
 .chat-info-heading { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px; margin: 0; font: inherit; }
 .chat-info-text { margin-top: 4px; white-space: pre-wrap; }
+
+.chat-info, .chat-thinking {
+  color: var(--muted);
+  font-size: calc(12px * var(--font-scale,1));
+  font-weight: 400;
+}
+.chat-thinking summary {
+  cursor: pointer;
+  list-style-position: inside;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-thinking ul {
+  list-style: none;
+  margin: 4px 0 0;
+  padding-inline-start: 1em;
+}
+.chat-thinking li { white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-thinking li + li { margin-top: 4px; }
 
 .activity {
   font-size:calc(11px * var(--font-scale,1));

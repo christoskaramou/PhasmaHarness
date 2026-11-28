@@ -827,6 +827,7 @@ class Agents extends EventEmitter {
   }
 
   sync(controller) {
+    this.controllerSnapshots?.delete(controller);
     if (controller === this.primary) return;
     const profile = controller.agentId === 'main' ? this.primary.data.settings : this.profile(controller.agentId);
     controller.data.settings = { ...this.primary.data.settings, workspace: profile.workspace, mode: profile.mode, access: profile.access,
@@ -901,17 +902,144 @@ class Agents extends EventEmitter {
     this.primary.changed();
   }
 
+  controllerSnapshot(controller, pendingDelegationSources, shared) {
+    const conversationId = this.conversation(controller)?.id || null;
+    const waitingForAgents = controller.data.sessions.filter(session => pendingDelegationSources.has(session.id)).map(session => session.id);
+    const cacheable = controller.requests.size === 0 && controller.background.size === 0 && controller.connectingProviders.size === 0;
+    const stateRevision = controller.stateRevision || 0;
+    const sharedRevision = controller.sharedRevision || 0;
+    const chatRevisionsSize = controller.chatRevisions?.size || 0;
+    const waitingKey = waitingForAgents.join(',');
+    const limitsKey = controller.limits === this.primary.limits ? shared.limitsActiveKey : JSON.stringify(controller.limits.active());
+    const providersKey = controller.providers === this.primary.providers && controller.data.settings.providers === this.primary.data.settings.providers
+      ? shared.providersKey
+      : (controller.data.settings.providers || []).map(p => `${p.id}:${!!p.enabled}:${!!controller.providers?.configured(p.id)}`).join(',');
+    const claudeAccountKey = controller.claude.accountKey?.() || null;
+    const jev = controller.smartRouter.jev;
+    const jevConfigured = !!jev?.configured;
+    const jevKeySaved = !!(jev?.keyStore?.configured ?? jev?.configured);
+    const jevModel = jev?.model || null;
+    const jevHealth = jev?.health || null;
+    const settings = controller.data.settings;
+    const settingsKeys = Object.keys(settings);
+    const sessions = controller.data.sessions;
+    const now = Date.now();
+    const cached = cacheable && this.controllerSnapshots?.get(controller);
+    if (cached &&
+        now - cached.at < 60000 &&
+        cached.stateRevision === stateRevision &&
+        cached.sharedRevision === sharedRevision &&
+        cached.chatRevisionsSize === chatRevisionsSize &&
+        cached.conversationId === conversationId &&
+        cached.waitingKey === waitingKey &&
+        cached.primarySharedScannerId === shared.primarySharedScannerId &&
+        cached.limitsKey === limitsKey &&
+        cached.providersKey === providersKey &&
+        cached.busy === controller.busy &&
+        cached.connection === controller.connection &&
+        cached.error === controller.error &&
+        cached.routing === controller.routing &&
+        cached.account === controller.account &&
+        cached.codex === controller.codex &&
+        cached.cliUpdates === controller.cliUpdates &&
+        cached.models === controller.models &&
+        cached.chatgptLoginPending === controller.chatgptLoginPending &&
+        cached.claudeStatus === controller.claude.status &&
+        cached.claudeLoggedIn === !!controller.claude.status?.loggedIn &&
+        cached.claudeModels === controller.claude.models &&
+        cached.claudeAccountKey === claudeAccountKey &&
+        cached.cursorStatus === controller.cursor.status &&
+        cached.cursorLoggedIn === !!controller.cursor.status?.loggedIn &&
+        cached.cursorModels === controller.cursor.models &&
+        cached.jevConfigured === jevConfigured &&
+        cached.jevKeySaved === jevKeySaved &&
+        cached.jevModel === jevModel &&
+        cached.jevHealth === jevHealth &&
+        cached.hubMode === (controller.data.hubMode || null) &&
+        cached.providerQuotas === controller.data.providerQuotas &&
+        cached.agentSessionId === controller.data.agentSessionId &&
+        cached.settings === settings &&
+        cached.settingsKeys.length === settingsKeys.length &&
+        cached.settingsKeys.every((k, j) => k === settingsKeys[j] && settings[k] === cached.settingsVals[j]) &&
+        cached.nativeRefs.length === controller.nativeCLIs.size &&
+        cached.nativeRefs.every(([id, b, status, loggedIn, models]) => {
+          const cur = controller.nativeCLIs.get(id);
+          return cur === b && cur.status === status && !!cur.status?.loggedIn === loggedIn && cur.models === models;
+        }) &&
+        cached.sessionMarks.length === sessions.length &&
+        cached.sessionMarks.every((m, i) => {
+          const s = sessions[i];
+          if (s !== m.s || (s.items?.length || 0) !== m.len || (s.queue?.length || 0) !== m.qLen ||
+              (s.tasks?.length || 0) !== m.tLen || (s.routes?.length || 0) !== m.rLen ||
+              (s.delegationQueue?.length || 0) !== m.dqLen) return false;
+          const keys = Object.keys(s);
+          return keys.length === m.keys.length && keys.every((k, j) => k === m.keys[j] && s[k] === m.vals[j]);
+        })) {
+      return cached.value;
+    }
+    const value = {
+      ...controller.snapshot(),
+      conversationId,
+      waitingForAgents,
+      stateRevision,
+      sharedRevision,
+      chatRevisions: Object.fromEntries(controller.chatRevisions || []),
+    };
+    if (cacheable) {
+      (this.controllerSnapshots ||= new WeakMap()).set(controller, {
+        at: now,
+        stateRevision, sharedRevision, chatRevisionsSize, conversationId, waitingKey,
+        primarySharedScannerId: shared.primarySharedScannerId, limitsKey, providersKey,
+        busy: controller.busy, connection: controller.connection, error: controller.error,
+        routing: controller.routing, account: controller.account, codex: controller.codex,
+        cliUpdates: controller.cliUpdates, models: controller.models, chatgptLoginPending: controller.chatgptLoginPending,
+        claudeStatus: controller.claude.status, claudeLoggedIn: !!controller.claude.status?.loggedIn,
+        claudeModels: controller.claude.models, claudeAccountKey,
+        cursorStatus: controller.cursor.status, cursorLoggedIn: !!controller.cursor.status?.loggedIn,
+        cursorModels: controller.cursor.models,
+        jevConfigured, jevKeySaved, jevModel, jevHealth,
+        hubMode: controller.data.hubMode || null, providerQuotas: controller.data.providerQuotas,
+        agentSessionId: controller.data.agentSessionId,
+        settings, settingsKeys, settingsVals: settingsKeys.map(k => settings[k]),
+        nativeRefs: [...controller.nativeCLIs].map(([id, b]) => [id, b, b.status, !!b.status?.loggedIn, b.models]),
+        sessionMarks: sessions.map(s => {
+          const keys = Object.keys(s);
+          return {
+            s, len: s.items?.length || 0, qLen: s.queue?.length || 0, tLen: s.tasks?.length || 0,
+            rLen: s.routes?.length || 0, dqLen: s.delegationQueue?.length || 0,
+            keys, vals: keys.map(k => s[k]),
+          };
+        }),
+        value,
+      });
+    } else {
+      this.controllerSnapshots?.delete(controller);
+    }
+    return value;
+  }
+
   snapshot() {
-    const snapshot = controller => ({ ...controller.snapshot(), conversationId: this.conversation(controller)?.id || null,
-      waitingForAgents: controller.data.sessions.filter(session => this.pendingDelegations(session.id)).map(session => session.id),
-      stateRevision: controller.stateRevision || 0, sharedRevision: controller.sharedRevision || 0,
-      chatRevisions: Object.fromEntries(controller.chatRevisions || []) });
+    const all = this.allControllers();
+    const pendingDelegationSources = new Set();
+    for (const controller of all) for (const session of controller.data.sessions) {
+      if (session.delegation && session.delegation.source && (session.delegation.owner || session.delegation.source) === session.delegation.source && !session.delegation.delivered)
+        pendingDelegationSources.add(session.delegation.source);
+      for (const job of session.delegationQueue || []) {
+        if (job.source && (job.owner || job.source) === job.source && !job.delivered) pendingDelegationSources.add(job.source);
+      }
+    }
+    const shared = {
+      limitsActiveKey: JSON.stringify(this.primary.limits.active()),
+      providersKey: (this.primary.data.settings.providers || []).map(p => `${p.id}:${!!p.enabled}:${!!this.primary.providers?.configured(p.id)}`).join(','),
+      primarySharedScannerId: this.primary.sharedChatScanner()?.id || null,
+    };
+    const snapshot = controller => this.controllerSnapshot(controller, pendingDelegationSources, shared);
     const jobBudgets = this.budgets.snapshot();
-    const sessions = this.allControllers().flatMap(controller => controller.data.sessions.map(session => ({ ...session, agentId: controller.agentId })));
-    const assignments = this.allControllers().flatMap(controller => controller.data.sessions.flatMap(session =>
+    const sessions = all.flatMap(controller => controller.data.sessions.map(session => ({ ...session, agentId: controller.agentId })));
+    const assignments = all.flatMap(controller => controller.data.sessions.flatMap(session =>
       [session.delegation, ...(session.delegationQueue || [])].filter(Boolean).map(job => ({ session, job, agentId: controller.agentId,
         needsInput: controller.busy === session.id && controller.requests.size > 0,
-        waiting: controller.busy !== session.id && this.pendingDelegations(session.id) }))));
+        waiting: controller.busy !== session.id && pendingDelegationSources.has(session.id) }))));
     const names = { main: this.hubName(), ...Object.fromEntries(this.primary.data.agents.map(agent => [agent.id, agent.name])) };
     const jobVerification = Object.fromEntries(assignments.map(({ session, job }) => [job.id,
       reports.verification((session.tasks || []).findLast(task => task.assignmentId === job.id), job)]));

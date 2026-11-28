@@ -5,7 +5,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { spawn, spawnSync, ChildProcess } = require('node:child_process');
+const { execFile, spawn, spawnSync, ChildProcess } = require('node:child_process');
 const { EventEmitter } = require('node:events');
 
 const TAG = 'PHASMA_HARNESS_CHECK';
@@ -30,6 +30,7 @@ const scan = { // replaceable in tests
     child.once('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
   }),
   taskkill: args => spawn('taskkill.exe', args, { windowsHide: true, stdio: 'ignore' }),
+  taskkillAsync: args => new Promise(resolve => execFile('taskkill.exe', args, { windowsHide: true, timeout: 15000 }, error => resolve({ error, status: error ? 1 : 0 }))),
   taskkillSync: args => spawnSync('taskkill.exe', args, { windowsHide: true, timeout: 15000, stdio: 'ignore' }),
   procTable,
 };
@@ -134,9 +135,24 @@ function leftovers({ id, pid, spawnedAt, known = new Map() }) {
   return table.filter(row => alive(known.get(row.pid), row)).map(row => row.pid);
 }
 
+async function leftoversAsync({ id, pid, spawnedAt, known = new Map() }) {
+  if (process.platform !== 'win32') return linuxTagged(id);
+  if (!pid) throw new Error('Check process was never recorded.');
+  if (!known.has(pid)) known.set(pid, { startedMs: spawnedAt, exact: false });
+  const table = await windowsTableAsync();
+  linkDescendants(table, known, Date.now());
+  return table.filter(row => alive(known.get(row.pid), row)).map(row => row.pid);
+}
+
 function kill(pid) {
   if (process.platform === 'win32') spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 15000 });
   else try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+}
+
+function killAsync(pid) {
+  if (process.platform === 'win32') return scan.taskkillAsync(['/PID', String(pid), '/T', '/F']);
+  try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+  return Promise.resolve();
 }
 
 const sleep = ms => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
@@ -151,6 +167,18 @@ function stopLeftovers(owner) {
     for (const pid of found) kill(pid);
     sleep(100);
     try { found = leftovers(owner); } catch { return { stopped, remaining: [owner.pid || -1] }; }
+  }
+  return { stopped, remaining: found };
+}
+
+async function stopLeftoversAsync(owner) {
+  let found;
+  try { found = await leftoversAsync(owner); } catch { return { stopped: 0, remaining: [owner.pid || -1] }; }
+  const stopped = found.length;
+  for (let deadline = Date.now() + 5000; found.length && Date.now() < deadline;) {
+    await Promise.all(found.map(pid => killAsync(pid)));
+    await new Promise(resolve => setTimeout(resolve, 100));
+    try { found = await leftoversAsync(owner); } catch { return { stopped, remaining: [owner.pid || -1] }; }
   }
   return { stopped, remaining: found };
 }
@@ -179,7 +207,16 @@ class Watch {
       }
     });
   }
-  stop() { if (this.child?.pid) spawnSync('taskkill.exe', ['/PID', String(this.child.pid), '/T', '/F'], { windowsHide: true, timeout: 15000 }); }
+  stop() {
+    const child = this.child;
+    if (!child) return;
+    child.stdout?.destroy();
+    if (child.pid && child.exitCode == null && child.signalCode == null) {
+      scan.taskkillAsync(['/PID', String(child.pid), '/T', '/F']).then(res => {
+        if (res?.error) try { child.kill(); } catch { /* already gone */ }
+      });
+    }
+  }
 }
 
 // Worker processes this app run started (Codex app-servers, Claude and Cursor CLIs, local checks), recorded with their
@@ -513,6 +550,6 @@ function cleanPowerShellModulePath(env = process.env) {
     delete env.PSModulePath;
 }
 
-module.exports = { cleanPowerShellModulePath, TAG, OWNER, Watch, leftovers, stopLeftovers, linkDescendants, parseRows, windowsTable, scan,
+module.exports = { cleanPowerShellModulePath, TAG, OWNER, Watch, leftovers, leftoversAsync, stopLeftovers, stopLeftoversAsync, linkDescendants, parseRows, windowsTable, scan,
   spawnOwned, stopTree, stopStartedSince, snapshotOwned, settleOwned, stopOwned, startJobs, stopJobs, stopFileHolders, stopRecord, sweepRecord,
   cleanup, owned };

@@ -3530,6 +3530,47 @@ test('direct user follow-ups run before queued coordination messages', async t =
   complete(primary, source); complete(worker, chat);
 });
 
+test('queued internal agentReply reports do not block user messages or live queue delivery', async t => {
+  const { agents, primary } = await setup(t);
+  const source = agents.conversation(primary, true);
+  await start(primary, source);
+  source.queue = Array.from({ length: 10 }, (_, i) => ({
+    id: `agent-result-${i}`, text: `Result ${i}`, images: [], mode: 'terra-light', task: 'off', agentReply: true,
+  }));
+  const first = await primary.send({ id: source.id, text: 'run the new maps', mode: 'terra-light', task: 'off' });
+  assert.deepEqual(first, { queued: true });
+  for (let i = 1; i < 10; i++) {
+    await primary.send({ id: source.id, text: `follow-up ${i}`, mode: 'terra-light', task: 'off' });
+  }
+  await assert.rejects(
+    primary.send({ id: source.id, text: 'eleventh user message', mode: 'terra-light', task: 'off' }),
+    /The queue is full \(10 messages\)\./,
+  );
+  // flushLiveQueue must skip leading agentReply items to reach a triaged user message.
+  const sentLive = [];
+  const origQueuedMessage = primary.queuedMessage.bind(primary);
+  primary.liveInput = {};
+  primary.liveInputCaps = { liveQueue: true };
+  primary.liveInputMode = 'terra-light';
+  const triagedUser = source.queue.find(m => !m.agentReply);
+  triagedUser.triaged = true;
+  primary.queuedMessage = async (sid, mid, action) => { sentLive.push({ sid, mid, action }); };
+  primary.flushLiveQueue(source);
+  assert.deepEqual(sentLive, [{ sid: source.id, mid: triagedUser.id, action: 'live' }]);
+  primary.queuedMessage = origQueuedMessage;
+  primary.liveInput = null;
+  delete triagedUser.triaged;
+  // When the turn completes, the user message runs before the 10 queued agentReply reports.
+  const turn = source.turnId;
+  complete(primary, source);
+  await until(() => !!source.turnId && source.turnId !== turn);
+  assert.match(source.items.filter(item => item.type === 'userMessage').at(-1).content[0].text, /run the new maps/);
+  assert.equal(source.queue.filter(m => m.agentReply).length, 10);
+  assert.equal(source.queue.filter(m => !m.agentReply).length, 9);
+  source.queuePaused = true;
+  complete(primary, source);
+});
+
 test('five Full-access workers in the same workspace start independently and Stop targets one agent', async t => {
   const { agents, primary, add } = await setup(t);
   const workers = [primary];

@@ -110,6 +110,36 @@ var HarnessAgentState = (() => {
   }
 
   const BUDGETS = 'jobBudgets'; // trimFleet's record of the budgets a receiver holds
+  /** @param {any} a @param {any} b */
+  function samePlainJson(a, b) {
+    if (a === b) return typeof a !== 'object' || a === null;
+    if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') {
+      return typeof a === 'number' && typeof b === 'number' && Number.isNaN(a) && Number.isNaN(b);
+    }
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+      for (let i = 0; i < a.length; i++) if (!samePlainJson(a[i], b[i])) return false;
+      return true;
+    }
+    if (Object.getPrototypeOf(a) !== Object.prototype || Object.getPrototypeOf(b) !== Object.prototype) return false;
+    const keysA = Object.keys(a), keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    for (let i = 0; i < keysA.length; i++) {
+      const k = keysA[i];
+      if (k !== keysB[i] || !samePlainJson(a[k], b[k])) return false;
+    }
+    return true;
+  }
+  /** @param {any} value @returns {any} */
+  function clonePlainJson(value) {
+    if (value === null || typeof value !== 'object') return value;
+    if (Array.isArray(value)) return value.map(clonePlainJson);
+    if (Object.getPrototypeOf(value) !== Object.prototype) return null;
+    /** @type {Record<string, any>} */
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = clonePlainJson(v);
+    return out;
+  }
   // The desktop window gets a bot's chats only when they changed since it last got them, and everything when full is set;
   // the Main Bot's chats are not repeated at the top level. A chat changed when its revision moved (the bot's
   // sharedRevision, or its own chatRevisions entry for a change confined to it) or its message count or status changed,
@@ -123,16 +153,25 @@ var HarnessAgentState = (() => {
     // Job budgets: only those that changed since this receiver last got them (jobBudgetsDelta, merged by keepSessions).
     // All 1,522 of the user's went with every update: 0.56 MB, about 2.6 ms to send and read (2026-11-14).
     if (state.jobBudgets) {
-      const previous = sent.get(BUDGETS), texts = new Map(), changed = /** @type {Record<string, any>} */ ({});
+      const previous = sent.get(BUDGETS), entries = new Map(), changed = /** @type {Record<string, any>} */ ({});
       for (const [id, budget] of Object.entries(state.jobBudgets)) {
-        const text = JSON.stringify(budget);
-        texts.set(id, text);
-        if (full || !previous || previous.get(id) !== text) changed[id] = budget;
+        const prev = previous?.get(id);
+        if (!full && prev && prev.value !== null && samePlainJson(prev.value, budget)) {
+          entries.set(id, prev);
+          continue;
+        }
+        const json = JSON.stringify(budget);
+        if (!full && prev && prev.json === json) {
+          entries.set(id, prev);
+          continue;
+        }
+        entries.set(id, { value: clonePlainJson(budget), json });
+        changed[id] = budget;
       }
-      sent.set(BUDGETS, texts);
+      sent.set(BUDGETS, entries);
       if (!full && previous) {
         trimmed.jobBudgets = changed; trimmed.jobBudgetsDelta = true;
-        const removed = [...previous.keys()].filter(id => !texts.has(id));
+        const removed = [...previous.keys()].filter(id => !entries.has(id));
         if (removed.length) trimmed.jobBudgetsRemoved = removed;
       }
     }
@@ -148,7 +187,7 @@ var HarnessAgentState = (() => {
           const own = context.chatRevisions?.[chat.id] || 0;
           const mark = `${chat.items?.length ?? 0}:${chat.status}:${Math.max(shared, own)}`;
           const before = previous?.get(chat.id);
-          if (!all && before?.mark === mark) { records.set(chat.id, before); continue; }
+          if (!all && before?.mark === mark && !before.replyTouched) { records.set(chat.id, before); continue; }
           // A full state (the first, a reload, the 10-minute repair) records nothing more, so it never encodes every chat.
           const confined = !exact && before?.shared === shared && before.own !== own && before.status === chat.status;
           const sentChat = full || !previous ? { chat, record: { mark } } : chatDelta(chat, before, { mark, shared, own, status: chat.status }, confined);
@@ -184,33 +223,140 @@ var HarnessAgentState = (() => {
       next.push(text);
       if (index >= texts.length || text !== texts[index]) changed.push(index);
     }
-    return { texts: next, changed };
+    return { texts: next, changed, from };
   }
   /** @param {any} chat @param {any} before @param {any} record @param {boolean} confined */
   function chatDelta(chat, before, record, confined) {
-    const items = chat.items || [], ids = items.map((/** @type {any} */ item) => item?.id);
+    const items = chat.items || [];
     const listed = (/** @type {string} */ name) => Array.isArray(chat[name]);
     const fields = new Map(Object.entries(chat)
       .filter(([name, value]) => name !== 'items' && !(LISTS.includes(name) && Array.isArray(value)) && value !== undefined)
       .map(([name, value]) => [name, JSON.stringify(value)]));
-    const usable = !!before?.texts && ids.every((/** @type {any} */ id) => typeof id === 'string') && new Set(ids).size === ids.length &&
-      items.length >= before.ids.length && before.ids.every((/** @type {string} */ id, /** @type {number} */ index) => ids[index] === id) &&
+    const rt = before?.replyTouched;
+    const prefixMatch = !!before?.texts && !rt?.whole && items.length >= before.ids.length &&
+      before.ids.every((/** @type {string} */ id, /** @type {number} */ index) => items[index]?.id === id);
+    const ids = prefixMatch && items.length === before.ids.length ? before.ids : items.map((/** @type {any} */ item) => item?.id);
+    let allUniqueStrings = true;
+    /** @type {Set<string>|null} */
+    let idSet = null;
+    if (prefixMatch && before.idSet) {
+      if (items.length === before.ids.length) {
+        idSet = before.idSet;
+      } else {
+        const added = new Set();
+        for (let i = before.ids.length; i < items.length; i++) {
+          const id = ids[i];
+          if (typeof id !== 'string' || before.idSet.has(id) || added.has(id)) { allUniqueStrings = false; break; }
+          added.add(id);
+        }
+        if (allUniqueStrings) {
+          idSet = new Set(before.idSet);
+          for (const id of added) idSet.add(id);
+        }
+      }
+    } else {
+      const set = new Set();
+      for (let i = 0; i < ids.length; i++) {
+        const id = ids[i];
+        if (typeof id !== 'string' || set.has(id)) { allUniqueStrings = false; break; }
+        set.add(id);
+      }
+      if (allUniqueStrings) idSet = set;
+    }
+    const replyIdsMatch = !rt?.addedIds?.length ||
+      (items.length >= before.ids.length + rt.addedIds.length &&
+        rt.addedIds.every((/** @type {string} */ id, /** @type {number} */ k) => ids[before.ids.length + k] === id));
+    const usable = prefixMatch && allUniqueStrings && replyIdsMatch &&
       LISTS.every(name => !listed(name) || (before.lists[name] && chat[name].length >= before.lists[name].length));
     const itemTexts = compareList(items, usable ? before.texts : [], usable && confined);
-    /** @type {Record<string, {texts: string[], changed: number[]}>} */
+    /** @type {Record<string, {texts: string[], changed: number[], from: number}>} */
     const lists = Object.fromEntries(LISTS.filter(listed).map(name => [name, compareList(chat[name], usable ? before.lists[name] : [], usable && confined)]));
-    const next = { ...record, ids, texts: itemTexts.texts, fields,
+    if (usable && rt) {
+      if (rt.itemIds?.size) {
+        const changedSet = new Set(itemTexts.changed);
+        for (let i = 0; i < items.length; i++) {
+          if (!rt.itemIds.has(items[i].id) || changedSet.has(i)) continue;
+          changedSet.add(i);
+          if (i < itemTexts.from) itemTexts.texts[i] = JSON.stringify(items[i]) ?? 'null';
+          itemTexts.changed.push(i);
+        }
+        itemTexts.changed.sort((a, b) => a - b);
+      }
+      if (rt.lists?.size) {
+        for (const [name, touched] of rt.lists) {
+          const list = lists[name];
+          if (!list) continue;
+          const changedSet = new Set(list.changed);
+          for (const idx of touched.indices) {
+            if (idx >= chat[name].length || changedSet.has(idx)) continue;
+            changedSet.add(idx);
+            if (idx < list.from) list.texts[idx] = JSON.stringify(chat[name][idx]) ?? 'null';
+            list.changed.push(idx);
+          }
+          list.changed.sort((a, b) => a - b);
+        }
+      }
+    }
+    const next = { ...record, ids, idSet, texts: itemTexts.texts, fields,
       lists: Object.fromEntries(Object.entries(lists).map(([name, list]) => [name, list.texts])) };
     if (!usable) return { chat, record: next };
     /** @type {any} */
     const delta = { id: chat.id, items: itemTexts.changed.map(index => items[index]), itemsFrom: before.ids.length, itemCount: items.length };
-    for (const [name, text] of fields) if (before.fields.get(name) !== text) delta[name] = chat[name];
+    if (rt?.addedIds?.length) delta.replyAddedIds = rt.addedIds;
+    for (const [name, text] of fields) if (before.fields.get(name) !== text || rt?.fields?.has(name)) delta[name] = chat[name];
     const removed = [...before.fields.keys(), ...Object.keys(before.lists)].filter(name => !fields.has(name) && !lists[name]);
+    const removedSet = new Set(removed);
+    if (rt?.fields) for (const name of rt.fields) if (!fields.has(name) && !lists[name] && !removedSet.has(name)) { removedSet.add(name); removed.push(name); }
+    if (rt?.lists) for (const name of rt.lists.keys()) if (!fields.has(name) && !lists[name] && !removedSet.has(name)) { removedSet.add(name); removed.push(name); }
     if (removed.length) delta.removedFields = removed;
-    const changedLists = Object.entries(lists).filter(([name, list]) => list.changed.length || chat[name].length !== before.lists[name].length);
-    if (changedLists.length) delta.listChanges = Object.fromEntries(changedLists.map(([name, list]) =>
-      [name, { from: before.lists[name].length, length: chat[name].length, entries: list.changed.map(index => [index, chat[name][index]]) }]));
+    const changedLists = Object.entries(lists).filter(([name, list]) => {
+      const touched = rt?.lists?.get(name);
+      return list.changed.length || chat[name].length !== before.lists[name].length || (touched && touched.maxLength !== chat[name].length);
+    });
+    if (changedLists.length) delta.listChanges = Object.fromEntries(changedLists.map(([name, list]) => {
+      const touched = rt?.lists?.get(name);
+      return [name, {
+        from: before.lists[name].length, length: chat[name].length,
+        entries: list.changed.map(index => [index, chat[name][index]]),
+        ...(touched && touched.maxLength > before.lists[name].length ? { replyMaxLength: touched.maxLength } : {}),
+      }];
+    }));
     return { chat: delta, record: next };
+  }
+
+  /** @param {any} prev @param {any} sentChat @param {any} before @param {any} record */
+  function mergeReplyTouched(prev, sentChat, before, record) {
+    if (prev?.whole || !sentChat || sentChat.itemsFrom === undefined) return { whole: true };
+    const addedIds = record.ids.slice(before.ids.length);
+    if (prev?.addedIds?.length) {
+      if (addedIds.length < prev.addedIds.length || prev.addedIds.some((/** @type {string} */ id, /** @type {number} */ i) => addedIds[i] !== id)) {
+        return { whole: true };
+      }
+    }
+    const itemIds = new Set(prev?.itemIds);
+    for (const item of sentChat.items || []) itemIds.add(item.id);
+    const fields = new Set(prev?.fields);
+    for (const name of Object.keys(sentChat)) {
+      if (!['id', 'items', 'itemsFrom', 'itemCount', 'removedFields', 'listChanges', 'replyAddedIds'].includes(name)) {
+        // If a reply replaced a list field with a non-array value (or vice versa), resend whole on next push.
+        if (LISTS.includes(name)) return { whole: true };
+        fields.add(name);
+      }
+    }
+    for (const name of sentChat.removedFields || []) {
+      // If a reply removed a list field (e.g., routes/tasks), resend whole on next push so a restored list converges.
+      if (LISTS.includes(name)) return { whole: true };
+      fields.add(name);
+    }
+    const lists = new Map();
+    if (prev?.lists) for (const [name, info] of prev.lists) lists.set(name, { indices: new Set(info.indices), maxLength: info.maxLength });
+    for (const [name, change] of Object.entries(sentChat.listChanges || {})) {
+      let info = lists.get(name);
+      if (!info) { info = { indices: new Set(), maxLength: change.length }; lists.set(name, info); }
+      else info.maxLength = Math.max(info.maxLength, change.length);
+      for (const [idx] of change.entries) info.indices.add(idx);
+    }
+    return { whole: false, addedIds, itemIds, fields, lists };
   }
 
   // What one receiver (the desktop window, or one browser connection) has been sent.
@@ -218,8 +364,9 @@ var HarnessAgentState = (() => {
   // FULL_STATE_MS, which repairs a chat whose edit did not move its bot's revision. That was every 5 s for the window:
   // 64 MB and a 0.2 s freeze each time on the user's 16 bots (2026-11-10). At 60 s it cost a phone about 1 MB a minute
   // (2026-10-26).
-  // reply(): a command's answer. The same trimming, but not recorded as sent, because a page may never apply a reply;
-  // the chats it carried go whole on their next push. stateBase names the push it builds on (acceptState). A full state as every reply was 64 MB per bot switch or send.
+  // reply(): a command's answer. The same trimming, but not recorded as sent; instead, the fields and items it carried
+  // are tracked on the sent record so the next push sends a delta covering both a page that applied it and one that dropped it.
+  // stateBase names the push it builds on (acceptState). A full state as every reply was 64 MB per bot switch or send.
   // Numbers start at the clock and are shared by every stream, so a reply from before a reconnect or a restart never
   // matches a later push.
   const FULL_STATE_MS = 10 * 60000;
@@ -238,16 +385,21 @@ var HarnessAgentState = (() => {
       // A reply compares every message: what it answers (an Undo, say) can touch any of them.
       reply(state) {
         const copy = new Map(sent), trimmed = trimFleet(state, copy, false, true);
-        // A page that applies the reply no longer holds what the next push's chatDelta builds on (a send's reply adds its
-        // message and pendingMessage, which the turn then clears), so a chat the reply carried goes whole on its next change.
-        // ponytail: one whole send per command that changes a chat (4.8 MB on the largest, at human pace); to cut it,
-        // resend only the messages and fields the reply carried.
+        const sentByChat = new Map();
+        for (const group of ['agentStates', 'executionStates']) {
+          for (const [id, ctx] of Object.entries(trimmed[group] || {})) {
+            if (ctx.sessions) sentByChat.set(group + ':' + id, new Map(ctx.sessions.map((/** @type {any} */ c) => [c.id, c])));
+          }
+        }
         for (const [key, records] of copy) {
-          const live = sent.get(key);
+          if (key === BUDGETS) continue;
+          const live = sent.get(key), sentChats = sentByChat.get(key);
           let marked = null;
           for (const [chatId, record] of records) {
             const before = live?.get(chatId);
-            if (before?.texts && before !== record) (marked ||= new Map(live)).set(chatId, { mark: before.mark });
+            if (!before?.texts || before === record) continue;
+            const replyTouched = mergeReplyTouched(before.replyTouched, sentChats?.get(chatId), before, record);
+            (marked ||= new Map(live)).set(chatId, { ...before, replyTouched });
           }
           if (marked) sent.set(key, marked);
         }
@@ -313,7 +465,14 @@ var HarnessAgentState = (() => {
   // A chatDelta onto the copy this window holds; null when that copy does not match what the delta was built on.
   /** @param {any} old @param {any} delta */
   function mergeChat(old, delta) {
-    if (!old?.items || old.items.length !== delta.itemsFrom) return null;
+    if (!old?.items) return null;
+    const replyIds = Array.isArray(delta.replyAddedIds) ? delta.replyAddedIds : null;
+    if (old.items.length !== delta.itemsFrom) {
+      if (!replyIds || old.items.length < delta.itemsFrom || old.items.length > delta.itemsFrom + replyIds.length) return null;
+      for (let i = delta.itemsFrom; i < old.items.length; i++) {
+        if (old.items[i]?.id !== replyIds[i - delta.itemsFrom]) return null;
+      }
+    }
     const at = new Map(old.items.map((/** @type {any} */ item, /** @type {number} */ position) => [item.id, position]));
     const items = old.items.slice();
     for (const item of delta.items) {
@@ -322,11 +481,12 @@ var HarnessAgentState = (() => {
       else items[position] = item;
     }
     if (items.length !== delta.itemCount) return null;
-    const { itemsFrom, itemCount, removedFields, listChanges, items: sentItems, ...fields } = delta;
+    const { itemsFrom, itemCount, removedFields, listChanges, items: sentItems, replyAddedIds, ...fields } = delta;
     const chat = { ...old, ...fields, items };
     for (const name of removedFields || []) delete chat[name];
     for (const [name, change] of Object.entries(listChanges || {})) {
-      if (!Array.isArray(old[name]) || old[name].length !== change.from) return null;
+      const maxFrom = change.replyMaxLength ? Math.max(change.from, change.replyMaxLength) : change.from;
+      if (!Array.isArray(old[name]) || old[name].length < change.from || old[name].length > maxFrom) return null;
       const list = old[name].slice(0, change.length);
       for (const [position, value] of change.entries) list[position] = value;
       if (list.length !== change.length) return null;

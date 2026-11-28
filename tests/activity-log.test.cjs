@@ -127,3 +127,82 @@ test('a save with nothing new skips the file checks once the log exists, and a d
   log.capture(controller);
   assert.match(read(), /^Activity log for Builder\..*\n.*You:\n {4}next message\n$/);
 });
+
+test('unchanged sessions skip findLastIndex and cached file sizes skip statSync/existsSync until rotation', async t => {
+  const { log, controller, session, read } = fixture(t, { maxBytes: 1200 });
+  log.capture(controller);
+  const file = log.file('bot1', 'Builder');
+
+  let findCalls = 0, statCalls = 0, existsCalls = 0;
+  const origFindLastIndex = session.items.findLastIndex.bind(session.items);
+  session.items.findLastIndex = (...args) => { findCalls++; return origFindLastIndex(...args); };
+  const realStat = fs.statSync, realExists = fs.existsSync;
+  t.mock.method(fs, 'statSync', (...args) => { if (args[0] === file) statCalls++; return realStat(...args); });
+  t.mock.method(fs, 'existsSync', (...args) => { if (args[0] === file) existsCalls++; return realExists(...args); });
+
+  // Unchanged save: fast path skips findLastIndex, statSync, and existsSync.
+  log.capture(controller);
+  assert.equal(findCalls, 0);
+  assert.equal(statCalls, 0);
+  assert.equal(existsCalls, 0);
+
+  // Appending a new message skips statSync/existsSync by using the cached size.
+  session.items.push({ id: 'u2', type: 'userMessage', content: [{ type: 'text', text: 'second' }] });
+  log.capture(controller);
+  assert.equal(findCalls, 1);
+  assert.equal(statCalls, 0);
+  assert.equal(existsCalls, 0);
+  assert.match(read(), /second/);
+
+  // Streaming/pending item: lastId stays behind the end until it settles.
+  session.items.push({ id: 'a2', type: 'agentMessage', phase: 'final_answer', text: 'partial', pending: true });
+  log.capture(controller);
+  assert.doesNotMatch(read(), /partial/);
+  session.items.at(-1).pending = false;
+  session.items.at(-1).text = 'settled';
+  log.capture(controller);
+  assert.match(read(), /settled/);
+
+  // Queue replacement with the same length (1 -> 1) and task state changes are still detected.
+  session.queue.push({ id: 'q1', text: 'first queued' });
+  session.tasks.push({ id: 't1', state: 'running', summary: 'running' });
+  log.capture(controller);
+  session.queue.splice(0, 1, { id: 'q2', text: 'replaced queued' });
+  session.tasks[0].state = 'passed';
+  session.tasks[0].summary = 'passed now';
+  log.capture(controller);
+  assert.match(read(), /Queued:\n {4}replaced queued/);
+  assert.match(read(), /Task passed:\n {4}passed now/);
+
+  // Exceeding maxBytes triggers rotation from the cached size and restarts with a header.
+  session.items.push({ id: 'u3', type: 'userMessage', content: [{ type: 'text', text: 'rotate ' + 'x'.repeat(1200) }] });
+  log.capture(controller);
+  assert.equal(realExists(file.replace(/\.log$/, '.1.log')), true);
+  assert.match(read(), /^Activity log for Builder\.[\s\S]*rotate /);
+
+  // Replacing items with a same-length list triggers cleared/replaced detection.
+  const prevLen = session.items.length;
+  session.items = Array.from({ length: prevLen }, (_, idx) => ({ id: `x-${idx}`, type: 'userMessage', content: [{ type: 'text', text: 'fresh' }] }));
+  log.capture(controller);
+  assert.match(read(), /Chat history was cleared or replaced/);
+});
+
+test('failed log rotation preserves existing history and appends instead of overwriting', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-activity-rotfail-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = new ActivityLog(dir, { maxBytes: 400 });
+  const session = { id: 's1', title: 'Chat', status: 'idle', items: [{ id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'original history ' + 'a'.repeat(250) }] }], routes: [], queue: [], tasks: [] };
+  const controller = { agentId: 'bot-rot', agents: { agentName: () => 'Keeper' }, data: { sessions: [session] } };
+  log.capture(controller);
+  const file = path.join(dir, 'Keeper-bot-rot.log');
+  assert.match(fs.readFileSync(file, 'utf8'), /original history /);
+
+  t.mock.method(fs, 'renameSync', () => { throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); });
+  session.items.push({ id: 'u2', type: 'userMessage', content: [{ type: 'text', text: 'appended after failed rotate ' + 'b'.repeat(250) }] });
+  log.capture(controller);
+  t.mock.restoreAll();
+
+  const content = fs.readFileSync(file, 'utf8');
+  assert.match(content, /original history /, 'existing history must not be erased when rotation fails');
+  assert.match(content, /appended after failed rotate /, 'new line is still appended');
+});

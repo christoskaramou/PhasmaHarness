@@ -43,6 +43,67 @@ function verificationText(evidence, detailed = false) {
   }).join('\n');
 }
 
+const EMPTY_EXTRACTED = { agentResults: [], hubBatches: [], legacyResults: new Map(), seenAgentResults: new Set(), seenHubBatches: new Set() };
+const sessionItemsCache = new WeakMap();
+const BATCH_TAIL_CHECK = 32;
+
+function tailMatches(items, end, tailRefs) {
+  const start = end - tailRefs.length;
+  for (let i = 0; i < tailRefs.length; i++) {
+    if (items[start + i] !== tailRefs[i]) return false;
+  }
+  return true;
+}
+
+function scanBatchItems(items, from, target) {
+  for (let i = from; i < items.length; i++) {
+    const item = items[i];
+    if (!item) continue;
+    if (item.type === 'agentResult' && item.localOnly && item.batch && !target.seenAgentResults.has(item)) {
+      target.seenAgentResults.add(item);
+      target.agentResults.push(item);
+    }
+    if (item.hubBatch && !target.seenHubBatches.has(item)) {
+      target.seenHubBatches.add(item);
+      target.hubBatches.push(item);
+    }
+    if (item.hubBatchResult?.id !== undefined && item.hubBatchResult?.index !== undefined) {
+      target.legacyResults.set(item.hubBatchResult.id + ':' + item.hubBatchResult.index, item);
+    }
+  }
+}
+
+function extractBatchItems(items, forceRescan = false) {
+  if (!Array.isArray(items) || !items.length) return EMPTY_EXTRACTED;
+  const cached = !forceRescan && sessionItemsCache.get(items);
+  if (cached && cached.headRef === items[0]) {
+    if (items.length === cached.length && tailMatches(items, cached.length, cached.tailRefs)) {
+      // Coordinator may attach hubBatch to an existing recent userMessage in place: re-check the tail window.
+      scanBatchItems(items, Math.max(0, items.length - BATCH_TAIL_CHECK), cached);
+      return cached;
+    }
+    if (items.length > cached.length && tailMatches(items, cached.length, cached.tailRefs)) {
+      scanBatchItems(items, Math.max(0, cached.length - BATCH_TAIL_CHECK), cached);
+      cached.length = items.length;
+      cached.tailRefs = items.slice(-BATCH_TAIL_CHECK);
+      return cached;
+    }
+  }
+  const next = {
+    length: items.length,
+    headRef: items[0],
+    tailRefs: items.slice(-BATCH_TAIL_CHECK),
+    agentResults: [],
+    hubBatches: [],
+    legacyResults: new Map(),
+    seenAgentResults: new Set(),
+    seenHubBatches: new Set(),
+  };
+  scanBatchItems(items, 0, next);
+  sessionItemsCache.set(items, next);
+  return next;
+}
+
 function batchReports({ sessions, assignments, names, budgets, copies }) {
   const candidates = new Map();
   const put = (batch, entry, attempt = 1, at = 0, active = false) => {
@@ -64,8 +125,9 @@ function batchReports({ sessions, assignments, names, budgets, copies }) {
     }
     if (!kept) candidates.set(key, { rank, entry: next });
   };
-  for (const session of sessions) for (const item of session.items || []) {
-    if (item.type !== 'agentResult' || !item.localOnly || !item.batch) continue;
+  const extractedBySession = sessions.map(session => [session, extractBatchItems(session.items)]);
+  const sessionById = new Map(sessions.map(session => [session.id, session]));
+  for (const [, extracted] of extractedBySession) for (const item of extracted.agentResults) {
     put(item.batch, { jobId: item.deliveryId, agentId: item.agentId, name: item.agentName,
       ownerId: item.ownerId, owner: item.ownerName, sessionId: item.sessionId,
       state: item.status === 'cancelled' ? 'cancelled' : item.status === 'failed' ? 'failed'
@@ -77,7 +139,7 @@ function batchReports({ sessions, assignments, names, budgets, copies }) {
   for (const { session, job, agentId, needsInput, waiting } of assignments) {
     if (job.delivered || !job.originalRequest?.batch) continue;
     const budget = budgets[job.budgetId], copy = job.workspaceCopy && copies[job.workspaceCopy.workspace];
-    const owner = sessions.find(session => session.id === (job.owner || job.source));
+    const owner = sessionById.get(job.owner || job.source);
     const task = (session.tasks || []).findLast(task => task.assignmentId === job.id);
     // A job held after a restart needs the user's Return or Start decision before its budget review hold matters.
     const state = job.cancelled ? 'stopping' : job.state === 'interrupted' ? 'needs-review'
@@ -91,15 +153,27 @@ function batchReports({ sessions, assignments, names, budgets, copies }) {
       artifacts: job.artifacts || [], verification: verification(task, job), usage: budget?.usage || null,
     }, job.originalRequest.attempts || 1, 0, true);
   }
+  // If a candidate batch id has no known hubBatch message yet (e.g. hubBatch attached in place before the tail window), rescan.
+  if (candidates.size) {
+    const knownBatches = new Set();
+    for (const [, extracted] of extractedBySession) for (const msg of extracted.hubBatches) if (msg.hubBatch?.id) knownBatches.add(msg.hubBatch.id);
+    const missing = [...candidates.keys()].some(key => !knownBatches.has(key.slice(0, key.lastIndexOf(':'))));
+    if (missing) {
+      for (let i = 0; i < extractedBySession.length; i++) {
+        const [session] = extractedBySession[i];
+        extractedBySession[i] = [session, extractBatchItems(session.items, true)];
+      }
+    }
+  }
   const reports = {};
-  for (const session of sessions) for (const message of session.items || []) {
+  for (const [session, extracted] of extractedBySession) for (const message of extracted.hubBatches) {
     const batch = message.hubBatch;
     if (!batch || typeof batch.id !== 'string' || !Number.isInteger(batch.count) || batch.count < 1 || batch.count > 10) continue;
     const entries = [];
     for (let index = 1; index <= batch.count; index++) {
       let entry = candidates.get(batch.id + ':' + index)?.entry;
       if (!entry) {
-        const legacy = (session.items || []).findLast(item => item.hubBatchResult?.id === batch.id && item.hubBatchResult.index === index);
+        const legacy = extracted.legacyResults.get(batch.id + ':' + index);
         entry = { index, state: legacy ? 'returned' : index <= batch.dispatched ? 'needs-review' : 'not-dispatched',
           name: names[legacy?.hubBatchResult?.agentId] || `Job ${index}`, verification: verification(null), artifacts: [],
           error: legacy ? null : batch.error || (index <= batch.dispatched ? 'Saved job details need review.' : null) };

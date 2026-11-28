@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { execFile, spawn, spawnSync } = require('node:child_process');
-const { TAG: PROCESS_TAG, Watch, stopLeftovers, spawnOwned, stopTree } = require('../process-tree.cjs');
+const { TAG: PROCESS_TAG, Watch, stopLeftovers, stopLeftoversAsync, spawnOwned, stopTree } = require('../process-tree.cjs');
 const { CHECKER: PHASMA_GAME_CHECKS, restoreMcpOptIn } = require('../phasma-game-checks.cjs');
 const { FINAL, OUTPUT_CAP, canProposeWiki, capStream, childBlocksClear, confirmTermination, correctionText, repairText, createTask, gateOutcome, hasProjectWiki, identityFromProbe, lookupState, parentExitReaps, parseChecklist, resolveCitations, shouldTrack, summaryLine, validateChecks } = require('../tasks.cjs');
 const { accessMode, treeEntries } = require('./shared.cjs');
@@ -45,7 +45,7 @@ function poolRoot(workspace, entry = path.join('.testpool', 'catalog.json')) {
   }
 }
 
-module.exports = {
+const taskGate = {
   openTask(session, selected, text, clientId, taskMode) {
     if (!shouldTrack(taskMode)) return null;
     let task = (session.tasks || []).find(task => task.messageId === clientId);
@@ -190,6 +190,12 @@ module.exports = {
     return this.killProcessTree(child.pid);
   },
 
+  killCheckRootAsync(child) {
+    if (this.killCheckRoot !== taskGate.killCheckRoot) return Promise.resolve(this.killCheckRoot(child));
+    if (process.platform === 'win32' && (child.exitCode !== null || child.signalCode !== null)) return Promise.resolve(false);
+    return this.killProcessTreeAsync(child.pid);
+  },
+
   killProcessTree(pid) {
     if (this.killMatched) return this.killMatched(pid) !== false;
     if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -198,6 +204,15 @@ module.exports = {
       try { process.kill(-pid, 'SIGKILL'); return true; } catch { try { process.kill(pid, 'SIGKILL'); return true; } catch { return false; } }
     }
     return spawnSync('taskkill.exe', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, timeout: 15000 }).status === 0;
+  },
+
+  killProcessTreeAsync(pid) {
+    if (this.killProcessTree !== taskGate.killProcessTree) return Promise.resolve(this.killProcessTree(pid));
+    if (this.killMatched) return Promise.resolve(this.killMatched(pid) !== false);
+    if (!Number.isInteger(pid) || pid <= 0) return Promise.resolve(false);
+    if (process.platform !== 'win32') return Promise.resolve(this.killProcessTree(pid));
+    return new Promise(resolve => execFile('taskkill.exe', ['/PID', String(pid), '/T', '/F'],
+      { windowsHide: true, timeout: 15000 }, error => resolve(!error)));
   },
 
   recoverExecutionBlock() {
@@ -813,7 +828,7 @@ module.exports = {
       const kill = () => {
         if (done) return;
         gate.checkRunning = false;
-        this.killCheckRoot(child);
+        this.killCheckRootAsync(child);
         setTimeout(() => finish({ stuck: true }), 5000).unref?.();
       };
       const timer = setTimeout(() => { timedOut = true; kill(); }, check.timeoutMs);
@@ -832,7 +847,7 @@ module.exports = {
     // No pid plus a spawn error means no process ever existed: nothing to stop or verify.
     if (!child.pid) return this.ownsGate(gate) && result.error ? notFound() : null;
     // Exit (or closed pipes) does not prove the tree is gone: stop and verify everything the check started.
-    const { stopped, remaining } = stopLeftovers({ id: processId, pid: child.pid, spawnedAt: block.spawnedAt, known: watch.known });
+    const { stopped, remaining } = await stopLeftoversAsync({ id: processId, pid: child.pid, spawnedAt: block.spawnedAt, known: watch.known });
     if (remaining.length) {
       block.children = treeEntries(watch.known);
       try { this.save(); } catch { /* the in-memory block still refuses new work */ }
@@ -941,3 +956,5 @@ module.exports = {
     } catch (error) { task.evidenceError = error.message; }
   },
 };
+
+module.exports = taskGate;

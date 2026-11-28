@@ -246,3 +246,78 @@ test('a store saved before packs loads, and its next checkpoint moves large mess
   assert.deepEqual(readSessionData(file), data);
   store.closeJournal();
 });
+
+test('saves and checkpoints reuse all unchanged item types and session fields, while detecting every in-place mutation', t => {
+  const { file, store, data } = fixture(t);
+  const agentMsg = { id: 'a1', type: 'agentMessage', phase: 'final_answer', text: 'hello' };
+  const userMsg = { id: 'u1', type: 'userMessage', content: [{ type: 'text', text: 'prompt' }] };
+  const cmdExec = { id: 'c1', type: 'commandExecution', status: 'inProgress', command: 'npm test', aggregatedOutput: 'running' };
+  const fileChg = { id: 'f1', type: 'fileChange', status: 'completed', changes: [{ path: 'a.js', diff: '+1' }] };
+  const agentRes = { id: 'r1', type: 'agentResult', status: 'completed', text: 'done', artifacts: [{ path: 'out.txt' }] };
+  const infoItem = { id: 'i1', type: 'info', kind: 'progress', title: 'Step', text: 'working', details: { step: 1 } };
+  const stepItem = { id: 's1', type: 'toolStep', title: 'Cold start', lines: ['Why: idle'] };
+  data.sessions[0].items.push(agentMsg, userMsg, cmdExec, fileChg, agentRes, infoItem, stepItem);
+  data.sessions[0].routes = [{ id: 'codex:m', turnId: null }];
+  data.sessions[0].tasks = [{ id: 't1', state: 'running' }];
+  data.sessions[0].queue = [{ id: 'q1', text: 'later' }];
+  data.sessions[0].directContext = 'ctx';
+  store.save(data);
+
+  const trackedTypes = new Set(['agentMessage', 'userMessage', 'commandExecution', 'fileChange', 'agentResult', 'info', 'toolStep']);
+  const stringify = JSON.stringify;
+  let itemStringifies = 0, fieldStringifies = 0;
+  t.mock.method(JSON, 'stringify', (value, ...rest) => {
+    if (value && trackedTypes.has(value.type)) itemStringifies++;
+    if (value === data.sessions[0].routes || value === data.sessions[0].tasks || value === data.sessions[0].queue) fieldStringifies++;
+    return stringify(value, ...rest);
+  });
+
+  store.fullAt = 0;
+  data.sessions[0].title = 'Full pass unchanged items';
+  store.save(data);
+  assert.equal(itemStringifies, 0, 'full pass does not re-stringify unchanged items of any type');
+  assert.equal(fieldStringifies, 0, 'unchanged mutable session fields are not re-stringified');
+
+  store.checkpoint(data);
+  assert.equal(itemStringifies, 0, 'checkpoint reuses cached encodings for all unchanged item types');
+  assert.equal(fieldStringifies, 0, 'checkpoint reuses cached session field encodings');
+  t.mock.restoreAll();
+
+  // In-place edits on top-level primitives and nested arrays/objects must all be detected and saved.
+  store.fullAt = 0;
+  agentMsg.text = 'updated answer';
+  cmdExec.aggregatedOutput = 'passed';
+  cmdExec.status = 'completed';
+  stepItem.lines.push('Done.');
+  userMsg.content[0].text = 'edited prompt';
+  fileChg.changes.push({ path: 'b.js', diff: '+2' });
+  agentRes.artifacts.push({ path: 'out2.txt' });
+  infoItem.details.step = 2;
+  data.sessions[0].routes.at(-1).turnId = 'turn-1';
+  data.sessions[0].tasks[0].state = 'checks-passed';
+  data.sessions[0].queue.push({ id: 'q2', text: 'after' });
+  store.save(data);
+
+  const loaded = readSessionData(file);
+  assert.equal(loaded.sessions[0].items[0].text, 'updated answer');
+  assert.equal(loaded.sessions[0].items[2].aggregatedOutput, 'passed');
+  assert.equal(loaded.sessions[0].items[2].status, 'completed');
+  assert.deepEqual(loaded.sessions[0].items[6].lines, ['Why: idle', 'Done.']);
+  assert.equal(loaded.sessions[0].items[1].content[0].text, 'edited prompt');
+  assert.equal(loaded.sessions[0].items[3].changes.length, 2);
+  assert.equal(loaded.sessions[0].items[4].artifacts.length, 2);
+  assert.equal(loaded.sessions[0].items[5].details.step, 2);
+  assert.equal(loaded.sessions[0].routes[0].turnId, 'turn-1');
+  assert.equal(loaded.sessions[0].tasks[0].state, 'checks-passed');
+  assert.equal(loaded.sessions[0].queue.length, 2);
+
+  // Even if a checkpoint fails after encoding, the subsequent save still detects the pending change.
+  agentMsg.text = 'after failed checkpoint';
+  const rename = t.mock.method(fs, 'renameSync', () => { throw new Error('Injected checkpoint rename failure'); });
+  assert.throws(() => store.checkpoint(data), /Injected checkpoint rename failure/);
+  rename.mock.restore();
+  store.fullAt = 0;
+  store.save(data);
+  assert.equal(readSessionData(file).sessions[0].items[0].text, 'after failed checkpoint');
+  store.closeJournal();
+});

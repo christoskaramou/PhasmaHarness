@@ -148,10 +148,102 @@ function recover(filename) {
 /** Read snapshots and their committed journal together. @param {string} filename @returns {StoreData} */
 function readSessionData(filename) { return recover(filename).data; }
 
-/** @param {Record<string, any>} value @param {string[]} excluded */
-function encodeFields(value, excluded) {
-  return new Map(Object.entries(value).filter(([key, value]) => !excluded.includes(key) && value !== undefined)
-    .map(([key, value]) => [key, JSON.stringify(value)]));
+const UNCACHEABLE = Symbol('uncacheable');
+const MAX_SNAPSHOT_NODES = 1024;
+/** @type {WeakMap<object, {snapshot: any, json: string}>} */
+const itemCache = new WeakMap();
+/** @type {WeakMap<object, {snapshot: any, json: string}>} */
+const valueCache = new WeakMap();
+
+/** @param {any} value @param {{left: number}} budget @param {Set<object>} seen @returns {any} */
+function snapshotValue(value, budget, seen) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return value;
+  if (typeof value === 'function' || budget.left <= 0 || seen.has(value)) return UNCACHEABLE;
+  if (Array.isArray(value)) {
+    if (typeof (/** @type {any} */ (value)).toJSON === 'function' || Object.keys(value).length !== value.length) return UNCACHEABLE;
+    budget.left--;
+    seen.add(value);
+    const items = new Array(value.length);
+    for (let i = 0; i < value.length; i++) {
+      const entry = snapshotValue(value[i], budget, seen);
+      if (entry === UNCACHEABLE) { seen.delete(value); return UNCACHEABLE; }
+      items[i] = entry;
+    }
+    seen.delete(value);
+    return { kind: 'array', ref: value, items };
+  }
+  const proto = Object.getPrototypeOf(value);
+  if ((proto !== Object.prototype && proto !== null) || typeof value.toJSON === 'function') return UNCACHEABLE;
+  const keys = Object.keys(value);
+  budget.left--;
+  seen.add(value);
+  const values = new Array(keys.length);
+  for (let i = 0; i < keys.length; i++) {
+    const entry = snapshotValue(value[keys[i]], budget, seen);
+    if (entry === UNCACHEABLE) { seen.delete(value); return UNCACHEABLE; }
+    values[i] = entry;
+  }
+  seen.delete(value);
+  return { kind: 'object', ref: value, keys, values };
+}
+
+/** Shallow snapshot for mcpToolCall: matches top-level own enumerable fields by ===. @param {Record<string, any>} value @returns {any} */
+function snapshotShallow(value) {
+  const proto = Object.getPrototypeOf(value);
+  if ((proto !== Object.prototype && proto !== null) || typeof value.toJSON === 'function') return UNCACHEABLE;
+  const keys = Object.keys(value);
+  return { kind: 'shallow', ref: value, keys, values: keys.map(key => value[key]) };
+}
+
+/** @param {any} value @param {any} snap @returns {boolean} */
+function matchesSnapshot(value, snap) {
+  if (snap === null || typeof snap !== 'object') return value === snap;
+  if (value !== snap.ref) return false;
+  if (snap.kind === 'shallow') {
+    const keys = snap.keys, values = snap.values, current = Object.keys(value);
+    if (current.length !== keys.length) return false;
+    for (let i = 0; i < keys.length; i++) if (current[i] !== keys[i] || value[keys[i]] !== values[i]) return false;
+    return true;
+  }
+  if (snap.kind === 'array') {
+    if (typeof value.toJSON === 'function' || value.length !== snap.items.length) return false;
+    for (let i = 0; i < snap.items.length; i++) if (!matchesSnapshot(value[i], snap.items[i])) return false;
+    return true;
+  }
+  const keys = snap.keys, values = snap.values, current = Object.keys(value);
+  if (current.length !== keys.length) return false;
+  for (let i = 0; i < keys.length; i++) if (current[i] !== keys[i] || !matchesSnapshot(value[keys[i]], values[i])) return false;
+  return true;
+}
+
+/** @param {unknown} value @param {string} key @param {Map<string, string> | null} beforeFields @param {Map<string, unknown> | null} beforePrimitives */
+function encodeFieldValue(value, key, beforeFields, beforePrimitives) {
+  if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
+    if (beforePrimitives?.has(key) && beforePrimitives.get(key) === value && beforeFields?.has(key))
+      return beforeFields.get(key);
+    return JSON.stringify(value);
+  }
+  if (typeof value === 'function') return undefined;
+  const cached = valueCache.get(value);
+  if (cached && matchesSnapshot(value, cached.snapshot)) return cached.json;
+  const json = JSON.stringify(value);
+  if (json === undefined) return undefined;
+  const snapshot = snapshotValue(value, { left: MAX_SNAPSHOT_NODES }, new Set());
+  if (snapshot !== UNCACHEABLE) valueCache.set(value, { snapshot, json });
+  return json;
+}
+
+/** @param {Record<string, any>} value @param {string[]} excluded @param {Map<string, string> | null} [beforeFields] @param {Map<string, unknown> | null} [beforePrimitives] */
+function encodeFields(value, excluded, beforeFields = null, beforePrimitives = null) {
+  const fields = new Map();
+  const primitives = new Map();
+  for (const [key, entry] of Object.entries(value)) {
+    if (excluded.includes(key) || entry === undefined) continue;
+    const text = encodeFieldValue(entry, key, beforeFields, beforePrimitives);
+    fields.set(key, text);
+    if (entry === null || (typeof entry !== 'object' && typeof entry !== 'function')) primitives.set(key, entry);
+  }
+  return { fields, primitives };
 }
 
 /** @param {Map<string, string>} before @param {Map<string, string>} after */
@@ -167,19 +259,20 @@ function difference(before, after) {
 const TAIL = 20, FULL_MS = 10000;
 
 // Tool calls are 133 MB of the user's largest store's 148 (2026-11-12): encoding them again took 120 ms of every full
-// pass and 270 ms of every checkpoint. A call at the same place whose own fields are still the same values or objects
-// keeps its last encoding; Harness replaces a call's fields whole (the CLI streams, compactStoredDiffs) and never edits
-// inside its result or arguments. ponytail: an edit made inside them in place would be saved only with the call's next
-// own change; if one is ever needed, replace the field instead.
-/** @type {WeakMap<object, any[]>} */
-const toolFields = new WeakMap();
-/** @param {any} item @param {{items: string[], objects?: any[]} | undefined} before @param {number} index */
-function encodeItem(item, before, index) {
-  if (item?.type !== 'mcpToolCall') return JSON.stringify(item) ?? 'null';
-  const fields = Object.entries(item).flat(), kept = toolFields.get(item);
-  toolFields.set(item, fields);
-  if (before?.objects?.[index] === item && kept?.length === fields.length && kept.every((value, at) => value === fields[at])) return /** @type {string} */ (before?.items[index]);
-  return JSON.stringify(item);
+// pass and 270 ms of every checkpoint. A call keeps shallow field-ref caching (arguments/result are replaced whole);
+// all other item objects keep bounded recursive snapshots so in-place edits (text, aggregatedOutput, lines.push,
+// content[0].text, changes.push) are always detected without re-stringifying unchanged items.
+/** @param {any} item */
+function encodeItem(item) {
+  if (!object(item) || typeof item.toJSON === 'function') return JSON.stringify(item) ?? 'null';
+  const cached = itemCache.get(item);
+  if (cached && matchesSnapshot(item, cached.snapshot)) return cached.json;
+  const json = JSON.stringify(item) ?? 'null';
+  const snapshot = item.type === 'mcpToolCall'
+    ? snapshotShallow(item)
+    : snapshotValue(item, { left: MAX_SNAPSHOT_NODES }, new Set());
+  if (snapshot !== UNCACHEABLE) itemCache.set(item, { snapshot, json });
+  return json;
 }
 /** An object's encoded fields, without braces. @param {Map<string, string>} fields */
 const fieldsText = fields => [...fields].filter(([, text]) => text !== undefined).map(([key, text]) => JSON.stringify(key) + ':' + text).join(',');
@@ -244,7 +337,9 @@ class SessionStore {
     this.records = 0;
     this.exists = fs.existsSync(filename);
     this.fields = new Map();
-    /** @type {Map<string, {fields: Map<string, string>, items: string[], list?: any[]}>} */
+    /** @type {Map<string, unknown>} */
+    this.primitives = new Map();
+    /** @type {Map<string, {fields: Map<string, string>, primitives: Map<string, unknown>, items: string[], list?: any[]}>} */
     this.sessions = new Map();
     this.fullAt = 0;
     this.order = '';
@@ -273,27 +368,30 @@ class SessionStore {
   /** @param {StoreData} data @param {ReturnType<SessionStore['encode']>} [encoded] */
   remember(data, encoded = this.encode(data)) {
     this.fields = encoded.fields;
+    this.primitives = encoded.primitives;
     this.sessions = encoded.sessions;
     this.fullAt = Date.now();
     this.order = JSON.stringify(data.sessions.map(session => session.id));
   }
 
-  /** Every chat's fields and messages encoded, reusing unchanged tool calls (encodeItem). @param {StoreData} data */
+  /** Every chat's fields and messages encoded, reusing unchanged items (encodeItem). @param {StoreData} data */
   encode(data) {
     const chats = data.sessions.map(session => {
       const before = this.sessions.get(session.id), list = session.items || [];
-      return { fields: encodeFields(session, ['items']), items: list.map((item, index) => encodeItem(item, before, index)),
-        list: session.items, objects: list.slice() };
+      const { fields, primitives } = encodeFields(session, ['items'], before?.fields, before?.primitives);
+      return { fields, primitives, items: list.map(item => encodeItem(item)), list: session.items };
     });
+    const top = encodeFields(data, ['sessions', '_journalRevision'], this.fields, this.primitives);
     // chats keeps the chats' order (the checkpoint); sessions finds them by id (save).
-    return { fields: encodeFields(data, ['sessions', '_journalRevision']), chats,
+    return { fields: top.fields, primitives: top.primitives, chats,
       sessions: new Map(data.sessions.map((session, index) => [session.id, chats[index]])) };
   }
 
   /** Saves are synchronous: callers must know their task state is durable before submitting work. @param {StoreData} data */
   save(data) {
     if (!this.exists || !fs.existsSync(this.filename) || !fs.existsSync(this.filename + '.journal')) return this.checkpoint(data);
-    const fields = encodeFields(data, ['sessions', '_journalRevision']);
+    const top = encodeFields(data, ['sessions', '_journalRevision'], this.fields, this.primitives);
+    const fields = top.fields;
     const change = difference(this.fields, fields);
     const order = data.sessions.map(session => session.id);
     /** @type {SessionChange[]} */
@@ -307,9 +405,10 @@ class SessionStore {
       if (!full && before?.list === session.items && session.items) {
         const keep = Math.max(0, Math.min(before.items.length, list.length) - TAIL);
         encodedItems = before.items.slice(0, keep);
-        for (let index = keep; index < list.length; index++) encodedItems.push(encodeItem(list[index], before, index));
-      } else encodedItems = list.map((item, index) => encodeItem(item, before, index));
-      const next = { fields: encodeFields(session, ['items']), items: encodedItems, list: session.items, objects: list.slice() };
+        for (let index = keep; index < list.length; index++) encodedItems.push(encodeItem(list[index]));
+      } else encodedItems = list.map(item => encodeItem(item));
+      const { fields: sessionFields, primitives } = encodeFields(session, ['items'], before?.fields, before?.primitives);
+      const next = { fields: sessionFields, primitives, items: encodedItems, list: session.items };
       encoded.set(session.id, next);
       const edit = difference(before?.fields || new Map(), next.fields);
       let start = 0;
@@ -342,7 +441,7 @@ class SessionStore {
       throw error;
     }
     this.revision++; this.bytes += Buffer.byteLength(text); this.records++;
-    this.fields = fields; this.sessions = encoded; this.order = JSON.stringify(order);
+    this.fields = fields; this.primitives = top.primitives; this.sessions = encoded; this.order = JSON.stringify(order);
     if (full) this.fullAt = Date.now();
     // A checkpoint failure must not turn an acknowledged journal commit into a failed save.
     if (this.bytes >= 8 * 1024 * 1024 || this.records >= 1000) {

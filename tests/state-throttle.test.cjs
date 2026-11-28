@@ -222,12 +222,15 @@ test('a resent chat carries only its changed and new messages, merged by id; reo
   assert.equal(page.agentStates.main.sessions[0].items[0], kept, 'an unchanged message keeps the copy the window holds');
   assert.equal(page.agentStates.main.sessions[0].itemsFrom, undefined);
 
-  // A reply trims against what the page was pushed, and is not recorded: the chat it carried goes whole on the next push.
+  // A reply trims against what the page was pushed, and records what it touched so the next push sends only a delta.
   state = [...state.slice(0, 3), message('d', 'D, done')];
   const reply = stream.reply(fleet(4, state));
   assert.deepEqual(sentItems(reply).items.map(item => item.id), ['d']);
   assert.ok(apply(reply));
-  assert.deepEqual(sentItems(stream.push(fleet(4, state))).items.map(item => item.id), ['a', 'b', 'c', 'd']);
+  const postReply = stream.push(fleet(4, state));
+  assert.notEqual(sentItems(postReply).itemsFrom, undefined);
+  assert.deepEqual(sentItems(postReply).items.map(item => item.id), ['d']);
+  assert.ok(apply(postReply));
 
   // A copy that does not match (a missed update) asks for a full state instead of merging.
   const mismatch = stream.push(fleet(5, [...state, message('e', 'E')]));
@@ -256,27 +259,44 @@ test('a resent chat carries only its changed and new messages, merged by id; reo
 });
 
 // A send's reply adds the message and pendingMessage, and the turn then clears pendingMessage back to what the last push
-// held: a delta built on that push would leave the page with the reply's copy (a stuck pending message, and a message
-// count that asks for a full state on every send).
-test('a chat a reply carried goes whole on its next push, then deltas resume', () => {
+// held: the next push sends a delta covering both a page that applied the reply and one that dropped it.
+test('a chat a reply carried sends a delta on its next push and converges whether the reply was applied or dropped', () => {
   const { stateStream, acceptState, keepSessions } = require('../ui/agent-state.js');
   const fleet = (revision, chat) => ({ agentStates: { main: { stateRevision: revision, sessions: [chat] } } });
   const message = (id, text) => ({ id, type: 'agentMessage', text });
   const stream = stateStream(), applied = {};
-  let page = null;
-  const apply = next => { next = structuredClone(next); if (!acceptState(next, applied)) return false; page = keepSessions(next, page); return !!page; };
+  let page = null, droppedPage = null;
+  const applyTo = (target, stateSeqState, next) => {
+    next = structuredClone(next);
+    if (!acceptState(next, stateSeqState)) return target;
+    return keepSessions(next, target);
+  };
+  const apply = next => {
+    const merged = applyTo(page, applied, next);
+    if (merged) page = merged;
+    return !!merged;
+  };
   const held = () => page.agentStates.main.sessions[0];
   const items = [message('a', 'A'), message('b', 'B')];
-  apply(stream.push(fleet(1, { id: 'c', status: 'idle', items })));
-  apply(stream.push(fleet(2, { id: 'c', status: 'idle', items })));
+  const p1 = stream.push(fleet(1, { id: 'c', status: 'idle', items }));
+  apply(p1); droppedPage = keepSessions(structuredClone(p1), droppedPage);
+  const p2 = stream.push(fleet(2, { id: 'c', status: 'idle', items }));
+  apply(p2); droppedPage = keepSessions(structuredClone(p2), droppedPage);
 
-  assert.ok(apply(stream.reply(fleet(3, { id: 'c', status: 'idle', pendingMessage: 'Q', items: [...items, message('q', 'Q')] }))));
+  const reply = stream.reply(fleet(3, { id: 'c', status: 'idle', pendingMessage: 'Q', items: [...items, message('q', 'Q')] }));
+  assert.ok(apply(reply));
   assert.equal(held().pendingMessage, 'Q');
   const started = { id: 'c', status: 'running', items: [...items, message('q', 'Q'), message('r', 'R')] };
   const next = stream.push(fleet(4, started));
-  assert.equal(next.agentStates.main.sessions[0].itemsFrom, undefined, 'the chat goes whole once');
+  const deltaChat = next.agentStates.main.sessions[0];
+  assert.notEqual(deltaChat.itemsFrom, undefined, 'the next push sends a delta instead of the whole chat');
+  assert.deepEqual(deltaChat.items.map(item => item.id), ['q', 'r']);
+  assert.deepEqual(deltaChat.removedFields, ['pendingMessage']);
   assert.ok(apply(next));
   assert.deepEqual(held(), started);
+  // A page that dropped the reply converges to the exact same state on the same delta push.
+  droppedPage = keepSessions(structuredClone(next), droppedPage);
+  assert.deepEqual(droppedPage.agentStates.main.sessions[0], started);
 
   const streamed = { ...started, items: [...started.items.slice(0, 3), message('r', 'R, streamed')] };
   const delta = stream.push(fleet(5, streamed));
@@ -356,4 +376,257 @@ test('job budgets go whole once, then only the changed and removed ones; a page 
   t.mock.timers.enable({ apis: ['Date'], now: Date.now() + FULL_STATE_MS });
   const repair = stream.push(fleet({ a: { state: 'paused', usedMs: 1 } }));
   assert.deepEqual([Object.keys(repair.jobBudgets), repair.jobBudgetsDelta], [['a'], undefined], 'the 10-minute full state sends them all');
+});
+
+test('reply touching early items, fields, or lists converges on both applied and dropped pages without full-chat resend', () => {
+  const { stateStream, acceptState, keepSessions } = require('../ui/agent-state.js');
+  const many = Array.from({ length: 80 }, (_, i) => ({ id: 'm' + i, type: 'agentMessage', text: 'm' + i }));
+  const chat = (items, extra = {}) => ({ id: 'c', status: 'idle', title: 'Old', items, routes: [{ messageId: 'm0', label: 'A' }], tasks: [], ...extra });
+  const fleet = (shared, own, c) => ({ agentStates: { main: { stateRevision: Math.max(shared, own), sharedRevision: shared, chatRevisions: { c: own }, sessions: [c] } } });
+  const stream = stateStream(), applied = {};
+  let pageA = null, pageB = null;
+  const applyA = next => { next = structuredClone(next); if (!acceptState(next, applied)) return false; pageA = keepSessions(next, pageA); return !!pageA; };
+  const p1 = stream.push(fleet(1, 0, chat(many, { draft: 'keep' })));
+  applyA(p1); pageB = keepSessions(structuredClone(p1), pageB);
+  const p2 = stream.push(fleet(2, 0, chat(many, { draft: 'keep' })));
+  applyA(p2); pageB = keepSessions(structuredClone(p2), pageB);
+
+  // Reply edits an old message (m3), modifies title, removes draft, adds a route, and appends q1.
+  const r1Items = many.map((m, i) => (i === 3 ? { ...m, text: 'm3 reply' } : m)).concat([{ id: 'q1', type: 'agentMessage', text: 'Q1' }]);
+  const reply1 = stream.reply(fleet(2, 3, chat(r1Items, { title: 'ReplyTitle', routes: [{ messageId: 'm0', label: 'A' }, { messageId: 'q1', label: 'Q' }] })));
+  assert.ok(applyA(reply1));
+  assert.equal(pageA.agentStates.main.sessions[0].title, 'ReplyTitle');
+  assert.equal('draft' in pageA.agentStates.main.sessions[0], false);
+
+  // Next chat-scoped push reverts m3, title, draft, and routes back to push 2's values, keeps q1, and adds q2.
+  const finalChat = chat([...many, { id: 'q1', type: 'agentMessage', text: 'Q1' }, { id: 'q2', type: 'agentMessage', text: 'Q2' }], { draft: 'keep' });
+  const push3 = stream.push(fleet(2, 4, finalChat));
+  const delta = push3.agentStates.main.sessions[0];
+  assert.notEqual(delta.itemsFrom, undefined, 'push after reply stays a delta');
+  assert.deepEqual(delta.items.map(item => item.id), ['m3', 'q1', 'q2']);
+  assert.ok(applyA(push3));
+  pageB = keepSessions(structuredClone(push3), pageB);
+  assert.deepEqual(pageA.agentStates.main.sessions[0], finalChat);
+  assert.deepEqual(pageB.agentStates.main.sessions[0], finalChat);
+});
+
+test('jobBudgets diffing detects in-place mutations and nested usage changes without false negatives', () => {
+  const { stateStream, keepSessions } = require('../ui/agent-state.js');
+  const stream = stateStream();
+  const budget = { state: 'active', usedMs: 1, usage: { inputTokens: 10, outputTokens: 5 } };
+  const page = keepSessions(structuredClone(stream.push({ agentStates: { main: { stateRevision: 1, sessions: [] } }, jobBudgets: { a: budget } })), null);
+  assert.equal(page.jobBudgets.a.usedMs, 1);
+  // Fresh identical object produces empty delta.
+  const same = stream.push({ agentStates: { main: { stateRevision: 1, sessions: [] } },
+    jobBudgets: { a: { state: 'active', usedMs: 1, usage: { inputTokens: 10, outputTokens: 5 } } } });
+  assert.deepEqual(same.jobBudgets, {});
+  assert.equal(same.jobBudgetsDelta, true);
+  // In-place mutation of the original object is still caught.
+  budget.usage.outputTokens = 99;
+  const mutated = stream.push({ agentStates: { main: { stateRevision: 1, sessions: [] } }, jobBudgets: { a: budget } });
+  assert.deepEqual(Object.keys(mutated.jobBudgets), ['a']);
+  assert.equal(mutated.jobBudgets.a.usage.outputTokens, 99);
+});
+
+test('Controller.resume local-item merge preserves order and dedup across 2,500 items quickly', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-resume-perf-'));
+  const controller = new Controller(path.join(directory, 'sessions.json'), directory, new EventEmitter(), { cancel() {}, close() {}, jev: null });
+  t.after(() => { clearTimeout(controller.timer); clearTimeout(controller.saveTimer); controller.store.closeJournal(); fs.rmSync(directory, { recursive: true, force: true }); });
+  const remoteTotal = 2400;
+  const remotePage = [];
+  const previous = [];
+  const routes = [];
+  for (let i = 0; i < remoteTotal; i++) {
+    const turnId = 'turn-' + i;
+    routes.push({ turnId, label: 'Route ' + i });
+    const user = { id: 'u-' + i, clientId: 'c-' + i, type: 'userMessage', content: [{ type: 'text', text: 'hi ' + i }], fileMessage: i % 50 === 0 ? { name: 'a.txt' } : undefined, routeLabel: 'Saved ' + i, createdAt: 1000 + i };
+    const agent = { id: 'a-' + i, type: 'agentMessage', text: 'reply ' + i, createdAt: 1000 + i };
+    previous.push(user, agent);
+    if (i % 10 === 0) previous.push({ id: 'local-' + i, type: 'toolStep', localOnly: true, text: 'step ' + i });
+    if (i % 100 === 0) previous.push({ id: 'info-' + i, type: 'info', localOnly: true, text: 'info ' + i });
+    remotePage.push(
+      { turnId, item: { id: 'ru-' + i, clientId: 'c-' + i, type: 'userMessage', content: [{ type: 'text', text: 'raw' }] } },
+      { turnId, item: { id: 'ra-' + i, type: 'agentMessage', text: 'reply ' + i } },
+    );
+    if (i % 100 === 0) remotePage.push({ turnId, item: { id: 'info-' + i, type: 'contextCompaction' } });
+  }
+  previous.push({ id: 'local-tail-1', type: 'toolStep', localOnly: true, text: 'tail1' });
+  previous.push({ id: 'local-tail-2', type: 'toolStep', localOnly: true, text: 'tail2' });
+  const session = { id: 's1', threadId: 't1', workspace: directory, access: 'read-only', items: previous, routes };
+  controller.data.sessions.push(session);
+  controller.client = {
+    async call(method) {
+      if (method === 'thread/items/list') return { data: remotePage, nextCursor: null };
+      return {};
+    },
+  };
+  controller.codexInfoItem = (_s, _t, item) => item.type === 'contextCompaction' ? { id: item.id, type: 'info', text: 'Compacted' } : null;
+  const start = performance.now();
+  await controller.resume(session);
+  const elapsed = performance.now() - start;
+  assert.ok(elapsed < 100, `resume took ${elapsed.toFixed(1)} ms`);
+  const ids = session.items.map(item => item.id);
+  // Every localOnly item not deduped as info/fileMessage stays in its exact relative position.
+  assert.equal(ids.filter(id => id.startsWith('local-')).length, 242);
+  assert.deepEqual(ids.slice(-2), ['local-tail-1', 'local-tail-2']);
+  // fileMessage matched remote userMessage by clientId, so it was not duplicated.
+  assert.equal(ids.filter(id => id === 'u-0').length, 0);
+  assert.equal(session.items.find(item => item.id === 'ru-0').fileMessage.name, 'a.txt');
+  assert.equal(ids.filter(id => id === 'info-0').length, 1);
+  // routeLabel preserved from saved userMessage or looked up via routeByTurnId for agentMessage.
+  assert.equal(session.items.find(item => item.id === 'ra-5').routeLabel, 'Route 5');
+});
+
+test('Controller.stateItems reuses unchanged prefix and catches tail in-place edits and shared-revision edits', t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-stateitems-'));
+  const controller = new Controller(path.join(directory, 'sessions.json'), directory, new EventEmitter(), { cancel() {}, close() {}, jev: null });
+  t.after(() => { clearTimeout(controller.timer); clearTimeout(controller.saveTimer); controller.store.closeJournal(); fs.rmSync(directory, { recursive: true, force: true }); });
+  const items = Array.from({ length: 120 }, (_, i) => ({ id: 'm' + i, type: 'mcpToolCall', arguments: { command: 'echo ' + i }, status: 'completed' }));
+  const session = { id: 's1', status: 'running', items, routes: [] };
+  controller.data.sessions.push(session);
+  const first = controller.stateItems(session, items);
+  assert.equal(first[0].subject, 'echo 0');
+  // Chat-scoped change + in-place edit on tail item: prefix [0..69] reuses exact mapped object references.
+  items[119].status = 'failed';
+  items.push({ id: 'm120', type: 'agentMessage', text: 'done' });
+  controller.changed(session);
+  const second = controller.stateItems(session, items);
+  assert.equal(second[0], first[0], 'unchanged prefix reuses mapped object');
+  assert.equal(second[69], first[69]);
+  assert.equal(second[119].status, 'failed', 'tail in-place edit is reflected');
+  assert.equal(second[120].text, 'done');
+  // Shared-revision change catches an in-place edit on an older prefix item.
+  items[5].status = 'failed';
+  controller.changed();
+  const third = controller.stateItems(session, items);
+  assert.equal(third[5].status, 'failed');
+  assert.notEqual(third[5], second[5]);
+});
+
+test('batchReports cache skips unchanged sessions and catches pushed items and in-place mutations', () => {
+  const { batchReports, verification } = require('../src/job-reports.cjs');
+  const batch = { id: 'b1', count: 2, dispatched: 2, error: null };
+  const owner = { id: 'owner', agentId: 'main', items: [
+    ...Array.from({ length: 100 }, (_, i) => ({ id: 'x' + i, type: 'agentMessage', text: 'x' + i })),
+    { id: 'req', type: 'userMessage', hubBatch: batch },
+  ] };
+  const data = { sessions: [owner], assignments: [], names: { main: 'Hub', worker: 'W' }, budgets: {}, copies: {} };
+  const r1 = batchReports(data);
+  assert.equal(r1.b1.entries[0].state, 'needs-review');
+  // Push a receipt and verify incremental scan picks it up.
+  const receipt = { id: 'res1', type: 'agentResult', localOnly: true, deliveryId: 'j1', agentId: 'worker', agentName: 'W',
+    ownerId: 'main', ownerName: 'Hub', status: 'completed', createdAt: 10, batch: { id: 'b1', index: 1 }, batchAttempt: 1,
+    verification: verification(null), artifacts: [] };
+  owner.items.push(receipt);
+  const r2 = batchReports(data);
+  assert.equal(r2.b1.entries[0].state, 'returned');
+  assert.equal(r2.b1.summary, '1 returned, not verified · 1 need review');
+  // In-place mutation of verification and hubBatch is reflected without array replacement.
+  receipt.verification = { build: { status: 'passed', checks: [{ status: 'passed' }] }, launch: { status: 'not-verified', checks: [] }, gameplay: { status: 'not-verified', checks: [] }, test: { status: 'not-verified', checks: [] } };
+  batch.count = 1;
+  const r3 = batchReports(data);
+  assert.equal(r3.b1.requested, 1);
+  assert.equal(r3.b1.summary, '1 returned, checks passed');
+});
+
+test('Agents.snapshot caches idle controller snapshots and invalidates on state, limits, and waiting changes', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-agents-snap-cache-'));
+  const primary = new Controller(path.join(directory, 'sessions.json'), directory, new EventEmitter(), { cancel() {}, close() {}, jev: null });
+  const workerId = '11111111-1111-4111-8111-111111111111';
+  primary.data.agents = [{ id: workerId, name: 'Worker', instructions: 'Help.', workspace: directory, access: 'read-only', mode: 'auto' }];
+  const agents = new Agents(primary);
+  t.after(() => {
+    for (const c of agents.allControllers()) { clearTimeout(c.timer); clearTimeout(c.saveTimer); c.store.closeJournal(); }
+    clearTimeout(agents.fleetTimer);
+    agents.budgets.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const worker = agents.controller(workerId);
+  let primaryCalls = 0, workerCalls = 0;
+  const origPrimarySnap = primary.snapshot.bind(primary);
+  const origWorkerSnap = worker.snapshot.bind(worker);
+  primary.snapshot = () => { primaryCalls++; return origPrimarySnap(); };
+  worker.snapshot = () => { workerCalls++; return origWorkerSnap(); };
+
+  const s1 = agents.snapshot();
+  assert.deepEqual([primaryCalls, workerCalls], [1, 1]);
+  // Repeated snapshot with no changes hits the cache for both idle controllers.
+  const s2 = agents.snapshot();
+  assert.deepEqual([primaryCalls, workerCalls], [1, 1]);
+  assert.equal(s2.agentStates[workerId], s1.agentStates[workerId]);
+  // Changing worker alone invalidates only worker, leaving primary cached.
+  worker.changed();
+  const s3 = agents.snapshot();
+  assert.deepEqual([primaryCalls, workerCalls], [1, 2]);
+  // Adding a pending delegation targeting a primary session invalidates primary's waitingForAgents.
+  const mainSession = primary.create();
+  worker.data.sessions.push({ id: 'w-job', items: [], routes: [], delegation: { id: 'j1', source: mainSession.id, owner: mainSession.id, delivered: false } });
+  const s4 = agents.snapshot();
+  assert.ok(s4.agentStates.main.waitingForAgents.includes(mainSession.id));
+  // Adding a provider limit on primary invalidates snapshots so providerLimits updates.
+  primary.limits.mark('claude-cli', { until: Date.now() + 60000, reason: 'limit' });
+  const s5 = agents.snapshot();
+  assert.ok(s5.providerLimits['claude-cli']);
+  assert.ok(s5.agentStates[workerId].providerLimits['claude-cli']);
+});
+
+test('review regressions: batchReports in-place hubBatch, snapshot cache 60s expiry, live budget mutation, and reply removing routes', t => {
+  const { batchReports, verification } = require('../src/job-reports.cjs');
+  const { stateStream, keepSessions } = require('../ui/agent-state.js');
+
+  // 1) In-place hubBatch attached to an existing message on the SAME array (tail and earlier than tail).
+  const msgTail = { id: 'u-tail', type: 'userMessage' };
+  const msgOld = { id: 'u-old', type: 'userMessage' };
+  const filler = Array.from({ length: 40 }, (_, i) => ({ id: 'f-' + i, type: 'agentMessage', text: 'x' }));
+  const owner = { id: 'main-s', agentId: 'main', items: [msgOld, ...filler, msgTail] };
+  const data = { sessions: [owner], assignments: [], names: { main: 'Hub' }, budgets: {}, copies: {} };
+  assert.deepEqual(batchReports(data), {});
+  msgTail.hubBatch = { id: 'b-tail', count: 1, dispatched: 1 };
+  assert.ok(batchReports(data)['b-tail'], 'hubBatch attached in place at tail is detected');
+  msgOld.hubBatch = { id: 'b-old', count: 1, dispatched: 1 };
+  const activeAssignment = [{ session: { id: 'w-s', workspace: '/w', tasks: [] }, job: { id: 'j-old', state: 'running', delivered: false, originalRequest: { batch: { id: 'b-old', index: 1 } } }, agentId: 'w', needsInput: false, waiting: false }];
+  assert.ok(batchReports({ ...data, assignments: activeAssignment })['b-old'], 'hubBatch attached in place before tail is detected via active candidate rescan');
+
+  // 2) jobBudgets cache must not retain caller's live object (mutate live object, then pass fresh copy).
+  const streamB = stateStream();
+  const liveBudget = { id: 'b1', state: 'active', usage: { inputTokens: 1 } };
+  let pageB = keepSessions(structuredClone(streamB.push({ agentStates: { main: { stateRevision: 1, sessions: [] } }, jobBudgets: { b1: liveBudget } })), null);
+  liveBudget.usage.inputTokens = 2;
+  const deltaB = streamB.push({ agentStates: { main: { stateRevision: 1, sessions: [] } }, jobBudgets: { b1: { id: 'b1', state: 'active', usage: { inputTokens: 2 } } } });
+  assert.equal(deltaB.jobBudgets.b1?.usage.inputTokens, 2, 'mutating live source then passing fresh copy still emits delta');
+  pageB = keepSessions(structuredClone(deltaB), pageB);
+  assert.equal(pageB.jobBudgets.b1.usage.inputTokens, 2);
+
+  // 3) Reply removing routes then push restoring original routes must converge on a page that applied the reply.
+  const streamR = stateStream();
+  const baseItems = [{ id: 'm1', type: 'agentMessage', text: 'hi' }];
+  const routes = [{ messageId: 'm1', label: 'A' }];
+  const fleetR = (rev, extra) => ({ agentStates: { main: { stateRevision: rev, sharedRevision: rev, sessions: [{ id: 'c', status: 'idle', items: baseItems, ...extra }] } } });
+  let pageR = keepSessions(structuredClone(streamR.push(fleetR(1, { routes }))), null);
+  pageR = keepSessions(structuredClone(streamR.push(fleetR(2, { routes }))), pageR);
+  const replyRemoved = streamR.reply(fleetR(3, {}));
+  pageR = keepSessions(structuredClone(replyRemoved), pageR);
+  assert.equal(pageR.agentStates.main.sessions[0].routes, undefined);
+  const pushRestored = streamR.push(fleetR(4, { routes }));
+  pageR = keepSessions(structuredClone(pushRestored), pageR);
+  assert.deepEqual(pageR.agentStates.main.sessions[0].routes, routes, 'restored routes reach page that applied reply');
+
+  // 4) Agents.snapshot cache expires after 60 s so same-length unbumped item edits repair.
+  t.mock.timers.enable({ apis: ['Date'], now: 100000 });
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-agents-snap-exp-'));
+  const primary = new Controller(path.join(directory, 'sessions.json'), directory, new EventEmitter(), { cancel() {}, close() {}, jev: null });
+  const agents = new Agents(primary);
+  t.after(() => {
+    for (const c of agents.allControllers()) { clearTimeout(c.timer); clearTimeout(c.saveTimer); c.store.closeJournal(); }
+    clearTimeout(agents.fleetTimer);
+    agents.budgets.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const sess = primary.create();
+  sess.items.push({ id: 'x1', type: 'agentMessage', text: 'before' });
+  primary.changed();
+  assert.equal(agents.snapshot().agentStates.main.sessions[0].items[0].text, 'before');
+  sess.items[0] = { id: 'x1', type: 'agentMessage', text: 'after' };
+  t.mock.timers.tick(61000);
+  assert.equal(agents.snapshot().agentStates.main.sessions[0].items[0].text, 'after', '60 s cache expiry repairs unbumped same-length replacement');
 });

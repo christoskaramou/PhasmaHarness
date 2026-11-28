@@ -6,6 +6,14 @@ const $ = selector => document.querySelector(selector);
 // message's reply was sometimes not followed): content that grew after the last follow, as a message's image loading, read
 // as scrolled up, and nothing followed after that. Growth fires no scroll event, so it never turns this off.
 let chatFollowing = true;
+const INITIAL_MESSAGE_WINDOW = 80;
+const MESSAGE_WINDOW_STEP = 80;
+let messageWindow = INITIAL_MESSAGE_WINDOW;
+let windowAnchorId = null;
+let lastRenderedFirstId = null;
+let hiddenMessageCount = 0;
+let expandingMessageWindow = false;
+let loadOlderButton = null;
 {
   const conversation = $('#conversation');
   let height = conversation.clientHeight;
@@ -14,10 +22,17 @@ let chatFollowing = true;
   conversation.addEventListener('scroll', () => {
     const top = conversation.scrollTop;
     if (conversation.clientHeight === height && conversation.clientWidth === width) {
-      if (conversation.scrollHeight - top - height < 2) chatFollowing = true;
-      else if (top < lastTop) chatFollowing = false;
+      if (conversation.scrollHeight - top - height < 2) { chatFollowing = true; windowAnchorId = null; }
+      else if (top < lastTop) {
+        if (chatFollowing && !windowAnchorId && hiddenMessageCount > 0) windowAnchorId = lastRenderedFirstId;
+        chatFollowing = false;
+      }
     }
     lastTop = top;
+    if (top < 160 && !chatFollowing && !expandingMessageWindow && hiddenMessageCount > 0) {
+      expandMessageWindow(MESSAGE_WINDOW_STEP);
+      lastTop = conversation.scrollTop;
+    }
   }, { passive: true });
   new ResizeObserver(() => {
     height = conversation.clientHeight;
@@ -301,34 +316,70 @@ window.addEventListener('focus', () => refreshLocalModel(true));
 
 // Composer dropdowns are as wide as their selected text (not their longest option), like buttons.
 const measure = document.createElement('canvas').getContext('2d');
+let layoutMeasureEpoch = 0;
+let composerLayoutDirty = true;
+let composerLastPrompt = null, composerLastInlineWidth = null, composerLastPadding = 0;
+let composerLastFont = '', composerLastLetterSpacing = '', composerLastEpoch = -1;
+
+function invalidateLayoutMeasure(refit = false) {
+  layoutMeasureEpoch++;
+  composerLayoutDirty = true;
+  if (refit && state) { fitComposer(); resizeComposer(true); }
+}
+
 function fitSelect(select) {
   if (select.hidden || !select.selectedOptions.length) return;
   // Panel selects fill their container; the access select fills its icon button.
   if (select.id === 'permissions') {
-    select.style.width = '';
+    if (select.style.width !== '') select.style.width = '';
     return;
   }
+  const text = select.selectedOptions[0].textContent;
+  const key = `${layoutMeasureEpoch}\0${text}`;
+  if (select._fitKey === key) return;
   const style = getComputedStyle(select);
   measure.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-  const extra = ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce((sum, key) => sum + (parseFloat(style[key]) || 0), 0);
-  select.style.width = `${Math.ceil(measure.measureText(select.selectedOptions[0].textContent).width + extra) + 2}px`;
+  const extra = ['paddingLeft', 'paddingRight', 'borderLeftWidth', 'borderRightWidth'].reduce((sum, k) => sum + (parseFloat(style[k]) || 0), 0);
+  const width = `${Math.ceil(measure.measureText(text).width + extra) + 2}px`;
+  select._fitKey = key;
+  if (select.style.width !== width) select.style.width = width;
 }
-function resizeComposer() {
+function resizeComposer(force = false) {
   const prompt = $('#prompt');
-  const row = $('.composer-bottom');
-  const style = getComputedStyle(prompt);
-  const inlineWidth = parseFloat(getComputedStyle(row).gridTemplateColumns.split(' ')[1]);
-  const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
-  measure.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
-  measure.letterSpacing = style.letterSpacing;
-  const expanded = prompt.value.includes('\n') || measure.measureText(prompt.value).width > inlineWidth - padding;
-  $('#composer').classList.toggle('composer-expanded', expanded);
+  const value = prompt.value;
+  if (!force && !composerLayoutDirty && composerLastEpoch === layoutMeasureEpoch && composerLastPrompt === value) return;
+  if (force || composerLayoutDirty || composerLastEpoch !== layoutMeasureEpoch || composerLastInlineWidth === null) {
+    const row = $('.composer-bottom');
+    const style = getComputedStyle(prompt);
+    const inlineWidth = parseFloat(getComputedStyle(row).gridTemplateColumns.split(' ')[1]);
+    composerLastInlineWidth = inlineWidth;
+    composerLastPadding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+    composerLastFont = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+    composerLastLetterSpacing = style.letterSpacing;
+    composerLastEpoch = layoutMeasureEpoch;
+    composerLayoutDirty = false;
+  }
+  composerLastPrompt = value;
+  measure.font = composerLastFont;
+  measure.letterSpacing = composerLastLetterSpacing;
+  const expanded = value.includes('\n') || measure.measureText(value).width > composerLastInlineWidth - composerLastPadding;
+  const composer = $('#composer');
+  if (composer.classList.contains('composer-expanded') !== expanded) {
+    composer.classList.toggle('composer-expanded', expanded);
+  }
 }
 
-new ResizeObserver(resizeComposer).observe($('.composer-bottom'));
+new ResizeObserver(() => {
+  composerLayoutDirty = true;
+  resizeComposer(true);
+}).observe($('.composer-bottom'));
 
 function fitComposer() { for (const id of ['#preset', '#effort', '#permissions']) fitSelect($(id)); }
-document.fonts?.ready.then(() => { if (state) fitComposer(); });
+document.fonts?.ready.then(() => invalidateLayoutMeasure(true));
+window.addEventListener('resize', () => invalidateLayoutMeasure(true));
+new MutationObserver(() => invalidateLayoutMeasure(true))
+  .observe(document.documentElement, { attributes: true, attributeFilter: ['data-appearance', 'style', 'class'] });
+matchMedia?.('(prefers-color-scheme: dark)').addEventListener?.('change', () => invalidateLayoutMeasure(true));
 // Usage and limits as each provider reports them (Settings → Providers).
 const clock = ms => new Date(ms).toLocaleString([], { weekday: 'short', hour: '2-digit', minute: '2-digit' });
 
@@ -595,6 +646,7 @@ let sentHistoryIndex = -1;
 let shownRequest = null;
 let watchedAgent = null;
 let routeVersion = 0;
+let routePreviewTimer;
 let toastTimer;
 const drafts = new Map();
 const imageDrafts = new Map();
@@ -842,6 +894,7 @@ function applyState(next) {
   }
   const loginFinished = fleetState?.chatgptLoginPending && !next.chatgptLoginPending;
   fleetState = next;
+  pruneChatCaches(next);
   const removed = next.agentStates && !next.agentStates[selectedAgent];
   if (removed) { selectedAgent = 'main'; selectedId = null; $('#prompt').value = ''; }
   const watched = next.agentStates && selectedAgent !== 'main' ? backgroundView(next, selectedAgent) : null;
@@ -1958,20 +2011,38 @@ function botAlertEntries(id) {
 // chat list, and its badge with those and its read and cleared lists. State updates replace changed chats and lists and
 // keep the rest (keepSessions, mergeChat); every bot's badge from scratch took about 10.5 ms of each sidebar redraw
 // (15 bots, 2026-11-13).
-const chatAlerts = new WeakMap(), botAlertLists = new Map(), botBadges = new Map();
+const chatAlerts = new WeakMap(), chatAlertsById = new Map(), botAlertLists = new Map(), botBadges = new Map();
 function chatAlertEntries(chat) {
   const kept = chatAlerts.get(chat.items);
   if (kept && kept.title === chat.title && kept.created === chat.created) return kept;
-  const entries = [];
-  let at = chat.created || 0;
-  for (const item of chat.items) {
+  const items = chat.items || [];
+  const baseAt = chat.created || 0;
+  const cached = chat.id ? chatAlertsById.get(chat.id) : null;
+  let matchLen = 0;
+  if (cached && cached.title === chat.title && cached.created === chat.created) {
+    const limit = Math.min(cached.items.length, items.length);
+    while (matchLen < limit && items[matchLen] === cached.items[matchLen]) matchLen++;
+  }
+  const entries = matchLen > 0 ? cached.entries.slice(0, cached.entryOffsets[matchLen - 1]) : [];
+  let at = matchLen > 0 ? cached.runningAts[matchLen - 1] : baseAt;
+  const entryOffsets = new Int32Array(items.length);
+  const runningAts = new Float64Array(items.length);
+  if (matchLen > 0) {
+    entryOffsets.set(cached.entryOffsets.subarray(0, matchLen));
+    runningAts.set(cached.runningAts.subarray(0, matchLen));
+  }
+  for (let i = matchLen; i < items.length; i++) {
+    const item = items[i];
     at = Math.max(at, item.createdAt || 0);
     const alert = !item.internal && alertOf(item);
     // Tool calls show only when they fail or are declined; messages, notices and Harness's own steps show in grey.
     if (alert?.title && !(ALERT_TOOLS.has(item.type) && alert.level === 'info')) entries.push({ ...alert, key: item.id, at, chat: chat.title });
+    entryOffsets[i] = entries.length;
+    runningAts[i] = at;
   }
   const result = { title: chat.title, created: chat.created, entries, at };
-  chatAlerts.set(chat.items, result);
+  chatAlerts.set(items, result);
+  if (chat.id) chatAlertsById.set(chat.id, { items, title: chat.title, created: chat.created, entries, at, entryOffsets, runningAts });
   return result;
 }
 function allAlertEntries(id) {
@@ -2126,13 +2197,107 @@ function replyUnread(id, at, status) {
 }
 window.addEventListener('focus', () => { if (state) renderAgents(); });
 
+const chatStatsByItems = new WeakMap();
+const chatStatsById = new Map();
+function isReplyPreviewItem(item) {
+  return !!(item.text && ((item.type === 'agentMessage' && item.phase !== 'commentary') ||
+    (item.type === 'agentResult' && !item.internal && !item.superseded)));
+}
+function scanChatStats(items, startIdx, seed) {
+  let lastUserAt = seed.lastUserAt;
+  let latestReply = seed.latestReply;
+  let pendingReplies = seed.pendingReplies;
+  let pendingCopied = false;
+  let comparisonBatches = seed.comparisonBatches;
+  let batchesCopied = false;
+  let prefix = null;
+
+  for (let i = startIdx; i < items.length; i++) {
+    if (i === items.length - 1) {
+      prefix = { lastUserAt, latestReply, pendingReplies, comparisonBatches };
+      // Keep prefix collections immutable if the last item mutates pendingReplies or comparisonBatches.
+      pendingCopied = false;
+      batchesCopied = false;
+    }
+    const item = items[i];
+    if (item.type === 'userMessage' && !item.routineRun && item.createdAt > lastUserAt) lastUserAt = item.createdAt;
+    if (isReplyPreviewItem(item)) latestReply = item;
+    if (item.pendingReply) {
+      if (!pendingCopied) { pendingReplies = pendingReplies.slice(); pendingCopied = true; }
+      pendingReplies.push(item.pendingReply);
+    }
+    if (item.comparisonId && item.hubBatch) {
+      if (!batchesCopied) { comparisonBatches = new Set(comparisonBatches); batchesCopied = true; }
+      comparisonBatches.add(item.hubBatch.id);
+    }
+  }
+  return {
+    stats: { hasPendingReply: pendingReplies.length > 0, pendingReplies, comparisonBatches, lastUserAt, latestReply },
+    prefix,
+  };
+}
+function chatItemStats(chat) {
+  if (!chat?.items) return { hasPendingReply: false, pendingReplies: [], comparisonBatches: new Set(), lastUserAt: 0, latestReply: undefined };
+  const items = chat.items;
+  const exact = chatStatsByItems.get(items);
+  if (exact) return exact;
+
+  const cached = chat.id ? chatStatsById.get(chat.id) : null;
+  let scanned = null;
+  if (cached && items.length > 0 && cached.items.length > 0 && items.length >= cached.items.length - 1) {
+    const prefixLimit = cached.items.length - 1;
+    let prefixMatch = true;
+    for (let i = 0; i < prefixLimit; i++) {
+      if (items[i] !== cached.items[i]) { prefixMatch = false; break; }
+    }
+    if (prefixMatch) {
+      if (items.length >= cached.items.length && items[prefixLimit] === cached.items[prefixLimit]) {
+        scanned = scanChatStats(items, cached.items.length, cached.stats);
+        if (!scanned.prefix) scanned.prefix = cached.prefix;
+      } else if (cached.prefix) {
+        scanned = scanChatStats(items, prefixLimit, cached.prefix);
+      }
+    }
+  }
+  if (!scanned) {
+    scanned = scanChatStats(items, 0, { lastUserAt: 0, latestReply: undefined, pendingReplies: [], comparisonBatches: new Set() });
+  }
+  chatStatsByItems.set(items, scanned.stats);
+  if (chat.id) chatStatsById.set(chat.id, { items, stats: scanned.stats, prefix: scanned.prefix });
+  return scanned.stats;
+}
+
+function pruneChatCaches(fleet) {
+  if (!fleet) return;
+  if (!chatAlertsById.size && !chatStatsById.size && !botAlertLists.size && !botBadges.size) return;
+  const liveSessions = new Set();
+  const liveAgents = new Set();
+  if (fleet.agentStates || fleet.executionStates) {
+    for (const group of [fleet.agentStates, fleet.executionStates]) {
+      if (!group) continue;
+      for (const [agentId, context] of Object.entries(group)) {
+        liveAgents.add(agentId);
+        for (const chat of context?.sessions || []) if (chat?.id) liveSessions.add(chat.id);
+      }
+    }
+  } else {
+    for (const chat of fleet.sessions || []) if (chat?.id) liveSessions.add(chat.id);
+  }
+  for (const id of chatAlertsById.keys()) if (!liveSessions.has(id)) chatAlertsById.delete(id);
+  for (const id of chatStatsById.keys()) if (!liveSessions.has(id)) chatStatsById.delete(id);
+  if (liveAgents.size) {
+    for (const id of botAlertLists.keys()) if (!liveAgents.has(id)) botAlertLists.delete(id);
+    for (const id of botBadges.keys()) if (!liveAgents.has(id)) botBadges.delete(id);
+  }
+}
+
 const SPIN_MS = 5000; // one full turn of a working bot's icon (style.css agent-spin)
 function renderAgents() {
   const agents = state.agents || [{ id: 'main', name: 'Assistant' }];
   const switching = submitting || readingImages || changingPermissions;
   const pendingWork = context => context && (context.busy || context.requests.length ||
     context.sessions.some(chat => chat.queue?.length || (chat.delegation && !chat.delegation.delivered) ||
-      chat.delegationQueue?.some(job => !job.delivered) || chat.items.some(item => item.pendingReply)));
+      chat.delegationQueue?.some(job => !job.delivered) || chatItemStats(chat).hasPendingReply));
   const rows = agents.map(agent => {
     const worker = fleetState?.agentStates?.[agent.id] || state;
     const background = fleetState?.executionStates?.[agent.id];
@@ -2143,13 +2308,13 @@ function renderAgents() {
     const waiting = activity.sessions.find(s => activity.waitingForAgents?.includes(s.id));
     const task = activity.sessions.find(s => s.id === activity.busy) || queued || waiting;
     const status = activity.requests.length ? 'Needs input' : task?.quotaWaiting || task?.delegation?.quotaPause ? 'Paused' : task?.capacityWaiting ? 'Queued' : task?.waitingForAgent || (!activity.busy && (queued || waiting)) ? 'Waiting' : activity.busy ? 'Working' : activity.connection === 'connecting' ? 'Starting' : activity.connection === 'ready' ? 'Ready' : 'Connection needed';
-    const latest = conversation?.items.findLast(item => item.text &&
-      ((item.type === 'agentMessage' && item.phase !== 'commentary') ||
-       (item.type === 'agentResult' && !item.internal && !item.superseded)));
+    const latest = chatItemStats(conversation).latestReply;
     const preview = (task?.title || latest?.text || '').slice(0, 100).replace(/\s+/g, ' ');
     let lastUserAt = 0;
-    for (const chat of worker.sessions) for (const item of chat.items)
-      if (item.type === 'userMessage' && !item.routineRun && item.createdAt > lastUserAt) lastUserAt = item.createdAt;
+    for (const chat of worker.sessions) {
+      const chatLastUserAt = chatItemStats(chat).lastUserAt;
+      if (chatLastUserAt > lastUserAt) lastUserAt = chatLastUserAt;
+    }
     return { ...agent, status, preview, lastUserAt, unread: replyUnread(agent.id, latest?.createdAt || 0, status), alerts: alertBadge(agent.id), task: task?.title, waiting: task?.waitingForAgent, queued: !!queued || !!waiting,
       batchIdle: !!agent.temporaryBatch && !backgroundPending && !pendingWork(worker),
       workspace: conversation?.workspace || agent.workspace || worker.settings.workspace, modeLabel: worker.presets.find(p => p.id === worker.settings.mode)?.label || autoEffortLabel(worker.settings.mode) || 'Auto',
@@ -2528,6 +2693,7 @@ function backgroundWait(session) {
   return count ? `is waiting on ${count} background task${count === 1 ? '' : 's'}` : '';
 }
 
+let lastBackgroundTasksKey = null;
 function renderBackgroundTasks() {
   const session = current();
   const tasks = runningTasks(session);
@@ -2535,6 +2701,11 @@ function renderBackgroundTasks() {
     closeTaskOutput();
 
   const list = $('#background-tasks');
+  const activeOutput = taskOutput?.sessionId === session?.id ? taskOutput : null;
+  const tasksKey = JSON.stringify([session?.id || null, tasks, activeOutput]);
+  if (tasksKey === lastBackgroundTasksKey) return;
+  lastBackgroundTasksKey = tasksKey;
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset : null;
   list.replaceChildren();
   list.hidden = !tasks.length;
   for (const task of tasks) {
@@ -2548,6 +2719,8 @@ function renderBackgroundTasks() {
       const open = taskOutput?.taskId === task.id;
       const output = element('button', 'compact-action', open ? 'Hide output' : 'Output');
       output.type = 'button';
+      output.dataset.taskId = task.id;
+      output.dataset.taskAction = 'output';
       output.onclick = () => {
         if (!open)
           return openTaskOutput(session.id, task.id);
@@ -2559,6 +2732,8 @@ function renderBackgroundTasks() {
     }
     const stop = element('button', 'compact-action', 'Stop');
     stop.type = 'button';
+    stop.dataset.taskId = task.id;
+    stop.dataset.taskAction = 'stop';
     stop.title = 'Stop only this task; the chat and its other tasks go on';
     stop.setAttribute('aria-label', `Stop background task: ${task.description}`);
     stop.onclick = async () => {
@@ -2577,6 +2752,71 @@ function renderBackgroundTasks() {
       output.scrollTop = output.scrollHeight; // the newest lines, like a terminal
     }
   }
+  if (focused?.taskId && focused?.taskAction) {
+    [...list.querySelectorAll('button')].find(b => b.dataset.taskId === focused.taskId && b.dataset.taskAction === focused.taskAction && !b.disabled)?.focus({ preventScroll: true });
+  }
+}
+
+let lastSessionIconKey = '';
+let lastQueueKey = '';
+function renderMessageQueue(session, ready) {
+  const queueEl = $('#message-queue');
+  // The user's queued messages, also those the Secondary model reads or holds (2026-11-06, the user: they are the user's,
+  // not its queue). Only the steps it split off show in the chat instead (renderMessages).
+  const items = (session?.queue || []).filter(message => !message.agentReply && !message.sending && !message.step);
+  const revise = !!(session?.delegation && !session.delegation.delivered && !session.delegation.cancelled);
+  const sendAction = (state.busy && !session?.groupTurn) || revise ? 'steer' : 'send';
+  const steerBlocked = !!(state.busy && (state.busy !== selectedId || (!revise && ((!session?.turnId && providerCaps(session?.activeProvider).steer && !state.coordinator) || session?.compacting))));
+  const steerTitle = sendAction === 'steer' && !revise ? sendNowTitle(session?.activeProvider) : '';
+  const queueKey = JSON.stringify([
+    session?.id || null,
+    items.map(m => [m.id, !!m.waiting, m.error || '', !!m.triage, m.text, m.images?.length || 0, m.note || '', m.ack?.text || '', !!m.mayCancel, !!m.uncertain]),
+    revise, session?.delegation?.state || null, !!session?.queueSending, !!session?.compacting,
+    !!session?.groupTurn, ready, sendAction, steerBlocked, steerTitle,
+  ]);
+  if (queueKey === lastQueueKey) return;
+  lastQueueKey = queueKey;
+  const focused = queueEl.contains(document.activeElement) ? document.activeElement.dataset : null;
+  const rows = [];
+  for (const message of items) {
+    const row = element('div', 'queued-message');
+    const text = element('span', '', `${message.waiting ? 'Waiting' : message.error ? 'Paused' : message.triage ? 'Reading' : 'Queued'}: ${message.text}${message.images.length ? ` (${message.images.length} images)` : ''}`);
+    text.title = message.waiting ? 'Claude has this message and takes it after its current step.' : message.triage ? 'The Secondary model is reading this message.' : message.error || message.text;
+    // The Secondary model's note on a message it holds (when it runs, or its question) and its reply, which goes into the
+    // chat with the message when it runs (controller/direct-answer.cjs).
+    if (message.note) text.append(element('small', 'queued-note', message.note));
+    if (message.ack?.text) text.append(element('small', 'queued-note', message.ack.text));
+    // The Secondary model only suggests removing it (suggestDrop); the user decides with ×.
+    if (message.mayCancel) text.append(element('small', 'queued-note', 'A newer message may cancel this one. Remove it with × if so.'));
+    row.append(text);
+    for (const [action, label] of [[sendAction, 'Send now'], ['edit', '✎'], ['remove', '×']]) {
+      const button = element('button', 'compact-action', label);
+      button.type = 'button';
+      button.classList.add(`queue-${action}`);
+      button.dataset.messageId = message.id;
+      button.dataset.queueAction = action;
+      if (action === 'steer' && !revise) button.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 5v7a3 3 0 0 1-3 3H5m4-4-4 4 4 4"/></svg><span>Send now</span>';
+      if (action === 'edit') button.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15Z"/></svg>';
+      if (action === 'remove') button.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
+      button.setAttribute('aria-label', action === 'remove' ? 'Remove queued message' : action === 'edit' ? 'Edit queued message' : label);
+      // Send now waits while the Secondary model reads the message (queuedMessage refuses it meanwhile).
+      button.disabled = (['steer', 'send'].includes(action) && message.triage) ||
+        (action === 'steer' && (revise && !['queued', 'running'].includes(session.delegation.state))) || !!session.queueSending || (action !== 'steer' && message.waiting) || (action !== 'remove' && (message.uncertain || (action !== 'edit' && (!ready || steerBlocked))));
+      button.title = ['steer', 'send'].includes(action) && message.triage ? 'The Secondary model is still reading this message'
+        : action !== 'steer' && message.waiting ? 'Claude already has this message'
+        : action === 'edit' ? 'Move back to the composer to edit and resend'
+        : action === 'send' && session.groupTurn ? 'Stop the current group reply, then send this message'
+        : action === 'steer' && !revise ? steerTitle
+          : button.getAttribute('aria-label');
+      button.onclick = () => queueAction(session.id, message.id, action);
+      row.append(button);
+    }
+    rows.push(row);
+  }
+  queueEl.replaceChildren(...rows);
+  if (focused?.messageId && focused?.queueAction) {
+    [...queueEl.querySelectorAll('button')].find(b => b.dataset.messageId === focused.messageId && b.dataset.queueAction === focused.queueAction && !b.disabled)?.focus({ preventScroll: true });
+  }
 }
 
 function render() {
@@ -2589,7 +2829,13 @@ function render() {
   $('#route-preview').hidden = !!state.coordinator;
   const ready = state.connection === 'ready';
   $('#session-title').textContent = session?.group ? session.title : state.agents?.find(a => a.id === selectedAgent)?.name || 'Assistant';
-  $('#session-icon').replaceChildren(HarnessMosaic.icon(session?.group ? session.id : selectedAgent, !session?.group && selectedAgent === 'main'));
+  const iconAgent = session?.group ? session.id : selectedAgent;
+  const iconIsHub = !session?.group && selectedAgent === 'main';
+  const sessionIconKey = `${iconAgent}\0${iconIsHub}`;
+  if (sessionIconKey !== lastSessionIconKey) {
+    lastSessionIconKey = sessionIconKey;
+    $('#session-icon').replaceChildren(HarnessMosaic.icon(iconAgent, iconIsHub));
+  }
   const readOnly = readOnlyNote();
   $('#prompt').placeholder = readOnly || `Message ${$('#session-title').textContent}…`;
   $('#prompt').readOnly = !!readOnly;
@@ -2629,43 +2875,7 @@ function render() {
   $('#welcome').hidden = chatSessions(session).some(chat => chat.items.length || chat.pendingMessage);
   renderSendButton();
   renderGoalBar();
-  $('#message-queue').replaceChildren();
-  // The user's queued messages, also those the Secondary model reads or holds (2026-11-06, the user: they are the user's,
-  // not its queue). Only the steps it split off show in the chat instead (renderMessages).
-  for (const message of (session?.queue || []).filter(message => !message.agentReply && !message.sending && !message.step)) {
-    const revise = session.delegation && !session.delegation.delivered && !session.delegation.cancelled;
-    const row = element('div', 'queued-message');
-    const text = element('span', '', `${message.waiting ? 'Waiting' : message.error ? 'Paused' : message.triage ? 'Reading' : 'Queued'}: ${message.text}${message.images.length ? ` (${message.images.length} images)` : ''}`);
-    text.title = message.waiting ? 'Claude has this message and takes it after its current step.' : message.triage ? 'The Secondary model is reading this message.' : message.error || message.text;
-    // The Secondary model's note on a message it holds (when it runs, or its question) and its reply, which goes into the
-    // chat with the message when it runs (controller/direct-answer.cjs).
-    if (message.note) text.append(element('small', 'queued-note', message.note));
-    if (message.ack?.text) text.append(element('small', 'queued-note', message.ack.text));
-    // The Secondary model only suggests removing it (suggestDrop); the user decides with ×.
-    if (message.mayCancel) text.append(element('small', 'queued-note', 'A newer message may cancel this one. Remove it with × if so.'));
-    row.append(text);
-    for (const [action, label] of [[(state.busy && !session.groupTurn) || revise ? 'steer' : 'send', 'Send now'], ['edit', '✎'], ['remove', '×']]) {
-      const button = element('button', 'compact-action', label);
-      button.type = 'button';
-      button.classList.add(`queue-${action}`);
-      if (action === 'steer' && !revise) button.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 5v7a3 3 0 0 1-3 3H5m4-4-4 4 4 4"/></svg><span>Send now</span>';
-      if (action === 'edit') button.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 5 4 4M4 20l4-1L20 7a2.8 2.8 0 0 0-4-4L4 15Z"/></svg>';
-      if (action === 'remove') button.innerHTML = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>';
-      button.setAttribute('aria-label', action === 'remove' ? 'Remove queued message' : action === 'edit' ? 'Edit queued message' : label);
-      // Send now waits while the Secondary model reads the message (queuedMessage refuses it meanwhile).
-      button.disabled = (['steer', 'send'].includes(action) && message.triage) ||
-        (action === 'steer' && (revise && !['queued', 'running'].includes(session.delegation.state))) || !!session.queueSending || (action !== 'steer' && message.waiting) || (action !== 'remove' && (message.uncertain || (action !== 'edit' && (!ready || (state.busy && (state.busy !== selectedId || (!revise && ((!session.turnId && providerCaps(session.activeProvider).steer && !state.coordinator) || session.compacting))))))));
-      button.title = ['steer', 'send'].includes(action) && message.triage ? 'The Secondary model is still reading this message'
-        : action !== 'steer' && message.waiting ? 'Claude already has this message'
-        : action === 'edit' ? 'Move back to the composer to edit and resend'
-        : action === 'send' && session.groupTurn ? 'Stop the current group reply, then send this message'
-        : action === 'steer' && !revise ? sendNowTitle(session.activeProvider)
-          : button.getAttribute('aria-label');
-      button.onclick = () => queueAction(session.id, message.id, action);
-      row.append(button);
-    }
-    $('#message-queue').append(row);
-  }
+  renderMessageQueue(session, ready);
   renderBackgroundTasks();
   $('#send').disabled = ((!ready || (state.coordinator && !currentMode())) && !knownCommand($('#prompt').value)) || missingMessage($('#prompt').value) || !!session?.queueSending || !!session?.compacting || (state.busy && state.busy !== selectedId && !state.coordinator) || changingPermissions || submitting || readingImages || (!$('#prompt').value.trim() && !attachedImages().length && !attachedFiles().length);
   renderImages();
@@ -2917,11 +3127,12 @@ function renderJobActivity(session) {
   const jobs = conversationJobs(session);
   const runs = fleetState?.artifactRuns || [];
   const downloads = fleetState?.downloads || { active: 0 };
-  const queued = [...(session?.queue || []), ...(session?.items || []).flatMap(item => item.pendingReply ? [item.pendingReply] : [])];
+  const stats = chatItemStats(session);
+  const queued = [...(session?.queue || []), ...stats.pendingReplies];
   const replies = queued.filter(message => message.agentReply && !message.agentMail).length;
   const mail = queued.filter(message => message.agentMail).length;
   const owner = state.agents?.find(agent => agent.id === selectedAgent)?.name || 'Assistant';
-  const comparisonBatches = new Set((session?.items || []).filter(item => item.comparisonId && item.hubBatch).map(item => item.hubBatch.id));
+  const comparisonBatches = stats.comparisonBatches;
   const batch = Object.values(fleetState?.batchReports || {}).findLast(report => report.sessionId === session?.id && !comparisonBatches.has(report.id));
   const key = JSON.stringify([session?.id, session?.queuePaused, jobs, runs, downloads, queued.map(message => message.id), replies, mail, owner, batch?.id, batch?.summary]);
   if (key === jobActivityKey) return;
@@ -2939,8 +3150,9 @@ function renderJobActivity(session) {
   if (batch) {
     const report = element('button', 'compact-action', 'Batch report'); report.type = 'button';
     report.onclick = () => {
+      ensureAllMessagesRendered();
       const target = [...document.querySelectorAll('.batch-report')].find(node => node.dataset.batchId === batch.id);
-      if (target) { target.open = true; target.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
+      if (target) { chatFollowing = false; target.open = true; target.scrollIntoView({ block: 'center', behavior: 'smooth' }); }
     };
     $('#job-activity-list').append(report);
   }
@@ -3011,11 +3223,14 @@ function renderArtifacts(records, sessionId, receiptId) {
 
 const { reportAnswer } = HarnessReports;
 
-function renderMarkdown(body, text, images = new Map()) {
-  body.innerHTML = DOMPurify.sanitize(marked.parse(text, { breaks: true }), {
+function renderMarkdownHTML(text) {
+  return DOMPurify.sanitize(marked.parse(text, { breaks: true }), {
     FORBID_TAGS: ['img', 'style', 'iframe', 'form', 'input', 'button', 'video', 'audio', 'svg', 'math'],
     FORBID_ATTR: ['style'],
   });
+}
+
+function hydrateMarkdown(body, images = new Map()) {
   for (const equation of body.querySelectorAll('[data-equation]')) {
     try { katex.render(decodeURIComponent(equation.dataset.equation), equation, { displayMode: equation.dataset.display === 'true', throwOnError: false, trust: false, maxExpand: 100, maxSize: 20 }); }
     catch { equation.textContent = 'Equation could not be displayed.'; }
@@ -3040,6 +3255,170 @@ function renderMarkdown(body, text, images = new Map()) {
     link.append(image); holder.replaceWith(link);
     if (!images.has(target)) images.set(target, api.linkImage(target));
     images.get(target).then(url => { image.src = url; }, () => link.replaceChildren(alt || target));
+  }
+}
+
+function renderMarkdown(body, text, images = new Map()) {
+  body._stream = null;
+  body.innerHTML = renderMarkdownHTML(text);
+  hydrateMarkdown(body, images);
+}
+
+// Splits streaming Markdown into a completed top-level prefix and trailing active block so streaming ticks
+// only re-parse, sanitize, and KaTeX-render the tail.
+const HTML_VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
+function updateHtmlTagStack(line, stack) {
+  // Ignore inline code spans when scanning raw HTML tags on a line.
+  const cleaned = line.replace(/`+[^`]*`+/g, '');
+  const tagRe = /<(\/)?([A-Za-z][A-Za-z0-9-]*)(?:\s[^<>]*?)?(\/)?>/g;
+  let match;
+  while ((match = tagRe.exec(cleaned))) {
+    const closing = !!match[1];
+    const name = match[2].toLowerCase();
+    const selfClosing = !!match[3];
+    if (selfClosing || HTML_VOID_TAGS.has(name)) continue;
+    if (!closing) {
+      stack.push(name);
+    } else {
+      const idx = stack.lastIndexOf(name);
+      if (idx !== -1) stack.length = idx;
+    }
+  }
+}
+
+function splitStreamingMarkdown(text) {
+  if (!text || text.length < 400) return { prefix: '', tail: text || '' };
+  // Reference link definitions can match links anywhere in the message.
+  if (/^[ ]{0,3}\[[^\]\n]+\]:[ \t]*\S/m.test(text)) return { prefix: '', tail: text };
+
+  let fence = null; // { char, len }
+  let htmlEndRe = null;
+  const htmlTagStack = [];
+  let inList = false;
+  let lastNonBlankLine = '';
+  let lastSafeSplit = 0;
+  let pos = 0;
+  const len = text.length;
+
+  while (pos < len) {
+    const nl = text.indexOf('\n', pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const line = text.slice(pos, lineEnd);
+    const nextPos = nl === -1 ? len : nl + 1;
+
+    if (htmlEndRe) {
+      if (htmlEndRe.test(line)) htmlEndRe = null;
+      lastNonBlankLine = line;
+      pos = nextPos;
+      continue;
+    }
+
+    if (fence) {
+      const trimmed = line.trimStart();
+      if ((inList || line.length - trimmed.length <= 3) && trimmed[0] === fence.char) {
+        let count = 0;
+        while (trimmed[count] === fence.char) count++;
+        if (count >= fence.len && !trimmed.slice(count).trim()) fence = null;
+      }
+      lastNonBlankLine = line;
+      pos = nextPos;
+      continue;
+    }
+
+    if (!line.trim()) {
+      let scan = nextPos;
+      while (scan < len) {
+        const snl = text.indexOf('\n', scan);
+        const sEnd = snl === -1 ? len : snl;
+        const sLine = text.slice(scan, sEnd);
+        if (sLine.trim()) {
+          const safeNext =
+            htmlTagStack.length === 0 &&
+            !/^[ \t]/.test(sLine) &&
+            !/^(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/.test(sLine) &&
+            !/^>/.test(sLine) &&
+            !/^\|/.test(sLine) &&
+            !/^\|/.test(lastNonBlankLine) &&
+            !/^(?:=+|-+)[ \t]*$/.test(sLine);
+          if (safeNext) {
+            lastSafeSplit = scan;
+            inList = false;
+          }
+          break;
+        }
+        scan = snl === -1 ? len : snl + 1;
+      }
+      pos = scan;
+      continue;
+    }
+
+    const trimmed = line.trimStart();
+    const indent = line.length - trimmed.length;
+    if ((inList || indent <= 3) && (trimmed[0] === '`' || trimmed[0] === '~')) {
+      const char = trimmed[0];
+      let count = 0;
+      while (trimmed[count] === char) count++;
+      if (count >= 3 && (char !== '`' || !trimmed.slice(count).includes('`'))) {
+        fence = { char, len: count };
+        lastNonBlankLine = line;
+        pos = nextPos;
+        continue;
+      }
+    }
+
+    if (indent <= 3 && /^(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/.test(trimmed)) {
+      inList = true;
+    } else if (indent === 0 && !/^[ \t]/.test(line)) {
+      inList = false;
+    }
+
+    if (indent <= 3 && trimmed[0] === '<') {
+      if (/^<!--/.test(trimmed) && !/-->/.test(trimmed)) htmlEndRe = /-->/;
+      else if (/^<\?(?:[^?]|$)/.test(trimmed) && !/\?>/.test(trimmed)) htmlEndRe = /\?>/;
+      else if (/^<!\[CDATA\[/.test(trimmed) && !/\]\]>/.test(trimmed)) htmlEndRe = /\]\]>/;
+      else if (/^<![A-Za-z]/.test(trimmed) && !/>/.test(trimmed)) htmlEndRe = />/;
+      else {
+        const tag = /^<(pre|script|style|textarea)(?=[\s>/]|$)/i.exec(trimmed);
+        if (tag && !new RegExp(`</${tag[1]}>`, 'i').test(trimmed)) {
+          htmlEndRe = new RegExp(`</${tag[1]}>`, 'i');
+        }
+      }
+    }
+    if (!htmlEndRe && line.includes('<')) updateHtmlTagStack(line, htmlTagStack);
+
+    lastNonBlankLine = line;
+    pos = nextPos;
+  }
+
+  if (lastSafeSplit <= 0 || lastSafeSplit >= len) return { prefix: '', tail: text };
+  return { prefix: text.slice(0, lastSafeSplit), tail: text.slice(lastSafeSplit) };
+}
+
+function renderStreamingMarkdown(body, text, images = new Map()) {
+  const { prefix, tail } = splitStreamingMarkdown(text);
+  if (!prefix) {
+    renderMarkdown(body, text, images);
+    return;
+  }
+  const prev = body._stream;
+  if (prev && prev.prefix === prefix) {
+    while (body.childNodes.length > prev.prefixCount) body.lastChild.remove();
+  } else if (prev && prefix.startsWith(prev.prefix) && prev.prefix.length > 0) {
+    while (body.childNodes.length > prev.prefixCount) body.lastChild.remove();
+    const added = prefix.slice(prev.prefix.length);
+    const addedContainer = document.createElement('div');
+    renderMarkdown(addedContainer, added, images);
+    body.append(...addedContainer.childNodes);
+    prev.prefix = prefix;
+    prev.prefixCount = body.childNodes.length;
+  } else {
+    renderMarkdown(body, prefix, images);
+    body._stream = { prefix, prefixCount: body.childNodes.length };
+  }
+  if (tail) {
+    const tailContainer = document.createElement('div');
+    renderMarkdown(tailContainer, tail, images);
+    body.append(...tailContainer.childNodes);
   }
 }
 
@@ -3324,13 +3703,13 @@ function providerConnectionSummary() {
 // Who wrote a reply: the provider of its turn's route (so older replies are labelled too). API providers run on the
 // Codex runtime; a reply without a turn (older data) was Codex's.
 const WRITERS = { codex: 'Codex CLI', 'claude-cli': 'Claude CLI', 'cursor-cli': 'Cursor CLI', 'native:muse': 'Muse Code CLI', 'native:antigravity': 'Antigravity CLI', 'native:deepseek': 'DeepSeek Harness CLI' };
-function writer(item, session) {
+function writer(item, session, routeIndex = null) {
   if (item.groupSpeaker) return item.groupSpeaker.name;
   if (item.type === 'plan') return 'Plan';
   if (item.commandFailure) return 'Harness';
   if (item.tldr || item.advisor) return WRITERS[item.provider || 'codex'] || 'Codex CLI';
   if (item.routeLabel === 'Jev · quick answer') return 'Jev';
-  const route = item.turnId ? (session.routes || []).find(r => r.turnId === item.turnId) : null;
+  const route = item.turnId ? (routeIndex ? routeIndex.routeByTurnId.get(item.turnId) : (session.routes || []).find(r => r.turnId === item.turnId)) : null;
   return WRITERS[route?.provider || 'codex'] || 'Codex CLI';
 }
 
@@ -3440,13 +3819,107 @@ function renderImageGeneration(item, node, session, who) {
   node.replaceChildren(label, body, ...(actions.childNodes.length ? [actions] : []));
 }
 
-function renderMessages(session) {
+function renderThinking(node, updates, active) {
+  let details = node.firstElementChild;
+  if (!details?.matches('details.chat-thinking')) {
+    details = element('details', 'chat-thinking');
+    details.append(element('summary'), element('ul'));
+    node.className = 'message';
+    node.replaceChildren(details);
+  }
+  // Treat provider text as text, not HTML. A streamed bold heading can still be missing its closing delimiter.
+  const plain = text => text.trim().replace(/\*\*([^*\n]*?)(?:\*\*|\*?$)/gm, '$1').trim();
+  const summaries = updates.map(update => plain(update.text || ''));
+  const latest = summaries.findLast(Boolean);
+  const count = updates.length + (updates.length === 1 ? ' update' : ' updates');
+  details.firstElementChild.textContent = active ? (latest ? 'Thinking · ' + latest : 'Thinking') : 'Thinking · ' + count;
+  const lines = updates.flatMap((update, index) => {
+    const title = update.title?.trim();
+    const text = summaries[index] || (title && !/^(?:thinking|reasoning(?: summary)?)$/i.test(title) ? plain(title) : '');
+    return text ? [element('li', '', text)] : [];
+  });
+  details.lastElementChild.replaceChildren(...(lines.length ? lines : [element('li', '', 'No summary provided.')]));
+}
+
+function buildRouteIndex(routes) {
+  const maintenanceMessageIds = new Set();
+  const maintenanceTurnIds = new Set();
+  const routeByMessageId = new Map();
+  const routeByTurnId = new Map();
+  for (const route of routes || []) {
+    if (route.wikiMaintenanceTaskId) {
+      if (route.messageId !== undefined) maintenanceMessageIds.add(route.messageId);
+      if (route.turnId) maintenanceTurnIds.add(route.turnId);
+    }
+    if (route.messageId !== undefined && !routeByMessageId.has(route.messageId)) routeByMessageId.set(route.messageId, route);
+    if (route.turnId && !routeByTurnId.has(route.turnId)) routeByTurnId.set(route.turnId, route);
+  }
+  return { maintenanceMessageIds, maintenanceTurnIds, routeByMessageId, routeByTurnId };
+}
+
+function sliceMessageWindow(visible, windowSize = INITIAL_MESSAGE_WINDOW, anchorId = null) {
+  if (!Number.isFinite(windowSize) || windowSize >= visible.length) {
+    return { shown: visible, hiddenCount: 0 };
+  }
+  const size = Math.max(0, windowSize);
+  let start = visible.length - size;
+  if (anchorId) {
+    const anchorIdx = visible.findIndex(entry => entry.item?.id === anchorId);
+    if (anchorIdx >= 0 && anchorIdx < start) start = anchorIdx;
+  }
+  return {
+    shown: size === 0 && !anchorId ? [] : visible.slice(start),
+    hiddenCount: start,
+  };
+}
+
+function expandMessageWindow(step = MESSAGE_WINDOW_STEP) {
+  const container = $('#conversation');
+  const session = current();
+  if (!session || hiddenMessageCount <= 0) return;
+  expandingMessageWindow = true;
+  try {
+    const oldScrollHeight = container.scrollHeight;
+    const oldScrollTop = container.scrollTop;
+    const currentShown = messageNodes.size;
+    messageWindow = step === Infinity ? Infinity : Math.max(messageWindow, currentShown) + step;
+    windowAnchorId = null;
+    chatFollowing = false;
+    renderMessages(session, { scroll: false });
+    if (step !== Infinity) {
+      const delta = container.scrollHeight - oldScrollHeight;
+      if (delta > 0) container.scrollTo({ top: oldScrollTop + delta, behavior: 'instant' });
+    }
+  } finally {
+    expandingMessageWindow = false;
+  }
+}
+
+function ensureAllMessagesRendered() {
+  if (hiddenMessageCount > 0 && current()) {
+    messageWindow = Infinity;
+    windowAnchorId = null;
+    renderMessages(current(), { scroll: false });
+  }
+}
+
+function renderMessages(session, { scroll = true } = {}) {
   const container = $('#conversation');
   // A different bot's chat opens at its end, whatever the old chat's scroll position was.
   const switched = renderedSession !== selectedId;
-  if (switched) { chatFollowing = true; $('#messages').replaceChildren(); messageNodes.clear(); renderedSession = selectedId; }
+  if (switched) {
+    chatFollowing = true;
+    messageWindow = INITIAL_MESSAGE_WINDOW;
+    windowAnchorId = null;
+    lastRenderedFirstId = null;
+    hiddenMessageCount = 0;
+    $('#messages').replaceChildren();
+    messageNodes.clear();
+    renderedSession = selectedId;
+  }
   const ids = new Set();
   const chats = chatSessions(session);
+  const routeIndices = new Map(chats.map(chat => [chat, buildRouteIndex(chat.routes)]));
   const entries = chats.flatMap(chat => {
     let at = chat.created || 0;
     return [...chat.items, ...(chat.pendingMessage ? [chat.pendingMessage] : []), ...(chat.pendingMessage && chat.pendingColdStep ? [chat.pendingColdStep] : []),
@@ -3458,24 +3931,60 @@ function renderMessages(session) {
   if (chats.length > 1) entries.sort((a, b) => a.at - b.at);
   // Settings > General > Tool and helper steps in chat off: only the conversation shows; the rest stays in the activity log.
   const hideSteps = state.settings.hideSteps !== false; // steps are hidden by default
-  for (const { item, session } of entries) {
-    const maintenance = (session.routes || []).filter(route => route.wikiMaintenanceTaskId);
+  const visible = [];
+  let thinking = null;
+  for (const entry of entries) {
+    const { item, session } = entry;
+    if (thinking && (thinking.session !== session || (item.turnId && item.turnId !== thinking.item.turnId) ||
+        item.type === 'userMessage' || item.type === 'agentMessage')) thinking = null;
+    const routeIndex = routeIndices.get(session);
+    const messageKey = item.clientId || item.id;
+    const isMaintenance = (messageKey !== undefined && routeIndex.maintenanceMessageIds.has(messageKey)) ||
+      (item.turnId && routeIndex.maintenanceTurnIds.has(item.turnId));
     // bellOnly: a notification (e.g. the test pool's passed and skipped tests) listed in the bot's bell, not the chat.
-    if (item.internal || item.agentReply || item.bellOnly || maintenance.some(route => route.messageId === (item.clientId || item.id) || (route.turnId && route.turnId === item.turnId))) continue;
+    if (item.internal || item.agentReply || item.bellOnly || isMaintenance) continue;
     if (item.type === 'info' && state.settings.showInfo === false) continue;
     // A /tldr summary and an advisor's advice show even with steps hidden.
     if (hideSteps && !CHAT_ITEM_TYPES.has(item.type) && !item.tldr && !item.advisor && !item.commandFailure) continue;
+    if (item.type === 'info' && item.kind === 'reasoning') {
+      if (thinking && item.turnId) { thinking.updates.push(item); continue; }
+      thinking = entry;
+      entry.updates = [item];
+    } else thinking = null;
+    visible.push(entry);
+  }
+  if (chatFollowing) windowAnchorId = null;
+  const { shown, hiddenCount } = sliceMessageWindow(visible, messageWindow, chatFollowing ? null : windowAnchorId);
+  hiddenMessageCount = hiddenCount;
+  lastRenderedFirstId = shown[0]?.item?.id || null;
+  if (!chatFollowing && hiddenCount > 0 && !windowAnchorId && lastRenderedFirstId) {
+    windowAnchorId = lastRenderedFirstId;
+  }
+  let streamingItemId = null;
+  for (let i = shown.length - 1; i >= 0; i--) {
+    const candidate = shown[i];
+    if (!candidate.updates && (candidate.item.type === 'agentMessage' || candidate.item.type === 'plan') &&
+        state.busy === candidate.session.id && candidate.item.turnId && candidate.session.turnId === candidate.item.turnId) {
+      streamingItemId = candidate.item.id;
+      break;
+    }
+  }
+  for (const { item, session, updates } of shown) {
     ids.add(item.id);
     let entry = messageNodes.get(item.id);
-    const selected = item.type === 'userMessage' ? session.routes.find(r => r.messageId === (item.clientId || item.id)) : null;
+    const routeIndex = routeIndices.get(session);
+    const messageKey = item.clientId || item.id;
+    const selected = item.type === 'userMessage' && messageKey !== undefined ? routeIndex.routeByMessageId.get(messageKey) || null : null;
     const routine = item.routineRun?.id === 'test-pool' ? 'Test pool' : 'Routine · ' + item.routineRun?.name;
-    const who = item.type === 'userMessage' ? item.routineRun ? routine : 'You' : writer(item, session);
+    const who = item.type === 'userMessage' ? item.routineRun ? routine : 'You' : writer(item, session, routeIndex);
     // A comparison's batch report is replaced by its comparison card.
     const batch = item.hubBatch && !item.comparisonId && fleetState?.batchReports?.[item.hubBatch.id];
     // Updates carry only the messages and routes that changed (chatDelta), so an unchanged one is the object drawn last
     // time: encoding every message took 3.4-4.9 ms per render on a 5,500-message chat (2026-11-12).
-    const parts = [item, selected, who, batch, hideSteps];
-    if (entry?.parts?.every((part, index) => part === parts[index])) continue;
+    const activeThinking = updates && !!item.turnId && session.turnId === item.turnId;
+    const isStreaming = !updates && item.id === streamingItemId;
+    const parts = updates ? [activeThinking, ...updates] : [item, selected, who, batch, hideSteps, isStreaming];
+    if (entry?.parts?.length === parts.length && entry.parts.every((part, index) => part === parts[index])) continue;
     const signature = JSON.stringify(parts);
     if (entry?.signature === signature) { entry.parts = parts; continue; }
     if (!entry) {
@@ -3486,15 +3995,19 @@ function renderMessages(session) {
     const node = entry.node;
     const batchOpened = node.querySelector('.batch-report:not(.comparison-card)')?.open || false;
     const comparisonOpened = node.querySelector('.comparison-card')?.open ?? true;
-    if (item.type === 'info') {
+    if (updates) {
+      entry.streamBody = null; entry.streamChromeKey = '';
+      renderThinking(node, updates, activeThinking);
+    } else if (item.type === 'info') {
+      entry.streamBody = null; entry.streamChromeKey = '';
       node.className = 'message chat-info';
-      const heading = element('h3', 'chat-info-heading');
       const infoTitle = { agent: 'Agent', reasoning: 'Reasoning', progress: 'Progress' }[item.kind];
-      heading.append(element('strong', '', 'Info'), element('span', '', item.title || infoTitle || 'Update'));
+      const heading = element('h3', 'chat-info-heading', item.title || infoTitle || 'Update');
       if (item.status) heading.append(element('span', 'muted', item.status));
       node.replaceChildren(heading);
       if (item.text) node.append(element('div', 'chat-info-text', item.text));
     } else if (item.type === 'agentMail') {
+      entry.streamBody = null; entry.streamChromeKey = '';
       node.className = 'message';
       const details = element('details', 'activity'); details.open = node.querySelector('details')?.open || false;
       details.append(element('summary', '', item.amendment ? `Assignment update from ${item.fromName} · ${item.amendment.state === 'applied' ? 'Applied' : 'Received'} · revision ${item.amendment.revision}`
@@ -3508,49 +4021,68 @@ function renderMessages(session) {
         details.append(open);
       }
       node.replaceChildren(details);
-    } else if (item.type === 'agentResult') renderAgentResult(item, node, session);
+    } else if (item.type === 'agentResult') { entry.streamBody = null; entry.streamChromeKey = ''; renderAgentResult(item, node, session); }
     // A /tldr summary reads like a normal answer: bubble, Copy, time and model label.
-    else if (item.type === 'notice' && !item.tldr && !item.advisor && !item.commandFailure) renderNotice(item, node, session);
+    else if (item.type === 'notice' && !item.tldr && !item.advisor && !item.commandFailure) { entry.streamBody = null; entry.streamChromeKey = ''; renderNotice(item, node, session); }
     else if (item.type === 'agentArtifact' && item.localOnly) {
+      entry.streamBody = null; entry.streamChromeKey = '';
       node.className = 'message';
       node.replaceChildren(element('div', 'message-label', 'Artifact available'), renderArtifacts([item.artifact], session.id, item.id));
     }
-    else if (item.type === 'imageGeneration') renderImageGeneration(item, node, session, who);
+    else if (item.type === 'imageGeneration') { entry.streamBody = null; entry.streamChromeKey = ''; renderImageGeneration(item, node, session, who); }
     else if (item.type === 'userMessage' || item.type === 'agentMessage' || item.type === 'plan' || item.tldr || item.advisor || item.commandFailure) {
       const user = item.type === 'userMessage';
-      node.className = `message ${user ? 'user' : item.phase === 'commentary' ? 'commentary' : 'assistant'}`;
-      node.tabIndex = 0;
-      const label = element('div', 'message-label', who);
+      const className = `message ${user ? 'user' : item.phase === 'commentary' ? 'commentary' : 'assistant'}`;
       const routeLabel = selected?.label || item.routeLabel;
-      if (routeLabel && !user) label.append(element('span', 'model-label', routeLabel));
-      const body = element('div', 'message-body');
       const reply = user ? null : taskLine(item.text || '');
       const sourceText = user ? item.content.filter(c => c.type === 'text').map(c => c.text).join('\n') : reply.text;
       const attachment = user ? HarnessFiles.unpack(sourceText, item.fileMessage) : null;
       const text = attachment?.displayText ?? sourceText;
+      const timestamp = item.createdAt || selected?.at;
+      const chromeKey = isStreaming && !user && !item.hubComparison
+        ? JSON.stringify([className, who, routeLabel || '', !!item.groupSpeaker, timestamp || 0, !!text, reply?.status || null, item.groupStance || null])
+        : '';
+      if (isStreaming && entry.streamBody && entry.streamChromeKey === chromeKey) {
+        entry.copyText = sourceText;
+        renderStreamingMarkdown(entry.streamBody, text, node.linkedImages ??= new Map());
+        continue;
+      }
+      node.className = className;
+      node.tabIndex = 0;
+      const label = element('div', 'message-label', who);
+      if (routeLabel && !user) label.append(element('span', 'model-label', routeLabel));
+      const body = element('div', 'message-body');
       const taskStatus = TASK_STATUS_LABELS[reply?.status] && item.phase !== 'commentary'
         ? element('span', 'task-status', TASK_STATUS_LABELS[reply.status]) : null;
       const stance = GROUP_STANCE_LABELS[item.groupStance] ? element('span', 'task-status', GROUP_STANCE_LABELS[item.groupStance]) : null;
       const actions = element('div', 'message-actions');
-      const timestamp = item.createdAt || selected?.at;
       if (timestamp) {
         const time = element('time', '', elapsedMessageTime(timestamp));
         time.dateTime = new Date(timestamp).toISOString(); time.title = new Date(timestamp).toLocaleString();
         actions.append(time);
       }
+      entry.copyText = sourceText;
       if (text) {
         const copy = element('button', 'message-copy');
         const icon = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="8" width="12" height="12" rx="3"/><path d="M9 8V6a2 2 0 0 1 2-2h7a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-2"/></svg>';
         copy.innerHTML = icon;
         copy.type = 'button'; copy.title = 'Copy message text'; copy.setAttribute('aria-label', user ? 'Copy sent message' : 'Copy reply');
         copy.onclick = async () => {
-          try { await api.copyText(sourceText); copy.textContent = '✓'; copy.title = 'Copied'; setTimeout(() => { copy.innerHTML = icon; copy.title = 'Copy message text'; }, 1500); }
+          try { await api.copyText(entry.copyText); copy.textContent = '✓'; copy.title = 'Copied'; setTimeout(() => { copy.innerHTML = icon; copy.title = 'Copy message text'; }, 1500); }
           catch (error) { notify(error); }
         };
         actions.append(copy);
       }
       if ((!user || item.routineRun) && !item.groupSpeaker) actions.append(label);
-      renderMarkdown(body, text, node.linkedImages ??= new Map());
+      if (isStreaming) {
+        renderStreamingMarkdown(body, text, node.linkedImages ??= new Map());
+        entry.streamBody = body;
+        entry.streamChromeKey = chromeKey;
+      } else {
+        renderMarkdown(body, text, node.linkedImages ??= new Map());
+        entry.streamBody = null;
+        entry.streamChromeKey = '';
+      }
       if (user) {
         for (const file of attachment?.files || []) {
           const details = element('details', 'sent-file');
@@ -3628,6 +4160,7 @@ function renderMessages(session) {
         entry.routeNode.append(details);
       }
     } else {
+      entry.streamBody = null; entry.streamChromeKey = '';
       const opened = node.querySelector('details')?.open || false;
       const details = element('details', 'activity'); details.open = opened;
       let title = item.type, detail = '', readDetail = null;
@@ -3662,19 +4195,34 @@ function renderMessages(session) {
       }
     }
   }
-  let previousNode = null;
-  for (const { item } of entries) {
+  const messagesEl = $('#messages');
+  if (hiddenCount > 0) {
+    if (!loadOlderButton) {
+      loadOlderButton = element('button', 'load-older-messages compact-action');
+      loadOlderButton.type = 'button';
+      loadOlderButton.onclick = () => expandMessageWindow(MESSAGE_WINDOW_STEP);
+    }
+    const stepCount = Math.min(MESSAGE_WINDOW_STEP, hiddenCount);
+    const label = `Show ${stepCount} earlier message${stepCount === 1 ? '' : 's'}`;
+    if (loadOlderButton.textContent !== label) loadOlderButton.textContent = label;
+    loadOlderButton.title = `${hiddenCount} earlier message${hiddenCount === 1 ? '' : 's'} hidden`;
+    if (messagesEl.firstChild !== loadOlderButton) messagesEl.prepend(loadOlderButton);
+  } else if (loadOlderButton?.parentNode) {
+    loadOlderButton.remove();
+  }
+  let previousNode = hiddenCount > 0 ? loadOlderButton : null;
+  for (const { item } of shown) {
     const entry = messageNodes.get(item.id);
     if (entry && ids.has(item.id)) for (const node of [entry.node, entry.routeNode].filter(Boolean)) {
-      const next = previousNode ? previousNode.nextSibling : $('#messages').firstChild;
-      if (next !== node) $('#messages').insertBefore(node, next);
+      const next = previousNode ? previousNode.nextSibling : messagesEl.firstChild;
+      if (next !== node) messagesEl.insertBefore(node, next);
       previousNode = node;
     }
   }
   for (const [id, entry] of messageNodes) if (!ids.has(id)) { entry.node.remove(); entry.routeNode?.remove(); messageNodes.delete(id); }
   // During a send roll the roll follows the end itself; a smooth scroll started here would take over its frames.
   // Instant: the chat's CSS smooth scrolling would animate a scrollTop assignment.
-  if (chatFollowing && !rollingToEnd) requestAnimationFrame(() => container.scrollTo({ top: container.scrollHeight, behavior: 'instant' }));
+  if (scroll && chatFollowing && !rollingToEnd) requestAnimationFrame(() => container.scrollTo({ top: container.scrollHeight, behavior: 'instant' }));
 }
 
 async function selectSession(id) {
@@ -3688,28 +4236,48 @@ async function selectSession(id) {
   if (id) try { applyState(await api.load(id)); } catch (error) { notify(error); }
 }
 
+const ATTACH_ICON_SVG = '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
+const SEND_ICON_SVG = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>';
+let attachButtonState = null;
+let sendButtonIconReady = false;
 function renderSendButton() {
   window.HarnessDictation?.render();
   const hasDraft = !!$('#prompt').value.trim() || attachedImages().length > 0 || attachedFiles().length > 0;
   const busyHere = !!selectedId && (state?.busy === selectedId || !!current()?.groupTurn);
-  $('#attach-files').disabled = readingImages || submitting || changingPermissions || !!readOnlyNote();
+  const attach = $('#attach-files');
+  attach.disabled = readingImages || submitting || changingPermissions || !!readOnlyNote();
   if (readOnlyNote())
     $('#dictate').disabled = true;
-  $('#attach-files').innerHTML = readingImages ? '…'
-    : '<svg width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>';
-  $('#attach-files').title = readingImages ? 'Reading attachments…' : 'Attach text/code files, PDF, DOCX or images';
-  $('#attach-files').setAttribute('aria-busy', String(readingImages));
+  const nextAttachState = readingImages ? 'reading' : 'idle';
+  if (attachButtonState !== nextAttachState) {
+    attachButtonState = nextAttachState;
+    attach.innerHTML = readingImages ? '…' : ATTACH_ICON_SVG;
+  }
+  attach.title = readingImages ? 'Reading attachments…' : 'Attach text/code files, PDF, DOCX or images';
+  attach.setAttribute('aria-busy', String(readingImages));
   const watchingWork = state?.watching && current()?.delegation && !current().delegation.delivered;
-  $('#send').hidden = watchingWork || (busyHere && !hasDraft);
-  $('#send').innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>';
-  $('#send').title = state?.busy ? 'Queue message' : 'Send message';
-  $('#send').setAttribute('aria-label', $('#send').title);
-  const checking = (current()?.tasks || []).some(task => task.state === 'checking' || task.state === 'correcting');
-  $('#stop').hidden = watchingWork || current()?.delegation?.state === 'queued' || checking ? false : !busyHere || hasDraft;
+  const send = $('#send');
+  const stop = $('#stop');
+  const sendHidden = watchingWork || (busyHere && !hasDraft);
+  const stopHidden = watchingWork || current()?.delegation?.state === 'queued' || (current()?.tasks || []).some(task => task.state === 'checking' || task.state === 'correcting') ? false : !busyHere || hasDraft;
+  const layoutButtonsChanged = send.hidden !== sendHidden || stop.hidden !== stopHidden;
+  send.hidden = sendHidden;
+  if (!sendButtonIconReady) {
+    sendButtonIconReady = true;
+    send.innerHTML = SEND_ICON_SVG;
+  }
+  const sendTitle = state?.busy ? 'Queue message' : 'Send message';
+  if (send.title !== sendTitle) {
+    send.title = sendTitle;
+    send.setAttribute('aria-label', sendTitle);
+  }
+  stop.hidden = stopHidden;
+  if (layoutButtonsChanged) composerLayoutDirty = true;
   resizeComposer();
 }
 
-async function updatePreview() {
+function updatePreview(typing = false) {
+  clearTimeout(routePreviewTimer);
   renderSendButton();
   renderSlashMenu();
   const version = ++routeVersion;
@@ -3730,16 +4298,25 @@ async function updatePreview() {
     return;
   }
   // Auto effort: the effort is picked when the message is sent, so typing shows the model on Auto effort, not a guess.
-  const auto = autoEffortLabel(currentMode());
+  const mode = currentMode();
+  const auto = autoEffortLabel(mode);
   if (auto) {
     $('#route-preview').replaceChildren(element('span', 'route-dot'), element('strong', '', auto));
     return;
   }
-  try {
-    const selected = await api.preview(selectedId, prompt, currentMode());
-    if (version !== routeVersion) return;
-    $('#route-preview').replaceChildren(element('span', 'route-dot'), element('strong', '', selected.provisional ? 'Auto' : selected.label), element('span', '', selected.reason));
-  } catch (error) { notify(error); }
+  const id = selectedId, agent = selectedAgent;
+  const stillCurrent = () => version === routeVersion && id === selectedId && agent === selectedAgent &&
+    !state?.coordinator && prompt === $('#prompt').value && mode === currentMode();
+  async function requestPreview() {
+    if (!stillCurrent()) return;
+    try {
+      const selected = await api.preview(id, prompt, mode);
+      if (stillCurrent()) $('#route-preview').replaceChildren(element('span', 'route-dot'), element('strong', '', selected.provisional ? 'Auto' : selected.label), element('span', '', selected.reason));
+    } catch (error) { if (stillCurrent()) notify(error); }
+  }
+  // Keep Send and slash suggestions immediate; only the remote lookup waits for a pause in typing.
+  if (typing) routePreviewTimer = setTimeout(requestPreview, 300);
+  else return requestPreview();
 }
 
 let reviewingExecution = null;
@@ -4661,7 +5238,7 @@ function applyPromptEdit(prompt, edit) {
   prompt.setRangeText(edit.text, edit.from, edit.to, 'end');
   prompt.dispatchEvent(new Event('input', { bubbles: true }));
 }
-$('#prompt').addEventListener('input', () => { sentHistory = null; sentHistoryIndex = -1; slashIndex = 0; slashDismissed = false; updatePreview(); });
+$('#prompt').addEventListener('input', () => { sentHistory = null; sentHistoryIndex = -1; slashIndex = 0; slashDismissed = false; updatePreview(true); });
 $('#prompt').addEventListener('focus', () => { slashDismissed = false; renderSlashMenu(); });
 $('#prompt').addEventListener('blur', hideSlashMenu);
 $('#prompt').addEventListener('keydown', event => {
@@ -5361,13 +5938,32 @@ document.addEventListener('keydown', event => {
 });
 // Ctrl+F finds text in the shown chat. Matches are painted with the CSS Highlight API, so the rendered messages are not
 // changed. ponytail: a match must sit inside one text node; words split by inline formatting are not found.
-const chatFind = { ranges: [], index: -1, frame: 0 };
+const CHAT_FIND_STREAM_THROTTLE_MS = 200;
+const chatFind = { ranges: [], index: -1, frame: 0, timer: 0, lastStreamAt: -Infinity };
 const findObserver = new MutationObserver(() => {
-  cancelAnimationFrame(chatFind.frame);
-  chatFind.frame = requestAnimationFrame(() => runChatFind(true));
+  const streaming = !!(selectedId && (state?.busy === selectedId || current()?.groupTurn));
+  if (!streaming) {
+    clearTimeout(chatFind.timer); chatFind.timer = 0;
+    cancelAnimationFrame(chatFind.frame);
+    chatFind.frame = requestAnimationFrame(() => { chatFind.frame = 0; runChatFind(true); });
+    return;
+  }
+  if (chatFind.timer) return;
+  const elapsed = performance.now() - chatFind.lastStreamAt;
+  const delay = elapsed >= CHAT_FIND_STREAM_THROTTLE_MS ? 0 : CHAT_FIND_STREAM_THROTTLE_MS - elapsed;
+  chatFind.timer = setTimeout(() => {
+    chatFind.timer = 0;
+    cancelAnimationFrame(chatFind.frame);
+    chatFind.frame = requestAnimationFrame(() => {
+      chatFind.frame = 0;
+      chatFind.lastStreamAt = performance.now();
+      runChatFind(true);
+    });
+  }, delay);
 });
 function runChatFind(keep = false, scroll = !keep) {
   const needle = $('#chat-find-input').value.toLowerCase();
+  if (needle) ensureAllMessagesRendered();
   const ranges = [];
   if (needle) {
     const walker = document.createTreeWalker($('#messages'), NodeFilter.SHOW_TEXT);
@@ -5393,8 +5989,20 @@ function showChatFindMatch(scroll) {
   const range = ranges[index];
   for (let details = range.startContainer.parentElement.closest('details:not([open])'); details; details = details.parentElement.closest('details:not([open])'))
     details.open = true;
-  const chat = $('#conversation'), box = range.getBoundingClientRect(), view = chat.getBoundingClientRect();
-  if (box.top < view.top + 40 || box.bottom > view.bottom - 20) chat.scrollTop += box.top - view.top - chat.clientHeight / 2;
+  const chat = $('#conversation'), view = chat.getBoundingClientRect();
+  const msg = range.startContainer.parentElement?.closest('.message');
+  if (msg) {
+    const msgBox = msg.getBoundingClientRect();
+    if (msgBox.bottom < view.top || msgBox.top > view.bottom) {
+      chatFollowing = false;
+      msg.scrollIntoView({ block: 'center', behavior: 'instant' });
+    }
+  }
+  const box = range.getBoundingClientRect();
+  if (box.top < view.top + 40 || box.bottom > view.bottom - 20) {
+    chatFollowing = false;
+    chat.scrollTo({ top: chat.scrollTop + box.top - view.top - chat.clientHeight / 2, behavior: 'instant' });
+  }
 }
 function stepChatFind(delta) {
   if (!chatFind.ranges.length) return;
@@ -5403,13 +6011,15 @@ function stepChatFind(delta) {
 }
 function openChatFind() {
   $('#chat-find').hidden = false;
+  ensureAllMessagesRendered();
   findObserver.observe($('#messages'), { childList: true, subtree: true, characterData: true });
   $('#chat-find-input').focus(); $('#chat-find-input').select();
   runChatFind(true, true);
 }
 function closeChatFind() {
   $('#chat-find').hidden = true;
-  findObserver.disconnect(); cancelAnimationFrame(chatFind.frame);
+  findObserver.disconnect(); clearTimeout(chatFind.timer); chatFind.timer = 0;
+  cancelAnimationFrame(chatFind.frame); chatFind.frame = 0;
   CSS.highlights.delete('chat-find'); CSS.highlights.delete('chat-find-current');
   chatFind.ranges = []; chatFind.index = -1;
   $('#prompt').focus();

@@ -385,9 +385,15 @@ class Controller extends EventEmitter {
       ...visibleData, settings: { ...this.data.settings, ...effectiveRoles, mode: plan ? 'auto' : this.data.settings.mode }, planRouting: plan, connection: this.connection, error: this.error, account: this.account, busy: this.busy,
       // directContext (history quoted to Codex) is never shown and was 14-18% of a busy chat's state, resent on every
       // streamed update (2026-11-12).
-      sessions: this.data.sessions.map(({ groupChatContext, coordinatorConversation, directContext, items, ...session }) => ({
-        ...withoutImages({ ...session, background: this.background.get(session.id), tasks: (session.tasks || []).map(({ inputImages, ...task }) => task) }),
-        items: this.stateItems(session, items) })),
+      sessions: this.data.sessions.map(session => {
+        const items = session.items || [];
+        const bg = this.background.get(session.id);
+        return {
+          ...this.stateSessionShell(session, items.length),
+          background: bg ? withoutImages(bg) : undefined,
+          items: this.stateItems(session, items),
+        };
+      }),
       routing: this.routing, routingProvider: this.routingProvider, routerModel: this.routingProvider === 'jev' ? this.smartRouter.jev?.model || JEV_MODEL : this.secondaryPick()?.model || null,
       jev: { configured: !!this.smartRouter.jev?.configured, keySaved: !!(this.smartRouter.jev?.keyStore?.configured ?? this.smartRouter.jev?.configured), enabled: this.data.settings.jevEnabled !== false, model: this.smartRouter.jev?.model || null, requestedModel: JEV_MODEL, health: this.smartRouter.jev?.health || null },
       helperCapabilities: {
@@ -502,14 +508,46 @@ class Controller extends EventEmitter {
   // and revision did not move reuses its mapped list. Most messages map to themselves, so an edit made in place still
   // shows; a tool step or a message with images (copies), or a message replaced, without a change notice shows when the
   // cache drops, every minute. ponytail: the 10-minute full state can carry such an edit up to a minute late.
+  stateSessionShell(session, itemsLength) {
+    const now = Date.now();
+    if (!this.sessionShellCache || now - this.sessionShellCache.at >= 60000) this.sessionShellCache = { at: now, chats: new Map() };
+    const mark = `${this.sharedRevision || 0}:${this.chatRevisions?.get(session.id) || 0}:${itemsLength}:${session.queue?.length || 0}:${session.tasks?.length || 0}:${session.routes?.length || 0}:${session.delegationQueue?.length || 0}:${session.pendingMessage?.error || ''}`;
+    const kept = this.sessionShellCache.chats.get(session.id);
+    const keys = Object.keys(session);
+    if (kept && kept.session === session && kept.mark === mark &&
+        kept.keys.length === keys.length &&
+        kept.keys.every((key, i) => key === keys[i] && session[key] === kept.values[i])) {
+      return kept.shell;
+    }
+    const { groupChatContext, coordinatorConversation, directContext, items, ...rest } = session;
+    const shell = withoutImages({ ...rest, tasks: (session.tasks || []).map(({ inputImages, ...task }) => task) });
+    this.sessionShellCache.chats.set(session.id, {
+      session, mark, shell, keys, values: keys.map(key => session[key]),
+    });
+    return shell;
+  }
+
   stateItems({ id, status }, items = []) {
     const now = Date.now();
     if (!this.stateItemCache || now - this.stateItemCache.at >= 60000) this.stateItemCache = { at: now, chats: new Map() };
-    const mark = `${items.length}:${status}:${this.sharedRevision || 0}:${this.chatRevisions?.get(id) || 0}`;
+    const sharedRevision = this.sharedRevision || 0;
+    const mark = `${items.length}:${status}:${sharedRevision}:${this.chatRevisions?.get(id) || 0}`;
     const kept = this.stateItemCache.chats.get(id);
     if (kept?.items === items && kept.mark === mark) return kept.mapped;
-    const mapped = items.map(stateItem);
-    this.stateItemCache.chats.set(id, { items, mark, mapped });
+    let mapped;
+    if (kept && kept.sharedRevision === sharedRevision && kept.status === status) {
+      const prefixEnd = Math.max(0, Math.min(kept.raw.length, items.length) - 50);
+      mapped = new Array(items.length);
+      for (let i = 0; i < prefixEnd; i++) {
+        mapped[i] = kept.raw[i] === items[i] ? kept.mapped[i] : stateItem(items[i]);
+      }
+      for (let i = prefixEnd; i < items.length; i++) {
+        mapped[i] = stateItem(items[i]);
+      }
+    } else {
+      mapped = items.map(stateItem);
+    }
+    this.stateItemCache.chats.set(id, { items, raw: items.slice(), mark, sharedRevision, status, mapped });
     return mapped;
   }
 
@@ -840,6 +878,8 @@ class Controller extends EventEmitter {
         await this.client.call('thread/inject_items', { threadId: session.threadId, items: [{ type: 'message', role: 'developer', content: [{ type: 'input_text', text: params.developerInstructions }] }] });
       const items = [];
       const nativeInfo = new Map();
+      const routeByTurnId = new Map();
+      for (const r of session.routes || []) if (!routeByTurnId.has(r.turnId)) routeByTurnId.set(r.turnId, r);
       let cursor = null;
       do {
         let page;
@@ -851,13 +891,22 @@ class Controller extends EventEmitter {
             const prior = nativeInfo.get(info.id);
             if (prior) Object.assign(prior, info);
             else { nativeInfo.set(info.id, info); items.push(info); }
-          } else items.push({ ...entry.item, turnId: entry.turnId, routeLabel: session.routes.find(r => r.turnId === entry.turnId)?.label });
+          } else items.push({ ...entry.item, turnId: entry.turnId, routeLabel: routeByTurnId.get(entry.turnId)?.label });
         }
         cursor = page.nextCursor;
       } while (cursor);
       if (items.length) {
+        const previous = session.items;
+        const savedById = new Map(), savedByClientId = new Map();
+        for (let i = 0; i < previous.length; i++) {
+          const saved = previous[i];
+          if (!savedById.has(saved.id)) savedById.set(saved.id, { saved, index: i });
+          if (saved.clientId && !savedByClientId.has(saved.clientId)) savedByClientId.set(saved.clientId, { saved, index: i });
+        }
         for (const item of items) {
-          const saved = session.items.find(saved => saved.id === item.id || (item.clientId && saved.clientId === item.clientId));
+          const byId = savedById.get(item.id);
+          const byClient = item.clientId ? savedByClientId.get(item.clientId) : undefined;
+          const saved = byId && byClient ? (byId.index <= byClient.index ? byId.saved : byClient.saved) : (byId || byClient)?.saved;
           item.createdAt ??= saved?.createdAt;
           if (item.type === 'plan' && !item.text && saved?.text) item.text = saved.text;
           if (item.type === 'userMessage' && saved?.clientId) {
@@ -870,17 +919,54 @@ class Controller extends EventEmitter {
           }
         }
         // Native compaction must not discard attachment snapshots or local receipts.
-        const previous = session.items;
-        const local = new Set(previous.filter(item => item.localOnly || item.fileMessage));
-        for (let i = previous.length - 1; i >= 0; i--) if (local.has(previous[i])) {
-          if (previous[i].type === 'info' && items.some(item => item.id === previous[i].id)) continue;
-          if (previous[i].fileMessage && items.some(item => item.type === 'userMessage' &&
-              (item.id === previous[i].id || (item.clientId && item.clientId === previous[i].clientId)))) continue;
-          const next = previous.slice(i + 1).find(item => items.some(remote => remote.id === item.id));
-          const index = next ? items.findIndex(item => item.id === next.id) : items.length;
-          items.splice(index, 0, previous[i]);
+        const remoteIds = new Set(), userIds = new Set(), userClientIds = new Set();
+        for (const item of items) {
+          remoteIds.add(item.id);
+          if (item.type === 'userMessage') {
+            userIds.add(item.id);
+            if (item.clientId) userClientIds.add(item.clientId);
+          }
         }
-        session.items = items.filter(item => item.type === 'info' || this.visible(item) || local.has(item));
+        const local = new Set();
+        for (const item of previous) if (item.localOnly || item.fileMessage) local.add(item);
+        const buckets = new Map(), presentIds = new Set(remoteIds);
+        let anchor = null;
+        for (let i = previous.length - 1; i >= 0; i--) {
+          const prev = previous[i];
+          if (!local.has(prev)) {
+            if (presentIds.has(prev.id)) anchor = prev.id;
+            continue;
+          }
+          if (prev.type === 'info' && presentIds.has(prev.id)) {
+            anchor = prev.id;
+            continue;
+          }
+          if (prev.fileMessage && (userIds.has(prev.id) || (prev.clientId && userClientIds.has(prev.clientId)))) {
+            if (presentIds.has(prev.id)) anchor = prev.id;
+            continue;
+          }
+          let list = buckets.get(anchor);
+          if (!list) { list = []; buckets.set(anchor, list); }
+          list.push(prev);
+          presentIds.add(prev.id);
+          if (prev.type === 'userMessage') {
+            userIds.add(prev.id);
+            if (prev.clientId) userClientIds.add(prev.clientId);
+          }
+          if (remoteIds.has(prev.id)) anchor = prev.id;
+        }
+        const merged = [], inserted = new Set();
+        for (const item of items) {
+          if (!inserted.has(item.id)) {
+            inserted.add(item.id);
+            const list = buckets.get(item.id);
+            if (list) for (let j = list.length - 1; j >= 0; j--) merged.push(list[j]);
+          }
+          merged.push(item);
+        }
+        const tail = buckets.get(null);
+        if (tail) for (let j = tail.length - 1; j >= 0; j--) merged.push(tail[j]);
+        session.items = merged.filter(item => item.type === 'info' || this.visible(item) || local.has(item));
       }
     } else {
       const started = await this.client.call('thread/start', {
@@ -999,7 +1085,11 @@ class Controller extends EventEmitter {
       if (this.busy && this.busy !== id && !(this.isCoordinator() && (session.group || this.session(this.busy).group))) {
         throw new Error('Another turn is running. Switch to that session to queue a message.');
       }
-      if ((session.queue?.length || 0) >= 10) throw new Error('The queue is full (10 messages).');
+      // Hidden internal worker reports/mail (agentReply) share session.queue but must not lock the user out of queueing.
+      const queued = agentReply
+        ? (session.queue?.length || 0)
+        : (session.queue || []).filter(message => !message.agentReply).length;
+      if (queued >= 10) throw new Error('The queue is full (10 messages).');
       session.queuePaused = false; delete session.limitResume;
       const entry = { id: randomUUID(), text, images, mode: mode || this.data.settings.mode, task, agentReply, agentReplyCancelled,
         ...(fileMessage ? { fileMessage } : {}), ...(contextText ? { contextText } : {}),
@@ -1894,7 +1984,7 @@ class Controller extends EventEmitter {
     // What the Secondary model holds for later turns (held messages, steps it split off) waits its turn without blocking a
     // message passed on after it (2026-11-13, the user: one waited behind a held "Step 3 of 3"); the user's own messages
     // keep their order.
-    const message = session.queue?.find(entry => !entry.hold && !entry.step);
+    const message = session.queue?.find(entry => !entry.agentReply && !entry.hold && !entry.step);
     // Not while the Secondary model reads it, nor once it holds it for the next turn at another effort (readQueued), nor
     // a step it split off: each runs as its own turn (2026-11-06: steps 2 and 3 were passed into step 1's running turn).
     // Only what the Secondary model read and passed on goes by itself; any other message stays queued, with X, until the

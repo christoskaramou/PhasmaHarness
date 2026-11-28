@@ -63,8 +63,9 @@ class ActivityLog {
   constructor(directory, { maxBytes = MAX_BYTES } = {}) {
     this.directory = directory;
     this.maxBytes = maxBytes;
-    this.chats = new Map(); // `${bot id}|${session id}` -> { lastId, routes, status, queue: Set, tasks: Map }
+    this.chats = new Map(); // `${bot id}|${session id}` -> { lastId, itemsLen, routes, lastStatus, lastError, queue: Set, queueLen, tasks: Map, tasksLen }
     this.files = new Map(); // bot id -> its log file
+    this.sizes = new Map(); // log file -> known byte size on disk
     this.startedAt = Date.now(); // chats from before it have history to write; later ones are new
   }
 
@@ -122,43 +123,85 @@ class ActivityLog {
       if (session.archived && !this.chats.has(key) && !Object.hasOwn(index.sessions, session.id)) continue;
       let chat = this.chats.get(key);
       const items = session.items || [];
-      const title = cut(session.title || session.id, 60);
-      const line = (kind, text, at = Date.now()) => lines.push(`${new Date(at).toISOString()} [${title}] ${kind}${text ? ':\n    ' + redact(text).replace(/\n/g, '\n    ') : ''}`);
+      const routes = session.routes || [];
+      const queue = session.queue || [];
+      const tasks = session.tasks || [];
+      const errorText = session.error || '';
+      const isNew = !chat;
       if (!chat) {
         const known = Object.hasOwn(index.sessions, session.id);
-        chat = { lastId: known ? index.sessions[session.id] : null, routes: (session.routes || []).length, status: `${session.status}|${session.error || ''}`,
-          queue: new Set((session.queue || []).map(message => message.id)), tasks: new Map((session.tasks || []).map(task => [task.id, task.state])) };
+        chat = {
+          lastId: known ? index.sessions[session.id] : null,
+          itemsLen: -1,
+          routes: routes.length,
+          lastStatus: session.status,
+          lastError: errorText,
+          queue: new Set(queue.map(message => message.id)),
+          queueLen: queue.length,
+          tasks: new Map(tasks.map(task => [task.id, task.state])),
+          tasksLen: tasks.length,
+        };
         this.chats.set(key, chat);
-        if (!known && items.length && (items[0].createdAt || 0) < this.startedAt) line('Chat history before the activity log started', '', items[0].createdAt || Date.now());
       }
-      const busy = controller.busy === session.id || session.status === 'running';
-      let from = chat.lastId ? items.findLastIndex(item => item.id === chat.lastId) + 1 : 0;
-      // Cleared or replaced: what it holds now is not new; what comes after it is.
-      if (chat.lastId && from === 0) { line('Chat history was cleared or replaced', ''); from = items.length; chat.lastId = items.at(-1)?.id ?? null; }
-      for (let index = from; index < items.length; index++) {
-        const item = items[index];
-        // Still streaming or running: it, and what follows it, wait for the next save.
-        if (item.pending || running(item.status) || (busy && index === items.length - 1 && ['agentMessage', 'toolStep', 'plan'].includes(item.type))) break;
-        const entry = describe(item, bot);
-        if (entry) line(entry[0], entry[1], item.createdAt || Date.now());
-        chat.lastId = item.id;
+      let title = null;
+      const line = (kind, text, at = Date.now()) => {
+        title ??= cut(session.title || session.id, 60);
+        lines.push(`${new Date(at).toISOString()} [${title}] ${kind}${text ? ':\n    ' + redact(text).replace(/\n/g, '\n    ') : ''}`);
+      };
+      if (isNew && !Object.hasOwn(index.sessions, session.id) && items.length && (items[0].createdAt || 0) < this.startedAt)
+        line('Chat history before the activity log started', '', items[0].createdAt || Date.now());
+      const itemsUnchanged = items.length === chat.itemsLen && (items.length === 0 ? chat.lastId === null : items.at(-1)?.id === chat.lastId);
+      if (!itemsUnchanged) {
+        const busy = controller.busy === session.id || session.status === 'running';
+        let from = chat.lastId ? items.findLastIndex(item => item.id === chat.lastId) + 1 : 0;
+        // Cleared or replaced: what it holds now is not new; what comes after it is.
+        if (chat.lastId && from === 0) { line('Chat history was cleared or replaced', ''); from = items.length; chat.lastId = items.at(-1)?.id ?? null; }
+        for (let idx = from; idx < items.length; idx++) {
+          const item = items[idx];
+          // Still streaming or running: it, and what follows it, wait for the next save.
+          if (item.pending || running(item.status) || (busy && idx === items.length - 1 && ['agentMessage', 'toolStep', 'plan'].includes(item.type))) break;
+          const entry = describe(item, bot);
+          if (entry) line(entry[0], entry[1], item.createdAt || Date.now());
+          chat.lastId = item.id;
+        }
+        chat.itemsLen = items.length;
+        if (index.sessions[session.id] !== (chat.lastId ?? null)) { index.sessions[session.id] = chat.lastId ?? null; index.dirty = true; }
       }
-      if (index.sessions[session.id] !== (chat.lastId ?? null)) { index.sessions[session.id] = chat.lastId ?? null; index.dirty = true; }
-      for (const route of (session.routes || []).slice(chat.routes))
-        line(`Route ${route.label || route.id || ''}${route.source ? ` (${route.source})` : ''}`, route.reason || '');
-      chat.routes = (session.routes || []).length;
-      for (const message of session.queue || []) if (!chat.queue.has(message.id)) {
-        chat.queue.add(message.id);
-        line(`Queued${message.secondary ? ' (Secondary model)' : ''}`, cut(message.text, TEXT_LIMIT));
+      if (routes.length !== chat.routes) {
+        for (let i = chat.routes; i < routes.length; i++) {
+          const route = routes[i];
+          line(`Route ${route.label || route.id || ''}${route.source ? ` (${route.source})` : ''}`, route.reason || '');
+        }
+        chat.routes = routes.length;
       }
-      for (const task of (session.tasks || []).slice(-20)) if (chat.tasks.get(task.id) !== task.state) {
-        chat.tasks.set(task.id, task.state);
-        line(`Task ${task.state}`, task.summary || task.reason || '');
+      if (queue.length !== chat.queueLen || (queue.length > 0 && queue.some(message => !chat.queue.has(message.id)))) {
+        for (const message of queue) if (!chat.queue.has(message.id)) {
+          chat.queue.add(message.id);
+          line(`Queued${message.secondary ? ' (Secondary model)' : ''}`, cut(message.text, TEXT_LIMIT));
+        }
+        chat.queueLen = queue.length;
       }
-      const status = `${session.status}|${session.error || ''}`;
-      if (status !== chat.status) {
-        chat.status = status;
-        if (['failed', 'interrupted'].includes(session.status)) line(`Turn ${session.status}`, session.error || '');
+      const taskStart = Math.max(0, tasks.length - 20);
+      let tasksChanged = tasks.length !== chat.tasksLen;
+      if (!tasksChanged && tasks.length > 0) {
+        for (let i = taskStart; i < tasks.length; i++) {
+          if (chat.tasks.get(tasks[i].id) !== tasks[i].state) { tasksChanged = true; break; }
+        }
+      }
+      if (tasksChanged) {
+        for (let i = taskStart; i < tasks.length; i++) {
+          const task = tasks[i];
+          if (chat.tasks.get(task.id) !== task.state) {
+            chat.tasks.set(task.id, task.state);
+            line(`Task ${task.state}`, task.summary || task.reason || '');
+          }
+        }
+        chat.tasksLen = tasks.length;
+      }
+      if (session.status !== chat.lastStatus || errorText !== chat.lastError) {
+        chat.lastStatus = session.status;
+        chat.lastError = errorText;
+        if (['failed', 'interrupted'].includes(session.status)) line(`Turn ${session.status}`, errorText);
       }
     }
     // Every bot has its log, even before anything happens in it.
@@ -174,22 +217,80 @@ class ActivityLog {
 
   append(file, text, bot) {
     // Most saves have nothing new to log: once the file is known to exist they skip the folder and file checks
-    // (0.4 ms per save, measured 2026-11-12). A write checks again, so a deleted log comes back with its next line.
+    // (0.4 ms per save, measured 2026-11-12). A write tracks the byte size in memory and opens with O_WRONLY | O_APPEND
+    // without O_CREAT so a deleted log still fails with ENOENT and comes back with its header and next line.
     if (!text && this.ensured?.has(file)) return;
     try {
-      fs.mkdirSync(this.directory, { recursive: true });
-      if (fs.existsSync(file) && fs.statSync(file).size + text.length > this.maxBytes) this.rotate(file);
-      if (!fs.existsSync(file)) fs.writeFileSync(file, `Activity log for ${bot}. Chat messages, tool calls and helper steps, as they happen.\n`);
-      if (text) fs.appendFileSync(file, text);
-      (this.ensured ||= new Set()).add(file);
-    } catch { /* the activity log never breaks the app */ }
+      const buf = text ? Buffer.from(text) : null;
+      const bytes = buf ? buf.length : 0;
+      let size = this.sizes.get(file);
+      if (size === undefined) {
+        fs.mkdirSync(this.directory, { recursive: true });
+        try { size = fs.statSync(file).size; } catch { size = null; }
+      }
+      if (size !== null && size + bytes > this.maxBytes) {
+        if (this.rotate(file)) size = null;
+      }
+      if (size !== null) {
+        if (buf) {
+          let fd;
+          try {
+            fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+            for (let off = 0; off < bytes;) off += fs.writeSync(fd, buf, off, bytes - off);
+            this.sizes.set(file, size + bytes);
+            (this.ensured ||= new Set()).add(file);
+            return;
+          } catch (error) {
+            if (error?.code !== 'ENOENT') throw error;
+            this.sizes.delete(file);
+            this.ensured?.delete(file);
+            fs.mkdirSync(this.directory, { recursive: true });
+            size = null;
+          } finally {
+            if (fd !== undefined) try { fs.closeSync(fd); } catch { /* already closed */ }
+          }
+        } else {
+          this.sizes.set(file, size);
+          (this.ensured ||= new Set()).add(file);
+          return;
+        }
+      }
+      const header = `Activity log for ${bot}. Chat messages, tool calls and helper steps, as they happen.\n`;
+      const headerBytes = Buffer.byteLength(header);
+      try {
+        fs.writeFileSync(file, text ? header + text : header, { flag: 'wx' });
+        this.sizes.set(file, headerBytes + bytes);
+        (this.ensured ||= new Set()).add(file);
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+        // File still exists (e.g., rotation rename failed or concurrent creation): preserve history and append.
+        if (buf) {
+          let fd;
+          try {
+            fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+            for (let off = 0; off < bytes;) off += fs.writeSync(fd, buf, off, bytes - off);
+          } finally {
+            if (fd !== undefined) try { fs.closeSync(fd); } catch { /* already closed */ }
+          }
+        }
+        try { this.sizes.set(file, fs.statSync(file).size); } catch { this.sizes.delete(file); }
+        (this.ensured ||= new Set()).add(file);
+      }
+    } catch {
+      this.sizes.delete(file);
+      this.ensured?.delete(file);
+      /* the activity log never breaks the app */
+    }
   }
 
   rotate(file) {
+    this.sizes?.delete(file);
+    this.ensured?.delete(file);
     for (let i = KEEP; i >= 1; i--) {
       const from = i === 1 ? file : file.replace(/\.log$/, `.${i - 1}.log`);
       try { if (fs.existsSync(from)) fs.renameSync(from, file.replace(/\.log$/, `.${i}.log`)); } catch { /* keep going */ }
     }
+    return !fs.existsSync(file);
   }
 }
 
