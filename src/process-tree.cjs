@@ -16,19 +16,21 @@ const FILETIME_EPOCH_MS = 11644473600000;
 // Enumeration errors must terminate: a non-terminating CIM error otherwise exits 0 with no rows, which would read as "nothing left".
 const LIST = 'foreach ($p in Get-CimInstance Win32_Process -ErrorAction Stop) { "$($p.ProcessId) $($p.ParentProcessId) $($p.CreationDate.ToFileTimeUtc())" }';
 const END = 'END-OF-PROCESS-LIST';
+const defaultRun = (file, args, options) => spawnSync(file, args, options);
+const defaultRunAsync = (file, args, options) => new Promise(resolve => {
+  let child;
+  try { child = spawn(file, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (error) { resolve({ error }); return; }
+  let stdout = '', stderr = '';
+  child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
+  child.stdout.on('data', data => { stdout += data; }); child.stderr.on('data', data => { stderr += data; });
+  const timer = setTimeout(() => child.kill(), options?.timeout || 15000);
+  child.once('error', error => { clearTimeout(timer); resolve({ error }); });
+  child.once('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
+});
 const scan = { // replaceable in tests
-  run: (file, args, options) => spawnSync(file, args, options),
+  run: defaultRun,
   // The same without blocking: resolves with { status, stdout, stderr } or { error }.
-  runAsync: (file, args, options) => new Promise(resolve => {
-    let child;
-    try { child = spawn(file, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] }); } catch (error) { resolve({ error }); return; }
-    let stdout = '', stderr = '';
-    child.stdout.setEncoding('utf8'); child.stderr.setEncoding('utf8');
-    child.stdout.on('data', data => { stdout += data; }); child.stderr.on('data', data => { stderr += data; });
-    const timer = setTimeout(() => child.kill(), options?.timeout || 15000);
-    child.once('error', error => { clearTimeout(timer); resolve({ error }); });
-    child.once('close', status => { clearTimeout(timer); resolve({ status, stdout, stderr }); });
-  }),
+  runAsync: defaultRunAsync,
   taskkill: args => spawn('taskkill.exe', args, { windowsHide: true, stdio: 'ignore' }),
   taskkillAsync: args => new Promise(resolve => execFile('taskkill.exe', args, { windowsHide: true, timeout: 15000 }, error => resolve({ error, status: error ? 1 : 0 }))),
   taskkillSync: args => spawnSync('taskkill.exe', args, { windowsHide: true, timeout: 15000, stdio: 'ignore' }),
@@ -44,7 +46,11 @@ function parseRows(text) {
 
 // Throws unless the scan provably completed: exit 0, nothing on stderr, the end marker last, and at least one row.
 const windowsTable = () => tableFrom(scan.run('powershell.exe', TABLE, TABLE_OPTIONS));
-const windowsTableAsync = async () => tableFrom(await scan.runAsync('powershell.exe', TABLE, TABLE_OPTIONS));
+const windowsTableAsync = async () => tableFrom(
+  scan.runAsync === defaultRunAsync && scan.run !== defaultRun
+    ? scan.run('powershell.exe', TABLE, TABLE_OPTIONS)
+    : await scan.runAsync('powershell.exe', TABLE, TABLE_OPTIONS)
+);
 function tableFrom(result) {
   const lines = String(result?.stdout || '').trim().split(/\r?\n/);
   if (result?.error || result?.status !== 0 || String(result?.stderr || '').trim() || lines.at(-1)?.trim() !== END) throw new Error('Process list unavailable.');
