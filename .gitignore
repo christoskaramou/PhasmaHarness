@@ -13,3 +13,6 @@ dist/
 /.testpool/
 /docs/wiki/
 /.tmp/
+/.agents/
+/VendorFlip/
+/rtk/
