@@ -89,7 +89,7 @@ function scorer(available) {
 }
 
 // The chat's model for new work. A stronger model's repair of a failed task (src/controller/task-gate.cjs) does not count.
-const currentRoute = session => (session.routes || []).findLast(route => !route.directAnswer && !route.escalatedFrom);
+const currentRoute = session => (session.routes || []).findLast(route => !route.directAnswer && !route.overrideModel && !route.escalatedFrom);
 
 // Harness, not the router, picks the worker from the router's assessment. High and xhigh get the strongest measured
 // model. Low and medium get this chat's current model when it is adequate (switching re-reads the conversation without

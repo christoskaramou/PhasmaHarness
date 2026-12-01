@@ -3,6 +3,7 @@
 // These are Controller methods (see ../controller.cjs); `this` is the Controller.
 const { randomUUID } = require('node:crypto');
 const { validateModel, validateProvider } = require('../providers/providers.cjs');
+const { capabilities } = require('../providers/capabilities.cjs');
 const { EFFORTS: CLAUDE_EFFORTS } = require('../providers/claude.cjs');
 const { NATIVE_CLI_INFO } = require('../providers/native-cli.cjs');
 const { codexWindowReset } = require('../providers/limits.cjs');
@@ -123,7 +124,7 @@ module.exports = {
   },
 
   async refreshAccount() {
-    let account = null, models = [];
+    let account = null, models = [], caps = null, featureImageGeneration = null;
     if (this.codex.connected) {
       // A failed Codex load only removes Codex for this refresh; Claude/Cursor stay usable and a later refresh can recover.
       try {
@@ -137,12 +138,36 @@ module.exports = {
           models.push(...(page.data || []));
           cursor = page.nextCursor || null;
         } while (cursor && models.length < 500);
+        if (account) {
+          try { caps = await this.client.call('modelProvider/capabilities/read', {}); }
+          catch { caps = null; }
+          try {
+            let fCursor = null;
+            const features = [];
+            do {
+              const page = await this.client.call('experimentalFeature/list', { limit: 200, ...(fCursor ? { cursor: fCursor } : {}) });
+              if (!Array.isArray(page?.data)) break;
+              features.push(...page.data);
+              fCursor = page.nextCursor || null;
+            } while (fCursor && features.length < 500);
+            const imgFeat = features.find(f => f?.name === 'image_generation');
+            if (imgFeat && typeof imgFeat.enabled === 'boolean') featureImageGeneration = imgFeat.enabled;
+          } catch { featureImageGeneration = null; }
+        }
         delete this.codex.error;
       } catch (error) {
-        account = null; models = []; this.codex.error = error.message;
+        account = null; models = []; caps = null; featureImageGeneration = null; this.codex.error = error.message;
         this.log.warn('Codex account or model load failed; Codex models are unavailable until the next refresh', { message: error.message });
       }
     } else if (this.codex) this.codex.signedIn = false;
+    this.codexCapabilities = this.codex.connected && account && caps && typeof caps === 'object'
+      ? {
+          imageGeneration: caps.imageGeneration === true,
+          namespaceTools: caps.namespaceTools !== false,
+          featureImageGeneration,
+          webSearch: caps.webSearch === true,
+        }
+      : null;
     // ChatGPT usage windows (best effort; other account types report none).
     if (account?.type === 'chatgpt') {
       try { this.codexUsage((await this.client.call('account/rateLimits/read', { excludeResetCreditDetails: true })).rateLimits); }
@@ -309,7 +334,7 @@ module.exports = {
         enabled,
         worker: true,
         router: true,
-        images: true,
+        images: Array.isArray(entry.inputModalities) ? entry.inputModalities.includes('image') : true,
       }));
     });
   },
@@ -349,6 +374,63 @@ module.exports = {
     if (!this.account) return false;
     if (['free', 'go'].includes(this.account.plan)) return p.model.includes('terra') && (p.effort === 'low' || !p.effort);
     return true;
+  },
+
+  supportsImageGeneration(choice) {
+    if (!choice) return false;
+    const provider = choice.provider || 'codex';
+    if (provider === 'codex') {
+      if (this.codexCapabilities?.imageGeneration !== true) return false;
+      if (this.codexCapabilities?.namespaceTools === false) return false;
+      if (this.codexCapabilities?.featureImageGeneration === false) return false;
+      if (this.account?.type !== 'chatgpt' || this.account?.plan === 'free') return false;
+      const entry = (this.models || []).find(m => m.model === choice.model);
+      if (!entry) return false;
+      if (Array.isArray(entry.inputModalities) && !entry.inputModalities.includes('image')) return false;
+      return true;
+    }
+    return capabilities(provider).imageGeneration === true;
+  },
+
+  activeModelForVisualize(session) {
+    const plan = this.planPreset();
+    if (plan) return plan;
+    const mode = this.isCoordinator?.() && (!this.data.settings.mode || this.data.settings.mode === 'auto')
+      ? (this.data.hubMode || this.data.settings.mode)
+      : this.data.settings.mode;
+    if (mode && mode !== 'auto') return parseAutoEffort(mode) ? this.autoEffortDefault(mode) : this.resolveWorker(mode);
+    return this.currentRoute(session);
+  },
+
+  imageGenerationModels() {
+    const groups = new Map();
+    for (const p of this.catalog()) {
+      if (!p.worker || !this.available(p) || !this.supportsImageGeneration(p)) continue;
+      const key = `${p.provider || 'codex'}|${p.model}`;
+      if (!groups.has(key)) groups.set(key, []);
+      groups.get(key).push(p);
+    }
+    const rankProvider = provider => provider === 'codex' ? 0 : provider === 'cursor-cli' ? 1 : provider === 'native:antigravity' ? 2 : 3;
+    const result = [];
+    for (const variants of groups.values()) {
+      const chosen = variants.find(p => p.preferred) || variants.find(p => p.effort === 'medium') || variants.find(p => p.effort === 'low') || variants[0];
+      const provider = chosen.provider || 'codex';
+      result.push({
+        id: chosen.id,
+        provider,
+        model: chosen.model,
+        label: chosen.label,
+        modelLabel: chosen.modelLabel || chosen.model,
+        effort: chosen.effort || null,
+        requiresFullAccess: provider === 'native:antigravity',
+        requiresWorkspaceAccess: provider === 'cursor-cli',
+      });
+    }
+    return result.sort((a, b) =>
+      rankProvider(a.provider) - rankProvider(b.provider) ||
+      a.provider.localeCompare(b.provider) ||
+      String(a.modelLabel || a.label).localeCompare(String(b.modelLabel || b.label))
+    );
   },
 
   warmRouter() {
@@ -442,7 +524,7 @@ module.exports = {
     const allWorkers = this.catalog().filter(p => p.worker);
     if (!allWorkers.length) return true;
     if (!mode || mode === 'auto') {
-      const base = (session?.routes || []).findLast(route => !route.directAnswer && route.model) ||
+      const base = (session?.routes || []).findLast(route => !route.directAnswer && !route.overrideModel && route.model) ||
         (this.isCoordinator?.() ? this.resolveWorker(this.data.hubMode) : null);
       if (!base?.model) return true;
       const matches = allWorkers.filter(p => p.id === base.id ||
@@ -472,7 +554,7 @@ module.exports = {
 
   // The bot's model at the effort asked for ('low' … 'xhigh', or 'top': the highest within the cap), or null.
   effortVariant(asked, mode, session) {
-    const last = (session?.routes || []).findLast(route => !route.directAnswer && route.model);
+    const last = (session?.routes || []).findLast(route => !route.directAnswer && !route.overrideModel && route.model);
     const auto = parseAutoEffort(mode);
     const base = auto || (mode === 'auto' ? last : this.resolveWorker(mode));
     if (!base?.model) return null;
@@ -501,7 +583,7 @@ module.exports = {
   // The model and effort a chat runs at now: its last worker turn, else the bot's set model, else its Auto effort default.
   currentRoute(session) {
     const mode = this.data.settings.mode;
-    return (session?.routes || []).findLast(route => !route.directAnswer && route.model) ||
+    return (session?.routes || []).findLast(route => !route.directAnswer && !route.overrideModel && route.model) ||
       (parseAutoEffort(mode) ? this.autoEffortDefault(mode) : this.resolveWorker(mode)) || null;
   },
 

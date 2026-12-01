@@ -9,7 +9,7 @@ const WATCH_ONLY = 'This bot works for the bot that made it; only that bot gives
 function registerRunnerCommands(handle, { runner, ask, normalizeImage, openFolder, stopDownloads, linkShell }) {
   const { controller, agents, documents, updater } = runner;
   const register = handle;
-  const chatMutations = new Set(['create', 'permissions', 'rename', 'setGoal', 'requestReview', 'archive', 'deleteSession', 'queuedMessage', 'compact', 'clearConversation']);
+  const chatMutations = new Set(['create', 'permissions', 'rename', 'setGoal', 'requestReview', 'visualize', 'archive', 'deleteSession', 'queuedMessage', 'compact', 'clearConversation']);
   handle = (name, handler) => register(name, (...args) => {
     if (chatMutations.has(name)) {
       const agentId = name === 'create' ? args[2] : name === 'clearConversation' ? args[0]
@@ -168,6 +168,11 @@ function registerRunnerCommands(handle, { runner, ask, normalizeImage, openFolde
     }
   };
   handle('requestReview', noted('review', (id, focus) => agents.owner(id).requestReview(id, focus)));
+  handle('visualize', async (id, prompt, options) => {
+    const run = () => agents.owner(id).visualize(id, prompt, options);
+    if (options?.model) return run();
+    return noted('visualize', () => run())(id);
+  });
   handle('replySuggestion', id => agents.owner(id).replySuggestion(id));
   handle('suggestNext', id => agents.owner(id).suggestNext(id));
   handle('suggestWiki', noted('wiki', id => agents.owner(id).suggestWiki(id)));

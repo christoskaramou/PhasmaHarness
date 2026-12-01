@@ -800,7 +800,7 @@ class Agents extends EventEmitter {
   // moves to Auto effort on its current model. Kept as Auto when nothing names a model yet.
   migrateAutoModes() {
     const lastRoute = (...contexts) => contexts.filter(Boolean).flatMap(c => c.data.sessions.flatMap(s => s.routes || []))
-      .filter(route => route.model && !route.directAnswer).sort((a, b) => (a.at || 0) - (b.at || 0)).at(-1);
+      .filter(route => route.model && !route.directAnswer && !route.overrideModel).sort((a, b) => (a.at || 0) - (b.at || 0)).at(-1);
     const fromId = id => {
       const known = this.primary.resolveWorker(id);
       if (known?.model) return autoEffortMode(known.provider, known.model);

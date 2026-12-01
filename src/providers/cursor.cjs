@@ -263,6 +263,7 @@ class CursorCLI {
     // Each prompt has its own reply id, approval signal and start time (Send now replaces the prompt in this session).
     let sessionId, output = '', segment = '', prompting = false, toolError = null, messageId = randomUUID(), promptAbort = new AbortController(), promptStartedAt = Date.now();
     const tools = new Map();
+    const imageCalls = new Map();
     const children = new Map(), thinking = new Set();
     const childCalls = new Map(), taskDetails = new Map();
     const reportChild = child => {
@@ -366,13 +367,50 @@ class CursorCLI {
           const tool = { name: u.title || known.name || u.kind || 'Cursor tool', input: u.rawInput || known.input || {} };
           tools.set(u.toolCallId, tool);
           onEvent({ type: 'assistant', session_id: sessionId, message: { content: [{ type: 'tool_use', id: u.toolCallId, ...tool }] } });
+          if (u.rawInput?._toolName === 'generateImage' || imageCalls.has(u.toolCallId)) {
+            const prev = imageCalls.get(u.toolCallId) || {};
+            const entry = {
+              prompt: typeof u.rawInput?.description === 'string' && u.rawInput.description ? u.rawInput.description : prev.prompt || null,
+              filePath: typeof u.rawInput?.filename === 'string' && u.rawInput.filename ? u.rawInput.filename : prev.filePath || null,
+              completed: !!prev.completed,
+            };
+            imageCalls.set(u.toolCallId, entry);
+            onEvent({ type: 'imageGeneration', id: 'img:' + u.toolCallId, status: entry.completed ? 'completed' : 'in_progress',
+              revisedPrompt: entry.prompt, savedPath: entry.filePath });
+          }
         }
-        if (u?.sessionUpdate === 'tool_call_update' && ['completed', 'failed'].includes(u.status)) onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: u.toolCallId, is_error: u.status === 'failed', content: toolOutput(u) }] } });
+        if (u?.sessionUpdate === 'tool_call_update' && ['completed', 'failed'].includes(u.status)) {
+          const out = toolOutput(u);
+          onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: u.toolCallId, is_error: u.status === 'failed', content: out }] } });
+          if (imageCalls.has(u.toolCallId)) {
+            const entry = imageCalls.get(u.toolCallId);
+            entry.completed = u.status === 'completed';
+            const raw = u.rawOutput && typeof u.rawOutput === 'object' ? u.rawOutput : null;
+            const filePath = (typeof raw?.filePath === 'string' && raw.filePath) || (typeof raw?.result?.filePath === 'string' && raw.result.filePath) || entry.filePath || null;
+            const imageData = (typeof raw?.imageData === 'string' && raw.imageData) || (typeof raw?.result?.imageData === 'string' && raw.result.imageData) || '';
+            if (filePath) entry.filePath = filePath;
+            onEvent({ type: 'imageGeneration', id: 'img:' + u.toolCallId, status: u.status,
+              revisedPrompt: entry.prompt, savedPath: filePath, result: imageData,
+              output: out, is_error: u.status === 'failed' });
+          }
+        }
       },
       onRequest: async (method, p) => {
         // Cursor's presenter uses extension *requests* without a sessionId. Link them only by a current native call.
-        if (method === 'cursor/task' || method === 'cursor/update_todos') {
+        if (method === 'cursor/task' || method === 'cursor/update_todos' || method === 'cursor/generate_image') {
           if (schema || !prompting || !p?.toolCallId || (p.sessionId && p.sessionId !== sessionId)) return {};
+          if (method === 'cursor/generate_image') {
+            const prev = imageCalls.get(p.toolCallId) || {};
+            const entry = {
+              prompt: typeof p.description === 'string' && p.description ? p.description : prev.prompt || null,
+              filePath: typeof p.filePath === 'string' && p.filePath ? p.filePath : prev.filePath || null,
+              completed: !!prev.completed,
+            };
+            imageCalls.set(p.toolCallId, entry);
+            onEvent({ type: 'imageGeneration', id: 'img:' + p.toolCallId, status: entry.completed ? 'completed' : 'in_progress',
+              revisedPrompt: entry.prompt, savedPath: entry.filePath });
+            return {};
+          }
           const child = childCalls.get(p.toolCallId);
           if (method === 'cursor/task' && (child || tools.has(p.toolCallId))) {
             const details = taskDetails.get(p.toolCallId) || {};
@@ -462,7 +500,7 @@ class CursorCLI {
         return urls.map(url => imageData(url)).map(({ mime, data }) => ({ type: 'image', mimeType: mime, data }));
       };
       const send = parts => {
-        children.clear(); thinking.clear(); tools.clear(); childCalls.clear(); taskDetails.clear();
+        children.clear(); thinking.clear(); tools.clear(); imageCalls.clear(); childCalls.clear(); taskDetails.clear();
         promptAbort = new AbortController(); promptStartedAt = Date.now(); messageId = randomUUID(); output = ''; segment = '';
         return rpc.call('session/prompt', { sessionId, prompt: parts }, 0);
       };

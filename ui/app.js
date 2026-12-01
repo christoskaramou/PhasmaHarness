@@ -267,7 +267,7 @@ function showMode(id) {
 let localModelKey = '', localModelState = null, localModelChecked = 0, localModelPending = false, localModelAction = false;
 function localModelChoice() {
   const auto = HarnessAgentState.parseAutoEffort(currentMode());
-  const choice = state?.presets.find(p => p.id === currentMode()) || auto || (currentMode() === 'auto' ? current()?.routes?.findLast(p => !p.directAnswer) : null);
+  const choice = state?.presets.find(p => p.id === currentMode()) || auto || (currentMode() === 'auto' ? current()?.routes?.findLast(p => !p.directAnswer && !p.overrideModel) : null);
   return choice && state.settings.providers?.some(p => p.id === choice.provider && p.enabled !== false) ? { provider: choice.provider, model: choice.model } : null;
 }
 function renderLocalModel() {
@@ -4487,7 +4487,106 @@ const COMMANDS = {
     backgroundCommand('review', text, 'Starting the review…',
       api.requestReview(selectedId, text || ''), result => notify(`${result.reviewer} is reviewing the changes; its report will appear in this chat.`));
   } },
+  visualize: {
+    args: 'optional',
+    description: 'Create visual explanation image(s): /visualize [what to explain]. Prompts to pick another model if this one cannot create images.',
+    run: runVisualizeCommand,
+  },
 };
+
+function clearVisualizeDraft(expectedText, expectedKey = null) {
+  const key = draftKey();
+  if (expectedKey !== null && key !== expectedKey) return;
+  if (expectedText && $('#prompt').value.trim() === expectedText) {
+    $('#prompt').value = '';
+    drafts.delete(key);
+    updatePreview();
+  }
+}
+
+async function createDraftSession() {
+  const key = draftKey();
+  const session = await api.create(state.settings.workspace, draftAccess || state.settings.access);
+  selectedId = session.id;
+  draftAccess = null;
+  drafts.delete(key);
+  imageDrafts.delete(key);
+  fileDrafts.delete(key);
+  if (!state.sessions.some(s => s.id === session.id)) state.sessions.unshift(session);
+  return session;
+}
+
+async function runVisualizeCommand(prompt) {
+  prompt = String(prompt || '').trim();
+  if (readOnlyNote()) throw new Error(readOnlyNote());
+  const submittedText = $('#prompt').value.trim();
+  const originKey = draftKey();
+  let createdSession = false;
+  if (!selectedId) {
+    if (!prompt) throw new Error('Type what to visualize after /visualize, or open a chat with messages first.');
+    const presets = state?.presets || [];
+    const mode = currentMode() || (state?.coordinator && state?.settings?.mode === 'auto' ? state.hubMode : state?.settings?.mode) || null;
+    const auto = HarnessAgentState.parseAutoEffort(mode);
+    const currentPreset = presets.find(p => p.id === mode)
+      || (auto && presets.find(p => p.available && (p.provider || 'codex') === auto.provider && p.model === auto.model))
+      || (auto && presets.find(p => (p.provider || 'codex') === auto.provider && p.model === auto.model))
+      || null;
+    const currentLabel = presets.find(p => p.id === mode)?.label || autoEffortLabel(mode) || currentPreset?.label || (mode && mode !== 'auto' ? mode : null);
+    const access = draftAccess || state.settings.access;
+    const currentProvider = currentPreset?.provider || auto?.provider || 'codex';
+    const currentAntigravityNeedsAccess = !!currentPreset?.imageGeneration && currentProvider === 'native:antigravity' && access !== 'danger-full-access';
+    const currentCursorNeedsAccess = !!currentPreset?.imageGeneration && currentProvider === 'cursor-cli' && access === 'read-only';
+    const currentSupported = !!currentPreset?.imageGeneration && !currentAntigravityNeedsAccess && !currentCursorNeedsAccess;
+    if (!currentSupported) {
+      const alternatives = presetGroups(presets.filter(p => p.available && p.imageGeneration)).map(group => {
+        const v = group.variants.find(p => p.preferred)
+          || group.variants.find(p => p.effort === 'medium')
+          || group.variants.find(p => p.effort === 'low')
+          || group.variants[0];
+        const provider = v.provider || 'codex';
+        return {
+          id: v.id,
+          provider,
+          model: v.model,
+          label: v.label,
+          modelLabel: v.modelLabel || v.model,
+          effort: v.effort || null,
+          requiresFullAccess: provider === 'native:antigravity',
+          requiresWorkspaceAccess: provider === 'cursor-cli',
+        };
+      });
+      const usableHere = a => !(a.requiresFullAccess && access !== 'danger-full-access') && !(a.requiresWorkspaceAccess && access === 'read-only');
+      if (currentAntigravityNeedsAccess || currentCursorNeedsAccess) {
+        const note = currentAntigravityNeedsAccess ? 'requires Full access' : 'requires Workspace or Full access';
+        const err = currentAntigravityNeedsAccess
+          ? 'Antigravity requires Full access to generate images. Switch access with /access, or choose another image-capable model.'
+          : 'Cursor requires Workspace or Full access to generate images. Switch access with /access, or choose another image-capable model.';
+        if (alternatives.some(usableHere)) {
+          openVisualizePanel(prompt, `${currentLabel || (currentAntigravityNeedsAccess ? 'Antigravity' : 'Cursor')} (${note})`, alternatives, submittedText);
+          return false;
+        }
+        throw new Error(err);
+      }
+      if (alternatives.length) {
+        openVisualizePanel(prompt, currentLabel, alternatives, submittedText);
+        return false;
+      }
+      throw new Error(`${currentLabel || 'This model'} does not support image creation, and no connected provider currently supports image creation.`);
+    }
+    await createDraftSession();
+    createdSession = true;
+  }
+  const result = await duringCommand('Starting visualization…', api.visualize(selectedId, prompt));
+  if (result?.needsModel) {
+    openVisualizePanel(prompt, result.currentModel, result.alternatives || [], submittedText);
+    return false;
+  }
+  if (result?.failed) return false;
+  clearVisualizeDraft(submittedText, createdSession ? draftKey() : originKey);
+  scrollChatToEnd();
+  if (result?.queued) notify('Visualization queued.');
+  return true;
+}
 // /goal clear and the Goal bar's ×.
 async function clearGoal() {
   if (!selectedId) throw new Error('Open a chat first.');
@@ -4680,9 +4779,45 @@ function openCommandPanel(name) {
   renderCommandPanel(); $('#command-dialog').showModal();
   ($('#command-search').hidden ? $('#command-dialog') : $('#command-search')).focus();
 }
+function openVisualizePanel(prompt, currentModel, alternatives = [], submittedText = '') {
+  usagePanelState.requestId++; usagePanelState.loading = false;
+  commandPanel = {
+    name: 'visualize',
+    agent: selectedAgent,
+    session: selectedId,
+    prompt: String(prompt || '').trim(),
+    submittedText: submittedText || (prompt ? `/visualize ${String(prompt).trim()}` : '/visualize'),
+    originKey: draftKey(),
+    currentModel,
+    alternatives,
+  };
+  $('#command-title').textContent = 'Visualize with another model';
+  $('#command-description').textContent = `${currentModel || 'This model'} does not support image creation. Choose an image-capable model from your connected providers (this bot’s model stays unchanged):`;
+  $('#command-search').hidden = false;
+  $('#command-search').value = ''; $('#command-error').textContent = '';
+  $('#command-content').dataset.signature = '';
+  renderCommandPanel();
+  const dialog = $('#command-dialog');
+  if (!dialog.open) dialog.showModal();
+  $('#command-search').focus();
+}
 function commandChoices(name) {
   if (name === 'access') return state.accessModes.map(a => ({ id: a.id, label: a.label, detail: a.description, selected: a.id === (current()?.access || draftAccess || state.settings.access), disabled: !!state.busy || !!state.waitingForAgents?.length }));
   if (name === 'switch') return (state.agents || [{ id: 'main', name: 'Assistant' }]).map(a => ({ id: a.id, label: a.name, detail: a.workspace || '', selected: a.id === selectedAgent }));
+  if (name === 'visualize') {
+    const access = current()?.access || draftAccess || state.settings.access;
+    return (commandPanel?.alternatives || []).map(alt => ({
+      id: alt.id,
+      label: alt.label || alt.model,
+      detail: providerTitle(alt.provider) + (
+        alt.requiresFullAccess && access !== 'danger-full-access' ? ' · requires Full access'
+          : alt.requiresWorkspaceAccess && access === 'read-only' ? ' · requires Workspace or Full access'
+            : ''
+      ),
+      selected: false,
+      disabled: false,
+    }));
+  }
   return [];
 }
 function commandDetails(name) {
@@ -4964,6 +5099,24 @@ async function pickCommandChoice(id) {
       else { applyState(await api.settings({ access: id })); draftAccess = null; render(); }
     }
     if (name === 'switch') await selectAgent(id);
+    if (name === 'visualize') {
+      const promptText = commandPanel.prompt || '';
+      const submittedText = commandPanel.submittedText || '';
+      const originKey = commandPanel.originKey ?? null;
+      let createdSession = false;
+      if (!selectedId) {
+        await createDraftSession();
+        commandPanel.session = selectedId;
+        createdSession = true;
+      }
+      const result = await api.visualize(selectedId, promptText, { model: id });
+      if (result?.failed) throw new Error(result.error || 'Could not start visualization.');
+      clearVisualizeDraft(submittedText, createdSession ? draftKey() : originKey);
+      $('#command-dialog').close();
+      scrollChatToEnd();
+      if (result?.queued) notify('Visualization queued.');
+      return;
+    }
     $('#command-dialog').close();
   } catch (error) { $('#command-error').textContent = String(error.message || error).replace(/^Error invoking remote method '[^']+': Error: /, ''); }
   finally { commandPicking = false; renderCommandPanel(); }
@@ -5114,16 +5267,7 @@ $('#composer').addEventListener('submit', async event => {
   $('#send').disabled = true;
   $('#permissions').disabled = true;
   try {
-    if (!selectedId) {
-      const key = draftKey();
-      const session = await api.create(state.settings.workspace, draftAccess || state.settings.access);
-      selectedId = session.id;
-      draftAccess = null;
-      drafts.delete(key);
-      imageDrafts.delete(key);
-      fileDrafts.delete(key);
-      if (!state.sessions.some(s => s.id === session.id)) state.sessions.unshift(session);
-    }
+    if (!selectedId) await createDraftSession();
     sentHistory = null; sentHistoryIndex = -1;
     drafts.set(selectedId, ''); $('#prompt').value = ''; updatePreview();
     imageDrafts.delete(selectedId); fileDrafts.delete(selectedId); renderImages();

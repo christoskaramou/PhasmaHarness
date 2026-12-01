@@ -1,6 +1,7 @@
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { fileURLToPath } = require('node:url');
 const { SessionStore, readSessionData, atomicWrite } = require('./session-store.cjs');
 const { randomUUID, createHash } = require('node:crypto');
 const { CursorCLI, compactDiff } = require('./providers/cursor.cjs');
@@ -69,6 +70,110 @@ function stateItem(item) {
     stepSubjects.set(input, subject);
   }
   return { ...item, arguments: undefined, result: undefined, subject: subject || undefined };
+}
+
+const IMAGE_PATH_RE = /\.(?:png|jpe?g|webp|gif)$/i;
+function extractImagePath(text) {
+  if (typeof text !== 'string') return null;
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const fileUrlMatch = trimmed.match(/file:\/\/[^\s"'`<>)]+\.(?:png|jpe?g|webp|gif)/i);
+  if (fileUrlMatch) {
+    try { return fileURLToPath(fileUrlMatch[0]); } catch { /* fall through */ }
+  }
+  const quoted = trimmed.match(/["'`]((?:[A-Za-z]:[\\/]|\/)[^\r\n"'`<>|*?]+\.(?:png|jpe?g|webp|gif))["'`]/i);
+  if (quoted) return quoted[1];
+  const winPath = trimmed.match(/([A-Za-z]:[\\/][^\r\n"'`<>|*?]*?\.(?:png|jpe?g|webp|gif))(?=$|[\s"'`),;!?.])/i);
+  if (winPath) return winPath[1];
+  const posixPath = trimmed.match(/(?:^|[\s(=:])(\/[^\s"'`<>|*?]*?\.(?:png|jpe?g|webp|gif))(?=$|[\s"'`),;!?.])/i);
+  if (posixPath) return posixPath[1];
+  const bare = trimmed.replace(/^["'`]|["'`]$/g, '');
+  if (IMAGE_PATH_RE.test(bare) && !/[:\r\n<>|*?\s]/.test(bare)) return bare;
+  return null;
+}
+
+function extractGeneratedImage(content, depth = 0) {
+  if (depth > 4 || content == null) return null;
+  if (typeof content === 'string') {
+    const inline = generatedImageUrl(content);
+    if (inline) return { inline };
+    const trimmed = content.trim();
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        const parsed = extractGeneratedImage(JSON.parse(trimmed), depth + 1);
+        if (parsed) return parsed;
+      } catch { /* not valid JSON */ }
+    }
+    const savedPath = extractImagePath(content);
+    return savedPath ? { savedPath } : null;
+  }
+  if (Array.isArray(content)) {
+    let saved = null;
+    for (const part of content) {
+      const found = extractGeneratedImage(part, depth + 1);
+      if (found?.inline) return found;
+      if (!saved && found?.savedPath) saved = found;
+    }
+    return saved;
+  }
+  if (typeof content === 'object') {
+    if (typeof content.data === 'string' && /^image\/(?:png|jpeg|webp|gif)/i.test(content.mimeType || content.media_type || '')) {
+      const mime = (content.mimeType || content.media_type).toLowerCase();
+      const inline = generatedImageUrl(`data:${mime};base64,${content.data}`) || generatedImageUrl(content.data);
+      if (inline) return { inline };
+    }
+    for (const key of ['url', 'result', 'image']) {
+      if (typeof content[key] === 'string') {
+        const inline = generatedImageUrl(content[key]);
+        if (inline) return { inline };
+      }
+    }
+    for (const key of ['savedPath', 'filePath', 'imagePath', 'path', 'file', 'uri', 'url']) {
+      if (typeof content[key] !== 'string') continue;
+      const val = content[key].trim();
+      if (!val) continue;
+      if (/^file:/i.test(val) && IMAGE_PATH_RE.test(val)) {
+        try { return { savedPath: fileURLToPath(val) }; } catch { /* ignore */ }
+      }
+      if (IMAGE_PATH_RE.test(val) && !/^[a-z]+:\/\//i.test(val)) return { savedPath: val };
+    }
+    for (const key of ['text', 'content']) {
+      if (content[key] !== undefined) {
+        const found = extractGeneratedImage(content[key], depth + 1);
+        if (found) return found;
+      }
+    }
+  }
+  return null;
+}
+
+function readGeneratedImageFile(filePath, workspace) {
+  if (typeof filePath !== 'string') return null;
+  const trimmed = filePath.trim();
+  if (!trimmed || /^[\\/]{2}/.test(trimmed) || !IMAGE_PATH_RE.test(trimmed)) return null;
+  const resolved = path.isAbsolute(trimmed) ? trimmed : (workspace ? path.resolve(workspace, trimmed) : null);
+  if (!resolved) return null;
+  try {
+    const stat = fs.statSync(resolved);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > 10 * 1024 * 1024) return null;
+    const dataUrl = generatedImageUrl(fs.readFileSync(resolved).toString('base64'));
+    return dataUrl ? { dataUrl, resolvedPath: resolved } : null;
+  } catch {
+    return null;
+  }
+}
+
+function toolErrorText(content) {
+  if (typeof content === 'string') return (content.trim() || 'Image generation failed.').slice(0, 400);
+  if (Array.isArray(content)) {
+    const text = content.map(c => typeof c === 'string' ? c : c?.text || '').filter(Boolean).join('\n').trim();
+    return (text || 'Image generation failed.').slice(0, 400);
+  }
+  if (content && typeof content === 'object') {
+    const text = typeof content.message === 'string' ? content.message : JSON.stringify(content);
+    return (text || 'Image generation failed.').slice(0, 400);
+  }
+  return 'Image generation failed.';
 }
 
 const DIRECT_CONTEXT_CHARS = 100000;
@@ -206,6 +311,7 @@ class Controller extends EventEmitter {
     this.connectingProviders = new Map();
     this.chatgptLoginPending = false;
     this.codex = { installed: null, connected: false };
+    this.codexCapabilities = null;
     this.error = null;
     this.account = null;
     this.models = [];
@@ -277,7 +383,7 @@ class Controller extends EventEmitter {
       this.codex = { ...this.codex, connected: false, error: message };
       this.log.warn('Codex app-server disconnected', { error: message });
       // Dead Codex models must not stay routable.
-      this.account = null; this.models = [];
+      this.account = null; this.models = []; this.codexCapabilities = null;
       const routerProvider = this.routerChoices().find(p => p.id === this.data.settings.routerPreset)?.provider;
       // Claude/Cursor turns and CLI routing do not use this connection; only its MCP gateway approvals die with it.
       const independent = !this.gate && (!!this.cliAbort || (this.routing && isCLI(routerProvider)));
@@ -377,7 +483,7 @@ class Controller extends EventEmitter {
       nativeCLIs: Object.fromEntries([...this.nativeCLIs].map(([id, backend]) => [id, {
         ...backend.status, label: NATIVE_CLI_INFO[id].label, enabled: !!this.data.settings[NATIVE_CLI_INFO[id].setting],
       }])),
-      codex: this.codex,
+      codex: { ...this.codex, imageGeneration: this.codexCapabilities?.imageGeneration === true && this.codexCapabilities?.namespaceTools !== false && this.codexCapabilities?.featureImageGeneration !== false && this.account?.type === 'chatgpt' && this.account?.plan !== 'free' },
       cliUpdates: this.cliUpdates || {},
       coordinator: this.isCoordinator(), hubMode: this.data.hubMode || null, routerKind: this.routerKindSaved(), secondaryId: this.secondaryId(), chatChecker: this.chatScanner()?.id || null,
       connectingProviders: [...new Set([...this.connectingProviders.keys(), ...(this.chatgptLoginPending ? ['codex'] : [])])],
@@ -413,12 +519,12 @@ class Controller extends EventEmitter {
         canAllowSession: this.helperApprovals.has(request.id) ? this.approvalKeys.has(request.id)
           : /^item\/(commandExecution|fileChange|permissions)\/requestApproval$/.test(request.method),
       })),
-      providerCatalog: catalog.map(p => ({ ...p, available: this.available(p) })),
+      providerCatalog: catalog.map(p => ({ ...p, available: this.available(p), imageGeneration: this.supportsImageGeneration(p) })),
       providers: (this.data.settings.providers || []).map(p => ({ ...p, configured: !!this.providers?.configured(p.id) })),
       nativeModels: this.models,
       presets: catalog.filter(p => p.worker).map(p => {
         const planMatch = plan && p.model === plan.model && p.effort === plan.effort;
-        return { ...p, available: (!plan || planMatch || p.id === plan.id) && this.available(p) };
+        return { ...p, available: (!plan || planMatch || p.id === plan.id) && this.available(p), imageGeneration: this.supportsImageGeneration(p) };
       }),
       routerPresets: this.routerChoices().map(p => ({ ...p, available: this.available(p) })),
       chatScanPresets: this.chatScanChoices().map(p => ({ ...p, available: this.available(p) })),
@@ -851,7 +957,7 @@ class Controller extends EventEmitter {
   }
 
   async loadThread(session, choice) {
-    choice ||= [...session.routes].reverse().find(r => !r.directAnswer) || PRESETS[0];
+    choice ||= [...session.routes].reverse().find(r => !r.directAnswer && !r.overrideModel) || PRESETS[0];
     const providerConfig = this.providers?.config(choice) || { config: {} };
     const permissions = accessMode(session.access);
     const contextEnabled = session.threadId ? session.contextTool : !!this.contextSearch?.supports(session.workspace);
@@ -1006,15 +1112,16 @@ class Controller extends EventEmitter {
     return !this.isCoordinator() && this.routerTurnedOff() ? this.agents?.hubAutoEffort?.() || 'auto' : 'auto';
   }
 
-  async send({ id, text, mode, images = [], files = [], fileMessage = null, contextText = '', task = 'on', wikiTaskId = null, failover = false, agentReply = false, agentReplyCancelled = false, agentResult = null, agentMail = null, routineRun = null, started = null, effort = null, triaged = false, ack = null, hubEffort = null }) {
+  async send({ id, text, mode, images = [], files = [], fileMessage = null, contextText = '', task = 'on', wikiTaskId = null, failover = false, agentReply = false, agentReplyCancelled = false, agentResult = null, agentMail = null, routineRun = null, started = null, effort = null, triaged = false, ack = null, hubEffort = null, visualize = false, overrideModel = false }) {
     if (!['auto', 'on', 'off'].includes(task)) throw new Error('Invalid task mode.');
     if (task === 'auto') task = 'on'; // Existing queued messages use the new default.
+    if (visualize) task = 'off';
     if (this.blockedReason()) throw new Error(this.blockedReason());
     // Codex turns, Auto routing and Hub need Codex; a turn on Claude, Cursor or another provider does not wait for it (every
     // bot starts its own app-server, which can take tens of seconds after launch).
     const early = this.runMode(mode);
     const chosenProvider = early === 'auto' ? null : this.resolveWorker(early)?.provider;
-    const withoutCodex = !this.isCoordinator() && !!chosenProvider && chosenProvider !== 'codex';
+    const withoutCodex = (!this.isCoordinator() || visualize) && !!chosenProvider && chosenProvider !== 'codex';
     if (this.connection !== 'ready' && !withoutCodex)
       throw new Error(this.error || 'Codex is still connecting.');
 
@@ -1038,7 +1145,7 @@ class Controller extends EventEmitter {
       mode = wikiWorker.id;
       task = 'off';
     }
-    if (this.isCoordinator() && session.group && this.busy !== id && !this.agents.groupRuns.has(id)) {
+    if (!visualize && this.isCoordinator() && session.group && this.busy !== id && !this.agents.groupRuns.has(id)) {
       const targets = groupChats.directRecipients(this.agents, session, { text, fileMessage, agentReply, routineRun });
       if (targets) return groupChats.dispatch(this, session, targets, { text, images, fileMessage });
     }
@@ -1053,7 +1160,7 @@ class Controller extends EventEmitter {
     // (stopFromHub); "higher", "more", "max" or a stronger model runs that tool turn; a named effort is Hub's (Low or
     // Medium). Hub counts as busy meanwhile, so another message queues (and is read there, readQueued). Without a read (no
     // Secondary model, or it failed), Hub's words decide as before.
-    const hubReads = this.isCoordinator() && !agentReply && !routineRun && !wikiTaskId && !this.planPreset() && !agentResult && !agentMail && !session.group && !!this.secondaryPick();
+    const hubReads = this.isCoordinator() && !visualize && !agentReply && !routineRun && !wikiTaskId && !this.planPreset() && !agentResult && !agentMail && !session.group && !!this.secondaryPick();
     let hubRead = null;
     if (hubReads && !failover && !triaged && !this.busy && !this.agents?.groupRuns.has(id)) {
       const generation = this.stopGeneration || 0;
@@ -1077,7 +1184,7 @@ class Controller extends EventEmitter {
     }
     // The effort it read (or held the message with), null for none; undefined when nothing read it, so the words decide.
     const hubAsked = !this.isCoordinator() ? undefined : hubRead ? hubRead.effort : triaged ? hubEffort ?? null : undefined;
-    const hubStronger = this.isCoordinator() && !agentReply && !routineRun && !wikiTaskId && !this.planPreset()
+    const hubStronger = this.isCoordinator() && !visualize && !agentReply && !routineRun && !wikiTaskId && !this.planPreset()
       ? hubAsked === undefined ? this.hubStrongerChoice(text, mode || this.data.settings.mode)
         : hubAsked === 'top' ? this.hubStrongerChoice(text, mode || this.data.settings.mode, { asked: true }) : null : null;
     if (hubStronger) { this.data.hubMode = hubStronger.id; this.data.hubModeSource = 'auto'; this.save(); mode = hubStronger.id; }
@@ -1093,11 +1200,12 @@ class Controller extends EventEmitter {
       session.queuePaused = false; delete session.limitResume;
       const entry = { id: randomUUID(), text, images, mode: mode || this.data.settings.mode, task, agentReply, agentReplyCancelled,
         ...(fileMessage ? { fileMessage } : {}), ...(contextText ? { contextText } : {}),
+        ...(visualize ? { visualize: true } : {}), ...(overrideModel ? { overrideModel: true } : {}),
         ...(session.delegation && !session.delegation.delivered ? { assignmentRevision: session.delegation.revision || 1 } : {}),
         ...(agentResult ? { agentResult } : {}), ...(agentMail ? { agentMail } : {}), ...(wikiTaskId ? { wikiTaskId } : {}),
         ...(routineRun ? { routineRun } : {}) };
       // The bot's Secondary model reads a message sent mid-turn before the worker gets it (controller/direct-answer.cjs).
-      const read = this.busy === id && !agentReply && !agentResult && !agentMail && !routineRun && !wikiTaskId &&
+      const read = this.busy === id && !visualize && !agentReply && !agentResult && !agentMail && !routineRun && !wikiTaskId &&
         !session.group && !session.groupChatId && !(session.delegation && !session.delegation.delivered) && !this.planPreset() && !!this.secondaryPick();
       // Its queue from then on (heldMessages); a failed or late read hands it to the worker's queue (readQueued).
       if (read) Object.assign(entry, { triage: true, secondary: true, createdAt: Date.now() });
@@ -1120,7 +1228,7 @@ class Controller extends EventEmitter {
     // failover re-send is the same message again, not a reaction.
     if (session.userTurn && !failover)
       this.scanAfterUserTurn(session, text);
-    if (this.isCoordinator() && !hubStronger)
+    if (this.isCoordinator() && !hubStronger && !visualize)
       return this.sendCoordinator(session, { text, images, fileMessage, mode: chosenMode, agentReply, agentReplyCancelled, agentResult, agentMail, routineRun, effort: hubAsked });
     const assigned = !!session.delegation && this.agents?.executionText(session.delegation) === text;
     const originalRequest = assigned ? this.agents.requestFor(session.delegation) : null;
@@ -1159,7 +1267,7 @@ class Controller extends EventEmitter {
       // A /goal goes only with the user's own turns: bot replies, mail, results and routines could be steered off course or loop.
       + (session.goal && !agentReply && !routineRun && !agentMail && !agentResult ? `<pinned-goal>\n${session.goal}\n</pinned-goal>\nStanding context the user pinned with /goal: work toward it, but the current message takes priority. Do not restate the goal.\n\n` : '')
       // A supervisor's reminder to use its workers, with the user's own turns too (agent-roles.cjs supervisorTurnNote).
-      + (this.agents && !agentReply && !routineRun && !agentMail && !agentResult ? roles.supervisorTurnNote(this.agents, this) : '');
+      + (this.agents && !visualize && !agentReply && !routineRun && !agentMail && !agentResult ? roles.supervisorTurnNote(this.agents, this) : '');
     session.pendingMessage = {
       ...(contextText || effortNote ? { contextText: effortNote + contextText } : {}),
       id: clientId, clientId, type: 'userMessage', pending: true, createdAt: Date.now(),
@@ -1172,7 +1280,7 @@ class Controller extends EventEmitter {
     this.changed();
     // A quick reply from the Secondary model starts now, alongside routing (controller/direct-answer.cjs).
     const quick = this.quickReply(session, { text, images, fileMessage, mode: chosenMode,
-      eligible: session.userTurn && !failover && !triaged && !wikiTaskId && !routineRun && !agentReply && !originalRequest && !session.group && !session.groupTurn && !session.groupChatId &&
+      eligible: !visualize && session.userTurn && !failover && !triaged && !wikiTaskId && !routineRun && !agentReply && !originalRequest && !session.group && !session.groupTurn && !session.groupChatId &&
         !(session.delegation && !session.delegation.delivered) && !this.planPreset() });
     // The Secondary model already read a message sent mid-turn; its note shows under the message (commitQuickAck).
     if (ack) { session.pendingAck = ack; this.changed(); }
@@ -1283,17 +1391,19 @@ class Controller extends EventEmitter {
       // Waited for only while a chat checker is picked, so other sends never start later.
       if (tracked && baseline)
         this.rememberBaseline(tracked, await baseline);
-      return await this.submitWorker(session, selected, text, images, clientId, tracked, started);
+      return await this.submitWorker(session, selected, text, images, clientId, tracked, started, overrideModel);
     } catch (error) {
       if (error.turnFailed) throw error;
       await this.failSend(session, null, clientId, error, (session.tasks || []).find(item => item.messageId === clientId && !FINAL.has(item.state)));
     }
   }
 
-  async submitWorker(session, selected, text, images, clientId, task, started) {
+  async submitWorker(session, selected, text, images, clientId, task, started, overrideModel = false) {
     const id = session.id;
     const contextText = session.pendingMessage?.contextText || '';
     const permissions = accessMode(session.agentReplyCancelledActive ? 'read-only' : task?.access || session.access);
+    const hadActiveProvider = Object.hasOwn(session, 'activeProvider');
+    const previousActiveProvider = session.activeProvider;
     let submission = null;
     try {
       // A worker's cleanup still running (Cursor's ends every turn) delays the next call; only an unconfirmed one refuses
@@ -1306,7 +1416,7 @@ class Controller extends EventEmitter {
         if (admission) throw new Error(admission.blocked || 'Turn was stopped before sending.');
       }
       const sent = this.forModel(session, selected, text, images);
-      if (isCLI(selected.provider)) return await this.sendCLI(session, selected, sent.text, sent.images, clientId, task, started);
+      if (isCLI(selected.provider)) return await this.sendCLI(session, selected, sent.text, sent.images, clientId, task, started, overrideModel, { hadActiveProvider, previousActiveProvider });
       if (this.providers?.prepare) {
         const abort = new AbortController(); this.modelPreparation = abort;
         try {
@@ -1351,10 +1461,12 @@ class Controller extends EventEmitter {
       session.pendingColdStep = null; if (cold?.step) session.items.push(cold.step);
       session.routes.push({ ...selected, access: permissions.id, at: Date.now(), messageId: clientId,
         setup: this.runSetup(session, selected, permissions.id, task),
+        ...(overrideModel ? { overrideModel: true } : {}),
         ...(cold?.record ? { coldStartPending: { record: cold.record, stepId: cold.step.id } } : {}) });
       session.updated = Date.now(); this.save(); this.changed();
       submission = this.beginSubmission(session, {
         kind: 'turn', backend: selected.provider || 'codex', model: selected.model, threadId: session.threadId, messageId: clientId, taskId: task?.id,
+        overrideModel, hadActiveProvider, previousActiveProvider,
       });
       const directContext = [...(session.directContext || [])];
       const response = await this.client.call('turn/start', {
@@ -1377,6 +1489,11 @@ class Controller extends EventEmitter {
       if (session.submission === submission && submission.state !== 'completed' && this.stopping.has(id)) await this.interruptTurn(session, submission.turnId);
       return selected;
     } catch (error) {
+      if (overrideModel && (!submission || !submission.turnId)) {
+        if (hadActiveProvider && previousActiveProvider !== undefined) session.activeProvider = previousActiveProvider;
+        else delete session.activeProvider;
+        this.loaded.delete(session.id);
+      }
       await this.failSend(session, submission, clientId, error, task);
     }
   }
@@ -1502,7 +1619,7 @@ class Controller extends EventEmitter {
       this.keptRulesText(session.workspace) + this.comparedRule(session);
   }
 
-  async sendCLI(session, selected, text, images, clientId, task, started) {
+  async sendCLI(session, selected, text, images, clientId, task, started, overrideModel = false, priorProvider = null) {
     const backend = selected.provider === 'cursor-cli' ? 'cursor' : selected.provider === 'claude-cli' ? 'claude' : selected.provider;
     const api = capabilities(selected.provider).api;
     // API providers run in Harness's own loop; its chat histories live beside this agent's sessions.
@@ -1515,9 +1632,12 @@ class Controller extends EventEmitter {
     let instructionHash;
     const turnId = randomUUID();
     const abort = new AbortController();
+    const hadActiveProvider = priorProvider ? priorProvider.hadActiveProvider : Object.hasOwn(session, 'activeProvider');
+    const previousActiveProvider = priorProvider ? priorProvider.previousActiveProvider : session.activeProvider;
     session.activeProvider = selected.provider; this.loaded.delete(session.id);
     const submission = this.beginSubmission(session, {
       kind: 'turn', backend: selected.provider, model: selected.model, threadId: session.threadId || null, messageId: clientId, turnId, taskId: task?.id,
+      overrideModel, hadActiveProvider, previousActiveProvider,
     });
     this.cliAbort = abort;
     let cold = null;
@@ -1541,7 +1661,8 @@ class Controller extends EventEmitter {
     const setup = this.runSetup(session, selected, session.agentReplyCancelledActive ? 'read-only' : session.access, task);
     if (api)
       session.apiSetupInstructions = setup.instructions;
-    const turnRoute = { ...selected, at: Date.now(), messageId: clientId, turnId, budget: submission.budget, setup };
+    const turnRoute = { ...selected, at: Date.now(), messageId: clientId, turnId, budget: submission.budget, setup,
+      ...(overrideModel ? { overrideModel: true } : {}) };
     session.routes.push(turnRoute);
     const assistantItems = new Map(); let current, lastUsage = null;
     // Each model call's usage by message id, counted as it streams: a CLI's final usage leaves out subagent calls, and a
@@ -1695,11 +1816,84 @@ class Controller extends EventEmitter {
                 id: tool.id, turnId, type: 'mcpToolCall', server: backendLabel, tool: tool.name,
                 arguments: tool.input, status: 'inProgress', localOnly: true, createdAt: Date.now()
               });
+              if (tool.name === 'generate_image') {
+                const imgId = 'img:' + tool.id;
+                const revisedPrompt = typeof tool.input?.Prompt === 'string' ? tool.input.Prompt
+                  : (typeof tool.input?.prompt === 'string' ? tool.input.prompt : null);
+                const knownImg = session.items.findLast(i => i.id === imgId);
+                if (knownImg) {
+                  if (revisedPrompt !== null) knownImg.revisedPrompt = revisedPrompt;
+                } else {
+                  session.items.push({
+                    id: imgId, turnId, type: 'imageGeneration', status: 'in_progress', revisedPrompt,
+                    savedPath: null, failure: null, generationId: null, result: '', routeLabel: selected.label,
+                    localOnly: true, createdAt: Date.now(),
+                  });
+                }
+              }
+            }
+          }
+          if (event.type === 'imageGeneration' && typeof event.id === 'string' && event.id) {
+            let imgItem = session.items.findLast(i => i.id === event.id && i.type === 'imageGeneration');
+            if (!imgItem) {
+              imgItem = {
+                id: event.id, turnId, type: 'imageGeneration', status: 'in_progress',
+                revisedPrompt: typeof event.revisedPrompt === 'string' ? event.revisedPrompt : null,
+                savedPath: null, failure: null, generationId: null, result: '', routeLabel: selected.label,
+                localOnly: true, createdAt: Date.now(),
+              };
+              session.items.push(imgItem);
+            }
+            if (typeof event.revisedPrompt === 'string' && event.revisedPrompt) imgItem.revisedPrompt = event.revisedPrompt;
+            if (event.is_error || event.status === 'failed') {
+              imgItem.status = 'failed';
+              imgItem.failure = { message: toolErrorText(event.output || event.error) };
+            } else if (event.status === 'completed') {
+              const directInline = generatedImageUrl(event.result);
+              const extracted = directInline ? { inline: directInline } : extractGeneratedImage(event.output);
+              const candidatePath = (typeof event.savedPath === 'string' && event.savedPath) || extracted?.savedPath || imgItem.savedPath || null;
+              if (extracted?.inline) {
+                imgItem.status = 'completed';
+                imgItem.result = extracted.inline;
+                if (candidatePath) imgItem.savedPath = candidatePath;
+              } else if (candidatePath) {
+                const loaded = readGeneratedImageFile(candidatePath, session.workspace);
+                imgItem.status = 'completed';
+                imgItem.savedPath = loaded?.resolvedPath || candidatePath;
+                if (loaded?.dataUrl) imgItem.result = loaded.dataUrl;
+              } else {
+                const idx = session.items.lastIndexOf(imgItem);
+                if (idx >= 0) session.items.splice(idx, 1);
+              }
+            } else {
+              imgItem.status = 'in_progress';
+              if (typeof event.savedPath === 'string' && event.savedPath) imgItem.savedPath = event.savedPath;
             }
           }
           if (event.type === 'user') for (const output of event.message?.content || []) {
             const item = session.items.findLast(i => i.id === output.tool_use_id);
             if (item) { item.status = output.is_error ? 'failed' : 'completed'; item.result = output.content; }
+            const imgItem = output.tool_use_id ? session.items.findLast(i => i.id === 'img:' + output.tool_use_id) : null;
+            if (imgItem && !event._cursorHandled) {
+              if (output.is_error) {
+                imgItem.status = 'failed';
+                imgItem.failure = { message: toolErrorText(output.content) };
+              } else {
+                const extracted = extractGeneratedImage(output.content);
+                if (extracted?.inline) {
+                  imgItem.status = 'completed';
+                  imgItem.result = extracted.inline;
+                } else if (extracted?.savedPath) {
+                  const loaded = readGeneratedImageFile(extracted.savedPath, session.workspace);
+                  imgItem.status = 'completed';
+                  imgItem.savedPath = loaded?.resolvedPath || extracted.savedPath;
+                  if (loaded?.dataUrl) imgItem.result = loaded.dataUrl;
+                } else if (!imgItem.savedPath && !generatedImageUrl(imgItem.result)) {
+                  const idx = session.items.lastIndexOf(imgItem);
+                  if (idx >= 0) session.items.splice(idx, 1);
+                }
+              }
+            }
           }
           // A CLI event touches only this chat: its newest messages, usage, route and background tasks. executionAccepted
           // reports its own bot-wide change. Scoped, a push compares only this chat's tail (see turns.cjs).
@@ -1881,7 +2075,7 @@ class Controller extends EventEmitter {
         session.compacting || this.stopping.has(id))) throw new Error('Wait for an active turn before steering.');
     if (action === 'send' && this.busy && (this.busy === id || !session.group || !groupChats.directRecipients(this.agents, session, message))) throw new Error('Wait for the active turn to finish.');
     if (action === 'send') session.queuePaused = false;
-    if (action === 'live' && (!this.liveInput || session.delegation || message.agentReply || activeTask?.state === 'checking'))
+    if (action === 'live' && (!this.liveInput || session.delegation || message.agentReply || message.visualize || message.overrideModel || activeTask?.state === 'checking'))
       throw new Error('Live input is unavailable for this turn.');
     // Sending: the queue list hides it at once, though it stays queued until the provider takes it; a failure shows it again.
     message.sending = true;
@@ -1895,6 +2089,10 @@ class Controller extends EventEmitter {
       if (['steer', 'live'].includes(action) && message.effort && !this.isCoordinator()) {
         if (action === 'steer') this.sentNow(message);
         await this.restartWithMessage(session, this.effortMessage(message, true), activeTask);
+      } else if (action === 'steer' && (message.visualize || message.overrideModel)) {
+        if (session.activeProvider === 'claude-cli' && !this.liveInput && !this.isCoordinator()) return;
+        this.sentNow(message);
+        await this.restartWithMessage(session, message, activeTask);
       } else if ((action === 'steer' || action === 'live') && this.liveInput && !this.isCoordinator() && !message.agentReply && !message.wikiTaskId && !message.routineRun) {
         if (action === 'steer') this.sentNow(message);
         this.lastSends.delete(session.id);
@@ -1989,7 +2187,7 @@ class Controller extends EventEmitter {
     // a step it split off: each runs as its own turn (2026-11-06: steps 2 and 3 were passed into step 1's running turn).
     // Only what the Secondary model read and passed on goes by itself; any other message stays queued, with X, until the
     // turn ends or Send now (2026-11-13, the user).
-    if (!message || !message.triaged || message.waiting || message.error || message.uncertain || message.agentReply || message.routineRun || message.wikiTaskId || message.triage || message.hold || message.step ||
+    if (!message || !message.triaged || message.waiting || message.error || message.uncertain || message.agentReply || message.routineRun || message.wikiTaskId || message.visualize || message.triage || message.hold || message.step ||
         (message.mode && message.mode !== this.liveInputMode)) return;
     this.queuedMessage(session.id, message.id, 'live').catch(() => {});
   }
@@ -2114,7 +2312,7 @@ class Controller extends EventEmitter {
 
   // Claude Code's own /compact on the resumed Claude session; the visible chat stays as is.
   async compactClaude(session) {
-    const model = [...session.routes].reverse().find(route => route.provider === 'claude-cli')?.model;
+    const model = [...session.routes].reverse().find(route => !route.overrideModel && route.provider === 'claude-cli')?.model;
     if (!session.claudeSessionId || !model) throw new Error('Send a message before compacting this chat.');
     if (!this.claude.status.loggedIn) throw new Error('Claude is not connected.');
     const abort = new AbortController();

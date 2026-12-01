@@ -53,6 +53,7 @@ api.summarizeLast = id => ipcRenderer.invoke('summarizeLast', id);
 api.adviseChat = (id, question) => ipcRenderer.invoke('adviseChat', id, question);
 api.setGoal = (id, text) => ipcRenderer.invoke('setGoal', id, text);
 api.requestReview = (id, focus) => ipcRenderer.invoke('requestReview', id, focus);
+api.visualize = (id, prompt = '', options = {}) => ipcRenderer.invoke('visualize', id, prompt, options);
 api.connectorList = () => ipcRenderer.invoke('connectorList');
 api.routineList = agentId => ipcRenderer.invoke('routineList', agentId);
 api.connectorSave = input => ipcRenderer.invoke('connectorSave', input);

@@ -32,6 +32,36 @@ function displayReference(value) {
   } catch { return ''; }
 }
 const LIMIT = 16 * 1024 * 1024;
+const BRAIN_IMAGE_EXT = /\.(?:png|jpe?g|webp|gif)$/i;
+
+// agy's stream-json step_update for generate_image emits an empty tool_info.output; the saved image lives in
+// ~/.gemini/antigravity-cli/brain/<conversation_id>/<ImageName>_<timestamp>.<ext> (verified live 2026-12-01).
+function findGeneratedImage(sessionId, imageName, startedAt, claimed, home = os.homedir()) {
+  if (typeof sessionId !== 'string' || !/^[A-Za-z0-9._-]+$/.test(sessionId)) return null;
+  const dir = path.join(home, '.gemini', 'antigravity-cli', 'brain', sessionId);
+  let names;
+  try { names = fs.readdirSync(dir); } catch { return null; }
+  const cutoff = (Number.isFinite(startedAt) ? startedAt : Date.now()) - 2000;
+  const rawPrefix = typeof imageName === 'string' ? imageName.trim().toLowerCase() : '';
+  const safePrefix = rawPrefix.replace(/[^a-z0-9_-]+/g, '_').replace(/^_+|_+$/g, '');
+  const candidates = [];
+  for (const name of names) {
+    if (!BRAIN_IMAGE_EXT.test(name)) continue;
+    const full = path.join(dir, name);
+    if (claimed?.has(full)) continue;
+    let stat;
+    try { stat = fs.statSync(full); } catch { continue; }
+    if (!stat.isFile() || stat.mtimeMs < cutoff) continue;
+    const lower = name.toLowerCase();
+    const matchesPrefix = (rawPrefix && (lower.startsWith(rawPrefix + '_') || lower.startsWith(rawPrefix + '.'))) ||
+      (safePrefix && (lower.startsWith(safePrefix + '_') || lower.startsWith(safePrefix + '.')));
+    candidates.push({ full, mtimeMs: stat.mtimeMs, matchesPrefix: !!matchesPrefix });
+  }
+  candidates.sort((a, b) => Number(b.matchesPrefix) - Number(a.matchesPrefix) || b.mtimeMs - a.mtimeMs);
+  const picked = candidates[0]?.full || null;
+  if (picked) claimed?.add(picked);
+  return picked;
+}
 // agy hard-truncates a single user message from the tail around ~256 KiB (observed 2026-11-23: 257,546 bytes kept).
 // Reject above 200 KiB pre-flight instead of letting agy silently drop newest history and the live prompt.
 const MAX_MESSAGE_BYTES = 200 * 1024;
@@ -140,8 +170,8 @@ function usageCounts(usage) {
 }
 
 class AntigravityCLI {
-  constructor(launch = spawn, find = () => findNativeCLI('antigravity-cli')) {
-    this.launch = launch; this.find = find; this.hosts = new Set(); this.usageHosts = new Set();
+  constructor(launch = spawn, find = () => findNativeCLI('antigravity-cli'), home = os.homedir()) {
+    this.launch = launch; this.find = find; this.home = home; this.hosts = new Set(); this.usageHosts = new Set();
     this.models = []; this.status = { installed: false, loggedIn: false };
   }
 
@@ -325,7 +355,8 @@ class AntigravityCLI {
           settled = true;
           error ? reject(error) : resolve(value);
         };
-        const tools = new Set(), children = new Map(), childIds = new Map(), steps = new Map(), onEvent = options.onEvent || (() => {});
+        const tools = new Set(), toolMeta = new Map(), claimedImages = new Set(), turnStartedAt = Date.now();
+        const children = new Map(), childIds = new Map(), steps = new Map(), onEvent = options.onEvent || (() => {});
         const responseIds = new Map();
         let responseId, stepThinkingReported = false;
         const onStdinError = error => finish(error);
@@ -397,16 +428,23 @@ class AntigravityCLI {
               if (options.schema) throw invalidResponse();
               if (options.noTools) throw preflight('Antigravity cannot use tools during a read-only cancelled-result reply.');
               const id = sessionId + ':' + step.step_index;
+              const params = step.tool_info?.parameters || {};
               if (!tools.has(id)) {
                 tools.add(id);
-                onEvent({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: step.tool_name, input: step.tool_info?.parameters || {} }] } });
+                toolMeta.set(id, { startedAt: Date.now(), imageName: params.ImageName || params.image_name || '' });
+                onEvent({ type: 'assistant', message: { content: [{ type: 'tool_use', id, name: step.tool_name, input: params }] } });
               }
               const failed = ['ERROR', 'FAILED', 'CANCELED', 'CANCELLED', 'REJECTED'].includes(step.state);
               if (step.state === 'DONE' || failed) {
                 const err = step.tool_info?.error;
                 const errText = typeof err === 'string' ? err : typeof err?.message === 'string' ? err.message : err ? JSON.stringify(err) : '';
+                let output = step.tool_info?.output || '';
+                if (!failed && !err && !output && step.tool_name === 'generate_image') {
+                  const meta = toolMeta.get(id);
+                  output = findGeneratedImage(sessionId, meta?.imageName || params.ImageName || params.image_name, turnStartedAt, claimedImages, this.home) || '';
+                }
                 onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id,
-                  is_error: failed || !!err, content: errText || step.tool_info?.output || (failed ? step.state : '') }] } });
+                  is_error: failed || !!err, content: errText || output || (failed ? step.state : '') }] } });
               }
             }
           } else if (value.event === 'result') {

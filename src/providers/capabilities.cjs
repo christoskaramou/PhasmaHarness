@@ -9,12 +9,12 @@ const CAPABILITIES = Object.freeze({
   codex: Object.freeze({ cli: false, steer: true, compact: true, usage: true, tasks: true }),
   // Claude's liveSteer is its send-now interrupt: the step the turn waits on ends, background tasks keep running.
   'claude-cli': Object.freeze({ cli: true, steer: false, compact: true, usage: true, liveQueue: true, liveSteer: true, tasks: true }),
-  'cursor-cli': Object.freeze({ cli: true, steer: false, compact: false, usage: false, liveSteer: true }),
+  'cursor-cli': Object.freeze({ cli: true, steer: false, compact: false, usage: false, liveSteer: true, imageGeneration: true }),
   'native:deepseek': Object.freeze({ cli: true, steer: false, compact: false, usage: false, liveSteer: true }),
   'native:muse': Object.freeze({ cli: true, steer: false, compact: false, usage: true, liveQueue: true, liveSteer: true }),
   // agy hard-truncates a single user message from the tail around ~256 KiB (observed 2026-11-23: 257,546 bytes kept),
   // which drops newest history and the live prompt. Keep fresh handoffs and messages safely below 200 KiB.
-  'native:antigravity': Object.freeze({ cli: true, steer: false, compact: false, usage: true, maxMessageBytes: 200 * 1024 }),
+  'native:antigravity': Object.freeze({ cli: true, steer: false, compact: false, usage: true, maxMessageBytes: 200 * 1024, imageGeneration: true }),
 });
 
 // A native CLI Harness no longer ships (a stale saved selection) stays on the CLI path, where it is refused as unavailable.

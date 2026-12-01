@@ -188,6 +188,7 @@ module.exports = {
       messageId: fields.messageId ?? null, turnId: fields.turnId ?? null, taskId: fields.taskId ?? null,
       state: fields.turnId ? 'acknowledged' : 'submitting', buffer: fields.turnId ? null : [],
       startedAt: Date.now(), // what the provider starts from here on belongs to this turn (see Controller.interruptTurn)
+      ...(fields.overrideModel ? { overrideModel: true, hadActiveProvider: !!fields.hadActiveProvider, previousActiveProvider: fields.previousActiveProvider } : {}),
       ...(session.delegation && !session.delegation.delivered ? {
         assignmentId: session.delegation.id, assignmentRevision: session.delegation.executionRevision || session.delegation.revision || 1,
       } : {}),
@@ -331,6 +332,11 @@ module.exports = {
       this.gateDone = this.runGate(session, task, submission, outcome, stopping);
       return;
     }
+    if (submission.overrideModel) {
+      if (submission.hadActiveProvider && submission.previousActiveProvider !== undefined) session.activeProvider = submission.previousActiveProvider;
+      else delete session.activeProvider;
+      this.loaded.delete(session.id);
+    }
     if (this.busy === session.id) this.busy = null;
     session.replyBudgetId = null;
     session.activeTaskId = null;
@@ -343,7 +349,7 @@ module.exports = {
   // "pending" for a failed or stopped turn). Corrections and other internal turns continue the current task.
   updateJob(session, submission, outcome) {
     const route = session.routes.find(r => r.messageId === submission.messageId);
-    if (!route || route.directAnswer || route.wikiTaskId) return;
+    if (!route || route.directAnswer || route.wikiTaskId || route.overrideModel) return;
     const decision = session.jobDecision?.messageId === submission.messageId ? session.jobDecision : null;
     if (decision) session.jobDecision = null;
     const final = session.items.filter(item => item.turnId === submission.turnId && item.type === 'agentMessage' && item.phase !== 'commentary').at(-1);
@@ -363,8 +369,8 @@ module.exports = {
   traceTurn(session, submission, outcome, maintenance) {
     const index = session.routes.findIndex(route => route.messageId === submission.messageId);
     const route = session.routes[index];
-    if (!route || route.directAnswer) return;
-    const previous = session.routes.slice(0, index).reverse().find(r => !r.directAnswer && !r.wikiMaintenanceTaskId);
+    if (!route || route.directAnswer || route.overrideModel) return;
+    const previous = session.routes.slice(0, index).reverse().find(r => !r.directAnswer && !r.wikiMaintenanceTaskId && !r.overrideModel);
     const task = submission.taskId ? (session.tasks || []).find(item => item.id === submission.taskId) : null;
     const final = session.items.filter(item => item.turnId === submission.turnId && item.type === 'agentMessage' && item.phase !== 'commentary').at(-1);
     const reported = outcome.status === 'completed' ? readTaskStatus(final?.text).status || 'unknown' : null;

@@ -2793,7 +2793,7 @@ app.whenReady().then(async () => {
   delete oldConversation.goal;
   await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); true');
   assert.equal((await goalBar()).hidden, true);
-  const commandNames =['/help', '/compact', '/clear', '/stop', '/restart', '/agents', '/settings', '/context', '/usage', '/model', '/effort', '/access', '/switch', '/export', '/status', '/suggestion', '/wiki', '/tldr', '/advisor', '/goal', '/review'];
+  const commandNames =['/help', '/compact', '/clear', '/stop', '/restart', '/agents', '/settings', '/context', '/usage', '/model', '/effort', '/access', '/switch', '/export', '/status', '/suggestion', '/wiki', '/tldr', '/advisor', '/goal', '/review', '/visualize'];
   const sentBeforeCommands = sent.length;
   let previewsBeforeCommands = previews;
   const typeCommand = text => window.webContents.executeJavaScript(`(() => {
@@ -2904,6 +2904,77 @@ app.whenReady().then(async () => {
     ['Harness', '/advisor failed: Keep the question under 1000 characters.'], 'a failed command is a chat bubble');
   oldConversation.items.pop(); controller.data.settings.hideSteps = false;
   await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); true');
+  // /visualize: runs directly when supported, opens the model picker when not (preserving the draft on cancel), and preserves on { failed }.
+  const visualizeCalls = [];
+  let visualizeMode = 'started';
+  ipcMain.handle('visualize', (_event, id, prompt = '', options = {}) => {
+    visualizeCalls.push({ id, prompt, options });
+    if (visualizeMode === 'failed') return { failed: true };
+    if (visualizeMode === 'needsModel' && !options?.model) {
+      return {
+        needsModel: true,
+        currentModel: 'Claude Opus 4.6',
+        alternatives: [
+          { id: 'codex:gpt-5.6-sol:medium', provider: 'codex', model: 'gpt-5.6-sol', label: 'gpt-5.6-sol · medium', requiresFullAccess: false },
+          { id: 'native:antigravity:gemini-4-neon-high', provider: 'native:antigravity', model: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)', requiresFullAccess: true },
+        ],
+      };
+    }
+    return { started: true, queued: false, model: options?.model || 'codex:gpt-5.6-sol:medium', label: 'gpt-5.6-sol · medium', overrideModel: !!options?.model };
+  });
+  await submit('/visualize how this render pass works?');
+  assert.equal(visualizeCalls.length, 1);
+  assert.equal(visualizeCalls[0].id, oldConversation.id);
+  assert.equal(visualizeCalls[0].prompt, 'how this render pass works?');
+  assert.equal(visualizeCalls[0].options?.model, undefined);
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#command-dialog").open'), false);
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#prompt").value'), '');
+  visualizeMode = 'needsModel';
+  await submit('/visualize how this render pass works?');
+  const visualizeDialog = await window.webContents.executeJavaScript(`({
+    open: document.querySelector('#command-dialog').open,
+    title: document.querySelector('#command-title').textContent,
+    description: document.querySelector('#command-description').textContent,
+    choices: [...document.querySelectorAll('#command-content button')].map(button => ({
+      id: button.dataset.choice,
+      label: button.querySelector('strong')?.textContent,
+      detail: button.querySelector('span')?.textContent,
+    })),
+  })`);
+  assert.equal(visualizeDialog.open, true);
+  assert.equal(visualizeDialog.title, 'Visualize with another model');
+  assert.match(visualizeDialog.description, /Claude Opus 4\.6/);
+  assert.deepEqual(visualizeDialog.choices.map(c => c.id), ['codex:gpt-5.6-sol:medium', 'native:antigravity:gemini-4-neon-high']);
+  assert.equal(visualizeDialog.choices[0].label, 'gpt-5.6-sol · medium');
+  assert.equal(visualizeDialog.choices[0].detail, 'Codex CLI / ChatGPT');
+  assert.match(visualizeDialog.choices[1].detail, /requires Full access/);
+  await window.webContents.executeJavaScript('document.querySelector("#command-dialog").close(); true');
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#prompt").value'), '/visualize how this render pass works?', 'cancelling visualize model picker keeps the typed command');
+  await submit('/visualize how this render pass works?');
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#command-dialog").open'), true);
+  await window.webContents.executeJavaScript(`document.querySelector('#command-content button[data-choice="codex:gpt-5.6-sol:medium"]').click(); true`);
+  await until(() => visualizeCalls.length === 4, 'picking an image-capable model calls visualize with override');
+  for (let i = 0; i < 100 && await window.webContents.executeJavaScript('document.querySelector("#command-dialog").open'); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.deepEqual(visualizeCalls[3], { id: oldConversation.id, prompt: 'how this render pass works?', options: { model: 'codex:gpt-5.6-sol:medium' } });
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#command-dialog").open'), false);
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#prompt").value'), '');
+  visualizeMode = 'failed';
+  await submit('/visualize');
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#command-dialog").open'), false);
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#toast").hidden'), true);
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#prompt").value'), '/visualize', 'a failed /visualize preserves the typed command');
+  // Editing the composer while /visualize is in flight must not lose the newer draft when the earlier call resolves
+  let resolveSlowVisualize;
+  ipcMain.removeHandler('visualize');
+  ipcMain.handle('visualize', () => new Promise(resolve => { resolveSlowVisualize = resolve; }));
+  const pendingVis = submit('/visualize old draft');
+  await until(() => typeof resolveSlowVisualize === 'function', 'slow visualize started');
+  await window.webContents.executeJavaScript('const p = document.querySelector("#prompt"); p.value = "/visualize newer draft"; p.dispatchEvent(new Event("input")); true');
+  resolveSlowVisualize({ started: true, queued: false, model: 'codex:gpt-5.6-sol:medium', label: 'gpt-5.6-sol · medium', overrideModel: false });
+  await pendingVis;
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#prompt").value'), '/visualize newer draft', 'resolving an earlier /visualize must not erase a newer draft');
+  await window.webContents.executeJavaScript('document.querySelector("#prompt").value = ""; document.querySelector("#prompt").dispatchEvent(new Event("input")); true');
+  ipcMain.removeHandler('visualize');
   await submit('/agents'); assert.equal(await window.webContents.executeJavaScript('document.querySelector("#agents-dialog").open'), true);
   await window.webContents.executeJavaScript('document.querySelector("#agents-dialog").close(); true');
   await submit('/settings');

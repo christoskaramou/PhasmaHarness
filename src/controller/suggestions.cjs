@@ -4,6 +4,7 @@ const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { EFFORT_ORDER, withinCap } = require('../routing/effort-cap.cjs');
 const { parseAutoEffort, autoStep, effortVariants } = require('../../ui/agent-state.js');
+const { handoff } = require('../providers/claude.cjs');
 const roles = require('../agent-roles.cjs');
 
 const SCHEMA = { type: 'object', properties: { suggestion: { type: 'string' } }, required: ['suggestion'], additionalProperties: false };
@@ -39,6 +40,13 @@ const ADVISE_CHAT_INSTRUCTIONS = 'You advise the user of a coding agent. From th
 const ADVISE_QUESTION = 4000; // 2026-11-24, the user: was 1000, which refused a real question
 const MEMORY_NOTE = ' earlierExchanges lists your earlier exchanges with this bot, oldest first: stay consistent with them, or say what changed.';
 
+const VISUALIZE_INSTRUCTIONS =
+  'The user ran /visualize to request one or more visual explanation images (diagrams, architecture visuals, annotated data/control flows, or step-by-step illustrations). ' +
+  'Use your image generation tool to create clear, informative image(s) explaining the requested topic (or, if no topic was specified, the latest work or explanation in this conversation). ' +
+  'Inspect relevant workspace files first if needed so names, stages, data flow, and details are accurate to this conversation and workspace. ' +
+  'Prefer clean, legible labels and uncluttered layouts; generate multiple images when separate views or stages explain it better than one crowded diagram. ' +
+  'Include a concise caption or walkthrough alongside the generated image(s). Do NOT edit workspace code files unless explicitly asked.\n\n';
+
 // Who advises (2026-11-13, the user): the bot's Advisor (its Edit dialog); when it is its default,
 // gone or unavailable (a usage limit, a disconnected provider), the chat's model at its highest available effort, or the
 // bot's own model in a chat with no answer yet. { choice, note } where note says the picked one was passed over, or
@@ -53,7 +61,7 @@ function advisorModel(controller, session) {
   const chosen = step === null ? catalog.find(p => p.id === picked) : null;
   if (chosen && controller.available(chosen)) return { choice: chosen };
   const note = step === null ? `The picked advisor (${chosen?.label || picked}) is unavailable` : '';
-  const route = (session.routes || []).findLast(entry => !entry.directAnswer);
+  const route = (session.routes || []).findLast(entry => !entry.directAnswer && !entry.overrideModel);
   const used = (route && (controller.resolveWorker?.(route.id) || route)) || ownModel(controller);
   // Auto (2026-11-20, the user; was the highest effort): the chat's model at the picked step from the effort it runs at
   // (one higher by default), within the bot's effort cap; a picked advisor is a manual pick, never capped.
@@ -109,7 +117,7 @@ function quickModel(controller, session) {
   // never another provider's model.
   const own = controller.secondaryPick?.();
   if (own) return own;
-  const route = (session.routes || []).findLast(entry => !entry.directAnswer);
+  const route = (session.routes || []).findLast(entry => !entry.directAnswer && !entry.overrideModel);
   const used = route && (controller.resolveWorker?.(route.id) || route);
   const same = used ? (controller.catalog?.() || []).filter(p => p.model === used.model && (p.provider || 'codex') === (used.provider || 'codex') && controller.available(p)) : [];
   // A preset without a level runs at the CLI default, which may be high; known low levels come first.
@@ -302,5 +310,96 @@ module.exports = {
     this.save();
     this.changed();
     return tldr;
+  },
+
+  async visualize(id, prompt = '', options = {}) {
+    prompt = typeof prompt === 'string' ? prompt.trim() : '';
+    if (prompt.length > 8000) throw new Error('Keep the visualization request under 8,000 characters.');
+    const session = this.session(id);
+    if (session.archived) throw new Error('This conversation is archived. Start a new conversation to continue.');
+    if (!prompt && !session.items.some(i => !i.pending && (i.type === 'agentMessage' || i.type === 'userMessage'))) {
+      throw new Error('Type what to visualize after /visualize, or wait for an answer first.');
+    }
+
+    const current = this.activeModelForVisualize(session);
+    const requestedModel = typeof options?.model === 'string' ? options.model.trim() : '';
+    let chosenMode, overrideModel, target;
+
+    const accessBlocked = (provider, access) => {
+      if (provider === 'native:antigravity' && access !== 'danger-full-access') {
+        return {
+          note: 'requires Full access',
+          error: 'Antigravity requires Full access to generate images. Switch access with /access, or choose another image-capable model.',
+        };
+      }
+      if (provider === 'cursor-cli' && access === 'read-only') {
+        return {
+          note: 'requires Workspace or Full access',
+          error: 'Cursor requires Workspace or Full access to generate images. Switch access with /access, or choose another image-capable model.',
+        };
+      }
+      return null;
+    };
+    const usableAtAccess = (alt, access) =>
+      !(alt.requiresFullAccess && access !== 'danger-full-access') &&
+      !(alt.requiresWorkspaceAccess && access === 'read-only');
+
+    if (!requestedModel) {
+      if (current && this.available(current) && this.supportsImageGeneration(current)) {
+        const blocked = accessBlocked(current.provider || 'codex', session.access);
+        if (blocked) {
+          const alternatives = this.imageGenerationModels();
+          if (alternatives.some(a => usableAtAccess(a, session.access))) {
+            return { needsModel: true, currentModel: `${current.label || current.model} (${blocked.note})`, alternatives };
+          }
+          throw new Error(blocked.error);
+        }
+        const rawMode = this.isCoordinator?.() && (!this.data.settings.mode || this.data.settings.mode === 'auto')
+          ? this.data.hubMode
+          : this.data.settings.mode;
+        chosenMode = rawMode && rawMode !== 'auto' ? rawMode : current.id;
+        overrideModel = false;
+        target = current;
+      } else {
+        const alternatives = this.imageGenerationModels();
+        if (alternatives.length > 0) {
+          return { needsModel: true, currentModel: current?.label || current?.model || null, alternatives };
+        }
+        throw new Error(`${current?.label || current?.model ? `${current.label || current.model} does not support image creation` : 'No image-capable model is selected'}, and no connected provider currently supports image creation.`);
+      }
+    } else {
+      const picked = this.resolveWorker(requestedModel);
+      if (!picked || !this.available(picked) || !this.supportsImageGeneration(picked)) {
+        throw new Error('The selected model is unavailable or does not support image creation.');
+      }
+      const blocked = accessBlocked(picked.provider || 'codex', session.access);
+      if (blocked) throw new Error(blocked.error);
+      chosenMode = picked.id;
+      overrideModel = !(current && (current.provider || 'codex') === (picked.provider || 'codex') && current.model === picked.model);
+      target = picked;
+    }
+
+    const displayText = prompt ? `/visualize ${prompt}` : '/visualize';
+    let priorContext = '';
+    if ((target.provider || 'codex') === 'codex' && (this.isCoordinator?.() || (!session.threadId && !session.directContext?.length)) && session.items.length) {
+      const from = session.threadId && session.codexLastItem
+        ? session.items.findIndex(item => item.id === session.codexLastItem) + 1
+        : 0;
+      const recentItems = session.items.slice(from > 0 ? from : 0);
+      if (recentItems.length) priorContext = handoff(recentItems, 40000, null, { trim: true });
+    }
+    const contextText = priorContext + VISUALIZE_INSTRUCTIONS;
+
+    let startedResolve;
+    const begun = new Promise(resolve => {
+      startedResolve = () => resolve({ queued: false });
+    });
+    const sending = this.send({
+      id, text: displayText, mode: chosenMode, contextText, task: 'off',
+      visualize: true, overrideModel, started: startedResolve,
+    });
+    sending.catch(() => {});
+    const res = await Promise.race([sending, begun]);
+    return { started: true, queued: !!res?.queued, model: target.id, label: target.label || target.model, overrideModel };
   },
 };
