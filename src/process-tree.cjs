@@ -443,7 +443,10 @@ const sweeps = new Map(); // id -> in-flight cleanup
 // that could not be found still holds them. Resolves with what is still running (see `cleanup`).
 function stopTree(child) {
   if (!child) return Promise.resolve([]);
-  const running = child.exitCode == null && child.signalCode == null;
+  // A real ChildProcess whose spawn failed (e.g. ENOENT) has no pid yet; calling child.kill() while its libuv handle
+  // is still open on Linux can signal pid 0 (the caller's process group).
+  const spawnFailed = child instanceof ChildProcess && !(Number.isInteger(child.pid) && child.pid > 0);
+  const running = !spawnFailed && child.exitCode == null && child.signalCode == null;
   if (process.platform === 'win32' && child.pid) {
     if (running) scan.taskkill(['/PID', String(child.pid), '/T', '/F']).on('error', () => child.kill());
   } else if (running) child.kill();

@@ -422,3 +422,24 @@ test('Windows: a worker tree is found from its recorded root and stopped after t
     assert.deepEqual(live(tree), [], `nothing of the tree is left (${snapshot ? 'with' : 'without'} a snapshot)`);
   }
 });
+
+test('stopTree ignores a real ChildProcess whose spawn failed without signalling the caller process group', async () => {
+  let killed = false;
+  let termReceived = false;
+  const onTerm = () => { termReceived = true; };
+  process.on('SIGTERM', onTerm);
+  try {
+    const child = spawnOwned(spawn, 'phasma-missing-binary-for-stop-tree-test', [], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const origKill = child.kill.bind(child);
+    child.kill = (...args) => { killed = true; return origKill(...args); };
+    const errPromise = once(child, 'error');
+    const remaining = await stopTree(child);
+    const [err] = await errPromise;
+    assert.equal(err.code, 'ENOENT');
+    assert.deepEqual(remaining, []);
+    assert.equal(killed, false, 'stopTree must not call kill() on a ChildProcess with no pid');
+    assert.equal(termReceived, false, 'caller process group must not receive SIGTERM');
+  } finally {
+    process.removeListener('SIGTERM', onTerm);
+  }
+});

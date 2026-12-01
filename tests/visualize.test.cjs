@@ -96,6 +96,7 @@ async function createController(t, options = {}) {
   const controller = new Controller(path.join(dir, 'state.json'), workspace, fake, smartRouter, { nativeCLIs });
   controller.claude.refresh = async () => controller.claude.status;
   controller.cursor.refresh = async () => controller.cursor.status;
+  controller.cursor.discover = async () => [];
   if (options.setup) options.setup(controller);
   t.after(() => controller.close());
   await controller.initialize();
@@ -264,6 +265,7 @@ test('/visualize on Antigravity mirrors generate_image tool_use and tool_result 
   });
   controller.claude.refresh = async () => controller.claude.status;
   controller.cursor.refresh = async () => controller.cursor.status;
+  controller.cursor.discover = async () => [];
   controller.data.settings.antigravityEnabled = true;
   controller.data.settings.mode = 'native:antigravity:gemini-3-pro';
   controller.data.settings.access = 'danger-full-access';
@@ -474,6 +476,7 @@ test('/visualize queues cleanly when busy, bypasses supervisorTurnNote and group
   });
   controller.claude.refresh = async () => controller.claude.status;
   controller.cursor.refresh = async () => controller.cursor.status;
+  controller.cursor.discover = async () => [];
   controller.data.settings.antigravityEnabled = true;
   controller.data.settings.mode = 'codex:gpt-5.6-sol:medium';
   controller.data.settings.secondaryModel = 'codex:gpt-5.6-sol:low';
