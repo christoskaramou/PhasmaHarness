@@ -3009,7 +3009,7 @@ app.whenReady().then(async () => {
   const commandWorker = agents.controller(commandAgent), originalMainMode = controller.data.settings.mode, originalMainAccess = agents.conversation(controller).access;
   controller.account = { type: 'chatgpt', plan: 'pro' };
   controller.models = [{ model: 'gpt-6-sol', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'high' }] }];
-  for (const c of agents.controllers.values()) { c.models = controller.models; c.account = controller.account; }
+  for (const c of agents.controllers.values()) { c.models = controller.models; c.account = controller.account; c.connection = 'ready'; c.error = null; }
   await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); true');
   for (const [command, mode] of [['model', 'codex:gpt-6-sol:low'], ['effort', 'codex:gpt-6-sol:high'], ['model', 'autoeffort:codex:gpt-6-sol']]) {
     await openCommand(command);

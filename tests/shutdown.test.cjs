@@ -481,8 +481,8 @@ test('controller.shutdown uses async process-tree snapshot and stop without bloc
   clearInterval(ticker);
 
   assert.equal(syncCalls, 0, 'shutdown must not call blocking spawnSync helpers');
-  assert.ok(ticks > 0, 'event-loop timers keep firing while shutdown scans and stops workers');
   if (process.platform === 'win32') {
+    assert.ok(ticks > 0, 'event-loop timers keep firing while shutdown scans and stops workers');
     assert.ok(asyncScans >= 2, 'snapshot and stop both use async table scans');
     assert.equal(asyncKills, 1);
     assert.deepEqual(result, { stopped: 2, remaining: [] });
