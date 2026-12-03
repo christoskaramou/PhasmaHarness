@@ -40,6 +40,7 @@ module.exports = {
     this.chatgptLoginPending = true;
     this.changed();
     try {
+      await this.ensureCodexClient();
       const login = await this.client.call('account/login/start', { type: 'chatgpt' });
       const url = new URL(login.authUrl);
       if (url.protocol !== 'https:') throw new Error('Unexpected login URL.');
@@ -75,12 +76,52 @@ module.exports = {
       try {
         await this.client.start();
         if (this.agents?.closing) { this.client.close(); return; }
+        this.codexDeferred = false;
+        this.codexClientStarted = true;
         this.codex = { installed: true, connected: true };
       } catch (error) {
+        this.codexDeferred = false;
+        this.codexClientStarted = false;
         this.codex = { installed: error.code !== 'ENOENT', connected: false, error: error.message };
       }
       await this.refreshAccount();
     });
+  },
+
+  // Non-Hub bots inherit Hub's Codex account/models at startup and lazy-start their own app-server only on a Codex turn
+  // or sandboxed check, avoiding a thundering herd of dozens of codex.exe processes at launch.
+  copyCodexFrom(shared) {
+    const prevAccount = this.account;
+    this.codex = { ...shared.codex };
+    const nextAccount = shared.account ? { ...shared.account } : null;
+    if (JSON.stringify(prevAccount) !== JSON.stringify(nextAccount)) this.smartRouter.close?.();
+    this.account = nextAccount;
+    this.models = shared.models || [];
+    this.codexCapabilities = shared.codexCapabilities ? { ...shared.codexCapabilities } : null;
+    if (shared.client?.version) this.client.version = shared.client.version;
+    this.codexDeferred = !!shared.codex?.connected && !this.codexClientStarted;
+    this.syncProviderState();
+  },
+
+  async ensureCodexClient() {
+    if (!this.codexDeferred) return;
+    if (this.codexClientStarting) return this.codexClientStarting;
+    this.codexClientStarting = (async () => {
+      await this.client.start();
+      if (this.agents?.closing) { this.client.close(); return; }
+      this.codexDeferred = false;
+      this.codexClientStarted = true;
+      this.codex = { ...this.codex, installed: true, connected: true };
+      delete this.codex.error;
+    })().catch(error => {
+      this.codexDeferred = false;
+      this.codexClientStarted = false;
+      this.codex = { installed: error.code !== 'ENOENT', connected: false, error: error.message };
+      this.account = null; this.models = []; this.codexCapabilities = null;
+      this.syncProviderState();
+      throw error;
+    }).finally(() => { this.codexClientStarting = null; });
+    return this.codexClientStarting;
   },
 
   cliInstalled(id) {
@@ -128,31 +169,44 @@ module.exports = {
     if (this.codex.connected) {
       // A failed Codex load only removes Codex for this refresh; Claude/Cursor stay usable and a later refresh can recover.
       try {
+        await this.ensureCodexClient();
         account = (await this.client.call('account/read', { refreshToken: false })).account;
         this.codex.signedIn = !!account;
         // Disconnected in the Harness: the Codex CLI stays signed in, but ChatGPT and its models are not used here.
         if (this.data.settings.chatgptEnabled === false) account = null;
-        let cursor = null;
-        if (account) do {
-          const page = await this.client.call('model/list', { limit: 100, includeHidden: true, ...(cursor ? { cursor } : {}) });
-          models.push(...(page.data || []));
-          cursor = page.nextCursor || null;
-        } while (cursor && models.length < 500);
         if (account) {
-          try { caps = await this.client.call('modelProvider/capabilities/read', {}); }
-          catch { caps = null; }
-          try {
-            let fCursor = null;
-            const features = [];
+          const readModels = async () => {
+            let cursor = null;
             do {
-              const page = await this.client.call('experimentalFeature/list', { limit: 200, ...(fCursor ? { cursor: fCursor } : {}) });
-              if (!Array.isArray(page?.data)) break;
-              features.push(...page.data);
-              fCursor = page.nextCursor || null;
-            } while (fCursor && features.length < 500);
-            const imgFeat = features.find(f => f?.name === 'image_generation');
-            if (imgFeat && typeof imgFeat.enabled === 'boolean') featureImageGeneration = imgFeat.enabled;
-          } catch { featureImageGeneration = null; }
+              const page = await this.client.call('model/list', { limit: 100, includeHidden: true, ...(cursor ? { cursor } : {}) });
+              models.push(...(page.data || []));
+              cursor = page.nextCursor || null;
+            } while (cursor && models.length < 500);
+          };
+          const readCaps = async () => {
+            try { caps = await this.client.call('modelProvider/capabilities/read', {}); }
+            catch { caps = null; }
+          };
+          const readFeatures = async () => {
+            try {
+              let fCursor = null;
+              const features = [];
+              do {
+                const page = await this.client.call('experimentalFeature/list', { limit: 200, ...(fCursor ? { cursor: fCursor } : {}) });
+                if (!Array.isArray(page?.data)) break;
+                features.push(...page.data);
+                fCursor = page.nextCursor || null;
+              } while (fCursor && features.length < 500);
+              const imgFeat = features.find(f => f?.name === 'image_generation');
+              if (imgFeat && typeof imgFeat.enabled === 'boolean') featureImageGeneration = imgFeat.enabled;
+            } catch { featureImageGeneration = null; }
+          };
+          const readRateLimits = async () => {
+            if (account?.type !== 'chatgpt') return;
+            try { this.codexUsage((await this.client.call('account/rateLimits/read', { excludeResetCreditDetails: true })).rateLimits); }
+            catch { /* usage is informational */ }
+          };
+          await Promise.all([readModels(), readCaps(), readFeatures(), readRateLimits()]);
         }
         delete this.codex.error;
       } catch (error) {
@@ -168,21 +222,27 @@ module.exports = {
           webSearch: caps.webSearch === true,
         }
       : null;
-    // ChatGPT usage windows (best effort; other account types report none).
-    if (account?.type === 'chatgpt') {
-      try { this.codexUsage((await this.client.call('account/rateLimits/read', { excludeResetCreditDetails: true })).rateLimits); }
-      catch { /* usage is informational */ }
-    }
     const nextAccount = account ? { type: account.type, plan: account.planType, email: account.email || null } : null;
     if (JSON.stringify(this.account) !== JSON.stringify(nextAccount)) this.smartRouter.close?.();
     this.account = nextAccount;
     this.models = models;
+    this.syncProviderState();
+  },
+
+  // Recomputes local provider availability and router fallback without running Codex RPCs or CLI checks.
+  syncProviderState({ emit = true } = {}) {
+    if (this.data.settings.chatgptEnabled === false) {
+      if (this.account) this.smartRouter.close?.();
+      this.account = null;
+      this.models = [];
+      this.codexCapabilities = null;
+    }
     this.connection = this.account || this.catalog().some(p => p.provider !== 'codex' && this.available(p)) ? 'ready' : 'signed-out';
     this.error = this.connection === 'ready' ? null
-      : this.codex.connected ? this.codex.error || 'Connect ChatGPT or enable an API provider in Settings.'
+      : this.codex?.connected ? this.codex.error || 'Connect ChatGPT or enable an API provider in Settings.'
         : 'No provider is connected. Install or connect one in Settings → Providers.';
     this.adoptRouter();
-    this.changed();
+    if (emit) this.changed();
   },
 
   // Disconnect only stops the Harness from using a provider. The CLI logins are shared with Codex CLI, Claude Code
@@ -784,11 +844,7 @@ module.exports = {
         this.data.settings.disabledModels = [...new Set([...(this.data.settings.disabledModels || []).filter(id => id !== key), ...(!value.enabled ? [key] : [])])];
       } else this.data.settings.providerModels.find(p => p.id === (m.baseId || m.id)).enabled = value.enabled;
     } else throw new Error('Unknown provider action.');
-    if (!this.account && this.connection === 'signed-out' && this.catalog().some(p => p.provider !== 'codex' && this.available(p))) {
-      this.connection = 'ready'; this.error = null;
-      const router = this.routerChoices().find(p => this.available(p));
-      if (router) this.data.settings.routerPreset = router.id;
-    }
+    if (this.connection === 'ready' || this.connection === 'signed-out') this.syncProviderState({ emit: false });
     this.loaded.clear(); this.save(); this.changed(); return this.snapshot();
   },
 

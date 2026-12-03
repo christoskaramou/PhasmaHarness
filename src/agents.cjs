@@ -883,8 +883,8 @@ class Agents extends EventEmitter {
     return this.initializing.get(controller);
   }
 
-  async refresh() {
-    for (const controller of this.allControllers()) if (controller !== this.primary) {
+  async refresh({ refreshCodex = false } = {}) {
+    await Promise.all(this.allControllers().filter(controller => controller !== this.primary).map(async controller => {
       await this.initializeController(controller);
       if (this.closing) return;
       this.sync(controller);
@@ -896,9 +896,9 @@ class Agents extends EventEmitter {
       }
       controller.smartRouter.benchmarks = this.primary.smartRouter.benchmarks;
       controller.loaded.clear();
-      if (!controller.codex.connected && this.primary.codex.connected) await controller.connectCodex();
-      else await controller.refreshAccount();
-    }
+      if (refreshCodex) controller.copyCodexFrom(this.primary);
+      else controller.syncProviderState();
+    }));
     this.primary.changed();
   }
 

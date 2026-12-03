@@ -443,3 +443,48 @@ test('stopTree ignores a real ChildProcess whose spawn failed without signalling
     process.removeListener('SIGTERM', onTerm);
   }
 });
+
+test('controller.shutdown uses async process-tree snapshot and stop without blocking the event loop', async t => {
+  const { EventEmitter } = require('node:events');
+  const { run, runAsync, taskkill, taskkillSync } = scan;
+  t.after(() => Object.assign(scan, { run, runAsync, taskkill, taskkillSync }));
+  const key = 'async-shutdown-test/1';
+  const T = Date.now();
+  processTree.owned.set(key, { pid: 99100, startedMs: T });
+  t.after(() => processTree.owned.delete(key));
+
+  let syncCalls = 0, asyncScans = 0, asyncKills = 0, killed = false;
+  const rows = () => (killed ? `4 0 ${(T - 1e9 + 11644473600000) * 10000}\nEND-OF-PROCESS-LIST\n`
+    : `99100 1 ${(T + 11644473600000) * 10000}\n99101 99100 ${(T + 100 + 11644473600000) * 10000}\nEND-OF-PROCESS-LIST\n`);
+  scan.run = () => { syncCalls++; throw new Error('sync scan.run must not be called during async shutdown'); };
+  scan.taskkillSync = () => { syncCalls++; throw new Error('sync taskkillSync must not be called during async shutdown'); };
+  scan.runAsync = async () => {
+    asyncScans++;
+    await sleep(30);
+    return { status: 0, stdout: rows(), stderr: '' };
+  };
+  scan.taskkill = () => {
+    asyncKills++;
+    killed = true;
+    const proc = new EventEmitter();
+    setTimeout(() => proc.emit('exit', 0), 20);
+    return proc;
+  };
+
+  let ticks = 0;
+  const ticker = setInterval(() => { ticks++; }, 10);
+  t.after(() => clearInterval(ticker));
+
+  const controller = Object.create(Controller.prototype);
+  Object.assign(controller, { data: { sessions: [] }, busy: null, close() {}, save() {} });
+  const result = await controller.shutdown({ graceMs: 0, killMs: 2000 });
+  clearInterval(ticker);
+
+  assert.equal(syncCalls, 0, 'shutdown must not call blocking spawnSync helpers');
+  assert.ok(ticks > 0, 'event-loop timers keep firing while shutdown scans and stops workers');
+  if (process.platform === 'win32') {
+    assert.ok(asyncScans >= 2, 'snapshot and stop both use async table scans');
+    assert.equal(asyncKills, 1);
+    assert.deepEqual(result, { stopped: 2, remaining: [] });
+  }
+});

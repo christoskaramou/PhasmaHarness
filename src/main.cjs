@@ -63,6 +63,10 @@ function windowControls() {
 }
 process.on('uncaughtExceptionMonitor', error => log.error('Uncaught exception', { message: error?.message, stack: String(error?.stack || '').slice(0, 1500) }));
 process.on('unhandledRejection', reason => log.error('Unhandled rejection', { message: reason?.message || String(reason) }));
+app.on('child-process-gone', (_event, details) => log.error('Child process gone', {
+  type: details?.type || null, reason: details?.reason || null, exitCode: details?.exitCode ?? null,
+  serviceName: details?.serviceName || null, name: details?.name || null,
+}));
 {
   const reopen = () => { if (closing) return; showRequested = true; desktop?.show(); };
   app.on('second-instance', (_event, _argv, _cwd, data) => {
@@ -152,7 +156,12 @@ async function start() {
   const dropVoice = () => voice.stop(undefined, { discard: true }).catch(error => log.warn('Dictation cleanup failed', { error: error.message }));
   for (const event of ['hide', 'blur', 'minimize']) window.on(event, stopVoice);
   window.on('closed', dropVoice);
-  window.webContents.on('render-process-gone', dropVoice);
+  window.on('unresponsive', () => log.warn('Window unresponsive'));
+  window.on('responsive', () => log.info('Window responsive again'));
+  window.webContents.on('render-process-gone', (_event, details) => {
+    log.error('Renderer process gone', { reason: details?.reason || null, exitCode: details?.exitCode ?? null });
+    dropVoice();
+  });
   voice.on('event', event => {
     if (!window.isDestroyed()) window.webContents.send('voice', event);
   });
@@ -193,9 +202,12 @@ async function start() {
       assertRunnerOpen(agents, name);
       if (sharedChanges.has(name) && agents.providerChanging) throw new Error('Wait for the current provider connection to finish.');
       if (sharedChanges.has(name) && agents.busy) throw new Error('Stop all agents before changing shared settings or providers.');
-      const provider = ['providerModels', 'nativeProviderAction'].includes(name) ? args[0] : connectionActions[name];
+      const provider = name === 'providerModels' || (name === 'nativeProviderAction' && args[1] !== 'disconnect') ? args[0] : connectionActions[name];
       const result = provider ? await controller.withProviderConnection(provider, () => fn(...args)) : await fn(...args);
-      if (sharedChanges.has(name)) await agents.refresh();
+      if (sharedChanges.has(name)) {
+        const refreshCodex = name === 'connectChatGPT' || (name === 'installProvider' && args[0] === 'codex');
+        await agents.refresh({ refreshCodex });
+      }
       return result?.sessions && result?.settings
         ? { ...agents.snapshot(), ...(result.modelRefreshNote ? { modelRefreshNote: result.modelRefreshNote } : {}) } : result;
     }
@@ -292,9 +304,8 @@ async function start() {
       if (!(await controller.cursor.refresh()).loggedIn) await controller.cursor.login();
     } else if (action === 'cursorLogout') {
       controller.setProviderEnabled('cursor-cli', false);
-      await controller.cursor.refresh();
     } else await controller.cursor.refresh();
-    await controller.refreshAccount(); controller.save(); return controller.snapshot();
+    controller.syncProviderState({ emit: false }); controller.save(); controller.changed(); return controller.snapshot();
   });
   handle('claudeLogin', async () => {
     if (controller.busy) throw new Error('Wait for the current turn to finish before signing in.');
@@ -305,7 +316,7 @@ async function start() {
     if (status.loggedIn) await agents.refreshClaudeQuota(true);
     controller.migrateLegacyRouter();
     if (status.loggedIn) controller.claudeRouterFallback();
-    await controller.refreshAccount(); controller.save(); return controller.snapshot();
+    controller.syncProviderState({ emit: false }); controller.save(); controller.changed(); return controller.snapshot();
   });
   handle('claudeRefresh', async () => {
     if (controller.busy) throw new Error('Wait for the current turn to finish.');
@@ -314,11 +325,11 @@ async function start() {
     if (controller.claude.status.loggedIn) await agents.refreshClaudeQuota(true);
     controller.migrateLegacyRouter();
     if (controller.claude.status.loggedIn) controller.claudeRouterFallback();
-    await controller.refreshAccount(); controller.save(); return controller.snapshot();
+    controller.syncProviderState({ emit: false }); controller.save(); controller.changed(); return controller.snapshot();
   });
   handle('claudeLogout', async () => {
     controller.setProviderEnabled('claude-cli', false);
-    await controller.refreshAccount(); controller.save(); return controller.snapshot();
+    controller.syncProviderState({ emit: false }); controller.save(); controller.changed(); return controller.snapshot();
   });
   sharedChanges.add('nativeProviderAction');
   handle('nativeProviderAction', async (id, action) => {
@@ -331,7 +342,7 @@ async function start() {
       if (action === 'connect' && !status.loggedIn) throw new Error(status.error || 'Complete the native CLI sign-in before connecting.');
       if (action === 'connect' && status.loggedIn) controller.setProviderEnabled(id, true);
     }
-    await controller.refreshAccount(); controller.adoptRouter(); controller.save(); controller.changed();
+    controller.syncProviderState({ emit: false }); controller.save(); controller.changed();
     return controller.snapshot();
   });
   handle('connectChatGPT', async () => {
@@ -345,7 +356,7 @@ async function start() {
   handle('logoutChatGPT', async () => {
     // Stops using ChatGPT in the Harness only; the Codex CLI and other Codex apps stay signed in.
     controller.setProviderEnabled('codex', false);
-    await controller.refreshAccount(); controller.save(); return controller.snapshot();
+    controller.syncProviderState({ emit: false }); controller.save(); controller.changed(); return controller.snapshot();
   });
   handle('installProvider', async id => {
     if (controller.busy) throw new Error('Wait for the current turn to finish before installing.');
@@ -367,7 +378,7 @@ async function start() {
       if (agents.busy) throw new Error('Stop all agents before installing a provider.');
 
       // Running Codex app-servers hold the Codex binary open, and Windows refuses to replace it until they stop.
-      const codexContexts = update && id === 'codex' ? [...agents.allControllers()] : [];
+      const codexContexts = update && id === 'codex' ? [...agents.allControllers()].filter(context => context === controller || context.codexClientStarted) : [];
       for (const context of codexContexts) {
         context.smartRouter.close?.();
         context.client.close();
@@ -387,9 +398,9 @@ async function start() {
       } else if (controller.nativeCLIs.has(id)) installed = controller.nativeCLIs.get(id).inspect().installed;
       else {
         installed = (await controller[id === 'claude-cli' ? 'claude' : 'cursor'].refresh()).installed;
-        await controller.refreshAccount();
+        controller.syncProviderState({ emit: false });
       }
-      controller.save();
+      controller.save(); controller.changed();
       if (!installed) throw new Error(`${label} installer finished, but ${label} is still not detected. Check the installer output or install it manually, then restart the app.`);
 
       const updates = await controller.refreshCliUpdates();

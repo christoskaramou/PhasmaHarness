@@ -531,6 +531,15 @@ function snapshotOwned(known = new Map()) {
   return known;
 }
 
+async function snapshotOwnedAsync(known) {
+  if (module.exports.snapshotOwned !== snapshotOwned) return module.exports.snapshotOwned(known);
+  known ||= new Map();
+  if (process.platform === 'win32' && [...owned.values()].some(root => root.endedMs === undefined)) {
+    try { aliveIn(runTarget(known), await windowsTableAsync()); } catch { /* stopOwned rescans */ }
+  }
+  return known;
+}
+
 // Resolves once every recorded worker has exited, or after `ms`.
 async function settleOwned(ms) {
   for (const end = Date.now() + ms; [...owned.values()].some(root => root.endedMs === undefined) && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 50));
@@ -543,6 +552,26 @@ function stopOwned({ known = new Map(), deadline = Date.now() + 5000 } = {}) {
   const target = runTarget(known);
   const result = stopTarget(target, deadline);
   return { ...result, record: result.remaining.length ? cleanupRecord(`run:${RUN}`, target) : null };
+}
+
+// Non-blocking variant for Electron's shutdown path so quitting never freezes the main thread with spawnSync/Atomics.wait.
+async function stopOwnedAsync({ known = new Map(), deadline = Date.now() + 5000 } = {}) {
+  if (module.exports.stopOwned !== stopOwned) return module.exports.stopOwned({ known, deadline });
+  if (!owned.size) return { stopped: 0, remaining: [], record: null };
+  const target = runTarget(known);
+  let remaining;
+  try { remaining = aliveIn(target, await tableForAsync(target)); } catch {
+    return { stopped: 0, remaining: [-1], record: cleanupRecord(`run:${RUN}`, target) };
+  }
+  const stopped = remaining.length;
+  while (remaining.length && Date.now() < deadline) {
+    const pids = killable(target, remaining);
+    if (process.platform === 'win32') for (const args of taskkillArgs(pids)) await exited(scan.taskkill(args));
+    else for (const pid of pids) try { process.kill(pid, 'SIGKILL'); } catch { /* gone */ }
+    await new Promise(resolve => setTimeout(resolve, 150));
+    try { remaining = aliveIn(target, await tableForAsync(target)); } catch { remaining = [-1]; break; }
+  }
+  return { stopped, remaining, record: remaining.length ? cleanupRecord(`run:${RUN}`, target) : null };
 }
 
 // PowerShell 7 puts its own module folders (...\PowerShell\..., never ...\WindowsPowerShell\...) in PSModulePath and passes them to
@@ -560,5 +589,5 @@ function cleanPowerShellModulePath(env = process.env) {
 }
 
 module.exports = { cleanPowerShellModulePath, TAG, OWNER, Watch, leftovers, leftoversAsync, stopLeftovers, stopLeftoversAsync, linkDescendants, parseRows, windowsTable, scan,
-  spawnOwned, stopTree, stopStartedSince, snapshotOwned, settleOwned, stopOwned, startJobs, stopJobs, stopFileHolders, stopRecord, sweepRecord,
+  spawnOwned, stopTree, stopStartedSince, snapshotOwned, snapshotOwnedAsync, settleOwned, stopOwned, stopOwnedAsync, startJobs, stopJobs, stopFileHolders, stopRecord, sweepRecord,
   cleanup, owned };

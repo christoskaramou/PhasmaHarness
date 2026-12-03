@@ -1,10 +1,21 @@
 const { NATIVE_CLI_INFO } = require('./providers/native-cli.cjs');
 
-async function syncProviders(agents) {
-  try { await agents.refresh(); }
+async function syncProviders(agents, options) {
+  try { await agents.refresh(options); }
   catch (error) {
     agents.providerSyncError = 'Provider settings could not synchronize. Restart Harness before continuing.';
     throw new Error(agents.providerSyncError, { cause: error });
+  }
+}
+
+function syncLocalState(controller) {
+  if (typeof controller.syncProviderState === 'function') controller.syncProviderState({ emit: false });
+  else {
+    if (controller.data.settings.chatgptEnabled === false) {
+      controller.account = null;
+      if (Array.isArray(controller.models)) controller.models = [];
+    }
+    controller.adoptRouter?.();
   }
 }
 
@@ -29,23 +40,35 @@ async function providerConnection(runner, id, action) {
   const [label, key] = Object.hasOwn(legacy, id) ? legacy[id] : native && info ? [info.label, info.setting] : [];
   if (!key || !['connect', 'refresh', 'disconnect'].includes(action)) throw new Error('Choose a native provider connection action.');
   const present = Object.hasOwn(controller.data.settings, key), prior = controller.data.settings[key];
+  const restoreSetting = () => {
+    if (present) controller.data.settings[key] = prior;
+    else delete controller.data.settings[key];
+  };
   let saved = false;
-  return withProviderChange(runner, () => controller.withProviderConnection(id, async () => {
+  const run = async () => {
     try {
       let problem;
-      if (action === 'disconnect') controller.setProviderEnabled(id, false);
-      else {
+      if (action === 'disconnect') {
+        controller.setProviderEnabled(id, false);
+        syncLocalState(controller);
+      } else {
         let status;
         if (id === 'codex') {
+          if (action === 'connect') controller.setProviderEnabled('codex', true);
           if (controller.codex.connected) await controller.refreshAccount();
           else await controller.connectCodex();
           status = { installed: controller.codex.installed, loggedIn: controller.codex.signedIn, error: controller.codex.error };
+          if (action === 'connect' && !status.loggedIn) {
+            restoreSetting();
+            syncLocalState(controller);
+          }
         } else status = await (native || (id === 'claude-cli' ? controller.claude : controller.cursor)).refresh();
         if (agents.closing) throw new Error('The runner is stopping.');
         if (id === 'cursor-cli' && status.loggedIn) await controller.discoverCursor();
         if (action === 'connect') {
-          if (status.loggedIn) controller.setProviderEnabled(id, true);
-          else problem = new Error(status.installed === false ? `${label} is not installed on the runner host. Install it there, then connect again.`
+          if (status.loggedIn) {
+            if (id !== 'codex') controller.setProviderEnabled(id, true);
+          } else problem = new Error(status.installed === false ? `${label} is not installed on the runner host. Install it there, then connect again.`
             : status.error ? `${label} is not ready: ${status.error} Check its native setup on the runner host.`
               : `${label} is not ready. Complete its native sign-in on the runner host, then connect again.`);
         }
@@ -53,21 +76,24 @@ async function providerConnection(runner, id, action) {
           await agents.refreshClaudeQuota(true);
           controller.migrateLegacyRouter(); controller.claudeRouterFallback();
         }
+        if (id !== 'codex') syncLocalState(controller);
       }
       if (agents.closing) throw new Error('The runner is stopping.');
-      await controller.refreshAccount();
-      controller.adoptRouter(); controller.save(); saved = true;
-      await syncProviders(agents);
+      controller.save(); saved = true;
+      await syncProviders(agents, { refreshCodex: id === 'codex' && action !== 'disconnect' });
       if (problem) throw problem;
     } catch (error) {
       if (!saved) {
-        if (present) controller.data.settings[key] = prior;
-        else delete controller.data.settings[key];
-        if (!agents.closing) await controller.refreshAccount().catch(() => {});
+        restoreSetting();
+        if (!agents.closing) {
+          if (id === 'codex' && prior) await controller.refreshAccount().catch(() => {});
+          else syncLocalState(controller);
+        }
       }
       throw error;
     }
-  }));
+  };
+  return withProviderChange(runner, () => action === 'disconnect' ? run() : controller.withProviderConnection(id, run));
 }
 
 async function renewModels(runner) {
@@ -85,8 +111,8 @@ async function renewModels(runner) {
     for (const backend of controller.nativeCLIs.values()) if (backend.status.loggedIn) await refresh(() => backend.refresh());
     await refresh(() => controller.refreshCliUpdates());
     if (agents.closing) throw new Error('The runner is stopping.');
-    await controller.refreshAccount();
-    await syncProviders(agents);
+    syncLocalState(controller);
+    await syncProviders(agents, { refreshCodex: true });
   });
   if (notes.length) snapshot.modelRefreshNote = notes.join(' ');
   return snapshot;

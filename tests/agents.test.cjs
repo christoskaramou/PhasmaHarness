@@ -4575,3 +4575,142 @@ test('harness_restart restarts once no bot is working, and only where the deskto
   assert.equal(restarts.length, 2);
   assert.equal(asked[0].details[0].text, 'Other');
 });
+
+test('disconnecting providers and connecting non-Codex providers propagate across bots without per-bot Codex RPCs', async t => {
+  const { agents, primary, workspace } = await setup(t);
+  const workerA = await agents.saveAgent({ name: 'Alpha', instructions: 'A.', workspace, access: 'read-only', mode: 'auto' });
+  const workerB = await agents.saveAgent({ name: 'Beta', instructions: 'B.', workspace, access: 'read-only', mode: 'auto' });
+  const botA = agents.controller(workerA.id), botB = agents.controller(workerB.id);
+  const execA = agents.execution(workerA.id);
+  await Promise.all([agents.initializeController(botA), agents.initializeController(botB), agents.initializeController(execA)]);
+
+  const all = [primary, botA, botB, execA];
+  const muse = primary.nativeCLIs.get('native:muse');
+  const museModel = { id: 'native:muse:muse-1', provider: 'native:muse', model: 'muse-1', label: 'Muse 1', worker: true, router: true, rank: 40, enabled: true };
+  muse.status = { installed: true, loggedIn: true }; muse.models = [museModel];
+  primary.cursor.status = { installed: true, loggedIn: true };
+  primary.data.settings.museEnabled = true;
+  primary.data.settings.cursorEnabled = true;
+  primary.data.settings.providerModels = [{ id: 'cursor-cli:auto:default', provider: 'cursor-cli', model: 'auto', label: 'Cursor Auto', worker: true, router: true, rank: 30, enabled: true }];
+  primary.data.settings.providers = [{ id: 'local', name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', enabled: true }];
+  primary.data.settings.providerModels.push({ id: 'local:qwen', provider: 'local', model: 'qwen', label: 'Qwen', worker: true, router: true, rank: 50, enabled: true });
+  await agents.refresh();
+
+  const clearCalls = () => { for (const c of all) c.client.calls.length = 0; };
+  const totalCodexCalls = (list = all) => list.reduce((sum, c) => sum + c.client.calls.length, 0);
+
+  // Disconnecting Muse and Cursor removes their models from available() across all controllers with zero Codex RPCs.
+  clearCalls();
+  primary.setProviderEnabled('native:muse', false);
+  primary.setProviderEnabled('cursor-cli', false);
+  primary.syncProviderState({ emit: false }); primary.save();
+  await agents.refresh();
+  assert.equal(totalCodexCalls(), 0);
+  for (const c of all) {
+    assert.equal(c.catalog().some(p => p.provider === 'native:muse' && c.available(p)), false);
+    assert.equal(c.catalog().some(p => p.provider === 'cursor-cli' && c.available(p)), false);
+    assert.equal(c.catalog().some(p => p.provider === 'codex' && c.available(p)), true);
+  }
+
+  // Disconnecting Codex clears account and Codex models across every controller with zero Codex RPCs.
+  clearCalls();
+  primary.setProviderEnabled('codex', false);
+  primary.syncProviderState({ emit: false }); primary.save();
+  await agents.refresh();
+  assert.equal(totalCodexCalls(), 0);
+  for (const c of all) {
+    assert.equal(c.account, null);
+    assert.deepEqual(c.models, []);
+    assert.equal(c.codex.signedIn, true);
+    assert.equal(c.connection, 'ready'); // local API provider is still enabled
+  }
+
+  // Disabling the last API provider downgrades connection to signed-out across every controller with zero Codex RPCs.
+  clearCalls();
+  primary.providerSettings({ action: 'provider', provider: { id: 'local', name: 'LM Studio', baseUrl: 'http://127.0.0.1:1234/v1', enabled: false } });
+  await agents.refresh();
+  assert.equal(totalCodexCalls(), 0);
+  for (const c of all) {
+    assert.equal(c.connection, 'signed-out');
+    assert.equal(c.catalog().some(p => p.provider === 'local' && c.available(p)), false);
+  }
+
+  // Reconnecting Muse makes Muse available everywhere with zero Codex RPCs.
+  clearCalls();
+  primary.setProviderEnabled('native:muse', true);
+  primary.syncProviderState({ emit: false }); primary.save();
+  await agents.refresh();
+  assert.equal(totalCodexCalls(), 0);
+  for (const c of all) {
+    assert.equal(c.connection, 'ready');
+    assert.equal(c.catalog().some(p => p.provider === 'native:muse' && c.available(p)), true);
+  }
+
+  // Reconnecting Codex refreshes Codex on Hub once and propagates account/models to already-connected bots without worker RPCs.
+  clearCalls();
+  primary.setProviderEnabled('codex', true);
+  await primary.refreshAccount(); primary.save();
+  await agents.refresh({ refreshCodex: true });
+  assert.ok(primary.client.calls.length > 0, 'Hub refreshes Codex once');
+  assert.equal(totalCodexCalls([botA, botB, execA]), 0, 'already-connected bots reuse Hub Codex account/models without extra RPCs');
+  for (const c of all) {
+    assert.equal(c.account?.type, 'chatgpt');
+    assert.ok(c.models.length > 0);
+    assert.equal(c.catalog().some(p => p.provider === 'codex' && c.available(p)), true);
+  }
+});
+
+test('non-Hub bots inherit Hub Codex state at startup and lazy-start their Codex client only on a Codex turn', async t => {
+  const { agents, primary, workspace } = await setup(t);
+  const starts = new Map();
+  const baseConfigure = agents.configure;
+  agents.configure = async controller => {
+    await baseConfigure(controller);
+    const origStart = controller.client.start.bind(controller.client);
+    controller.client.start = async (...args) => {
+      starts.set(controller, (starts.get(controller) || 0) + 1);
+      return origStart(...args);
+    };
+  };
+
+  const idleProfile = await agents.saveAgent({ name: 'Idle', instructions: 'Idle.', workspace, access: 'read-only', mode: 'auto' });
+  const activeProfile = await agents.saveAgent({ name: 'Active', instructions: 'Active.', workspace, access: 'read-only', mode: 'codex:gpt-5.6-terra:low' });
+  const idleBot = agents.controller(idleProfile.id);
+  const activeBot = agents.controller(activeProfile.id);
+  const idleExec = agents.execution(idleProfile.id);
+  await Promise.all([agents.initializeController(idleBot), agents.initializeController(activeBot), agents.initializeController(idleExec)]);
+
+  for (const c of [idleBot, activeBot, idleExec]) {
+    assert.equal(starts.get(c) || 0, 0, 'startup does not spawn Codex app-servers for non-Hub controllers');
+    assert.equal(c.client.calls.length, 0, 'startup runs zero Codex RPCs on non-Hub controllers');
+    assert.equal(c.codex.connected, true);
+    assert.equal(c.codexDeferred, true);
+    assert.equal(c.connection, 'ready');
+    assert.equal(c.account?.type, 'chatgpt');
+    assert.ok(c.models.length > 0);
+  }
+
+  // Reconnecting Codex on Hub propagates to lazy bots without spawning their app-servers.
+  await agents.refresh({ refreshCodex: true });
+  for (const c of [idleBot, activeBot, idleExec]) {
+    assert.equal(starts.get(c) || 0, 0);
+    assert.equal(c.codexDeferred, true);
+  }
+
+  // Sending a Codex turn on activeBot starts only activeBot's client once; idle bots stay unstarted.
+  const chat = agents.conversation(activeBot, true);
+  await activeBot.send({ id: chat.id, text: 'First Codex turn.', mode: 'codex:gpt-5.6-terra:low', task: 'off' });
+  assert.equal(starts.get(activeBot), 1);
+  assert.equal(activeBot.codexDeferred, false);
+  assert.equal(activeBot.codexClientStarted, true);
+  assert.equal(starts.get(idleBot) || 0, 0);
+  assert.equal(starts.get(idleExec) || 0, 0);
+  complete(activeBot, chat, 'Done 1.');
+  await until(() => !activeBot.busy);
+
+  // A second turn reuses the started client without restarting it.
+  await activeBot.send({ id: chat.id, text: 'Second Codex turn.', mode: 'codex:gpt-5.6-terra:low', task: 'off' });
+  assert.equal(starts.get(activeBot), 1);
+  complete(activeBot, chat, 'Done 2.');
+  await until(() => !activeBot.busy);
+});

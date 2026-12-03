@@ -717,6 +717,9 @@ const taskGate = {
       if (!approved) return blocked('approval denied');
     }
     if (local) return this.runLocalCheck(session, task, check, gate, blocked);
+    try { await this.ensureCodexClient(); }
+    catch (error) { return blocked(error?.message || 'Codex could not start'); }
+    if (!this.ownsGate(gate)) return null;
     const processId = randomUUID();
     gate.processId = processId;
     const pid = this.client.process?.pid;

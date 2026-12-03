@@ -18,8 +18,8 @@ function fixture() {
     async connectCodex() { calls.push('codex-start'); this.codex.connected = true; await this.refreshAccount(); },
     async discoverCursor() { calls.push('cursor-models'); }, migrateLegacyRouter() {}, claudeRouterFallback() {}, adoptRouter() {},
     save() { if (this.failSave) throw new Error('Storage failed.'); calls.push('save'); } };
-  const agents = { busy: false, closing: false, allControllers: () => [controller],
-    async refresh() { assert.equal(this.providerChanging, true); calls.push('sync'); },
+  const agents = { busy: false, closing: false, allControllers: () => [controller], refreshOptions: [],
+    async refresh(options) { assert.equal(this.providerChanging, true); this.refreshOptions.push(options); calls.push('sync'); },
     async refreshClaudeQuota() { calls.push('quota'); }, pump() { calls.push('pump'); },
     snapshot: () => ({ settings: { ...settings }, connecting: [...controller.connectingProviders.keys()] }) };
   controller.agents = agents;
@@ -123,4 +123,37 @@ test('a failed shared settings synchronization blocks execution until restart ra
   assert.match(f.controller.blockedReason(), /Provider settings could not synchronize/);
   assert.equal(f.agents.providerChanging, false);
   await assert.rejects(providerConnection(f, 'native:muse', 'disconnect'), /Wait for current work/);
+});
+
+test('disconnect runs no provider or Codex refreshes, and connect refreshes only the target provider', async () => {
+  for (const id of ['codex', 'claude-cli', 'cursor-cli', 'native:deepseek', 'native:muse', 'native:antigravity']) {
+    const f = fixture();
+    f.settings.chatgptEnabled = true; f.settings.claudeEnabled = true; f.settings.cursorEnabled = true;
+    f.settings.deepseekEnabled = true; f.settings.museEnabled = true; f.settings.antigravityEnabled = true;
+    f.controller.account = { type: 'chatgpt' };
+    await providerConnection(f, id, 'disconnect');
+    assert.deepEqual(f.calls.filter(c => !['state', 'save', 'sync', 'pump'].includes(c)), [], `${id} disconnect should run no provider refreshes`);
+    assert.deepEqual(f.agents.refreshOptions, [{ refreshCodex: false }], id);
+    if (id === 'codex') assert.equal(f.controller.account, null);
+    else assert.deepEqual(f.controller.account, { type: 'chatgpt' });
+  }
+
+  for (const [id, expected] of [
+    ['codex', ['account']],
+    ['claude-cli', ['claude', 'quota']],
+    ['cursor-cli', ['cursor', 'cursor-models']],
+    ['native:muse', ['muse']],
+    ['native:deepseek', ['deepseek']],
+    ['native:antigravity', ['antigravity']],
+  ]) {
+    const f = fixture();
+    await providerConnection(f, id, 'connect');
+    assert.deepEqual(f.calls.filter(c => !['state', 'save', 'sync', 'pump'].includes(c)), expected, `${id} connect should refresh only itself`);
+    assert.deepEqual(f.agents.refreshOptions, [{ refreshCodex: id === 'codex' }], id);
+  }
+
+  const renew = fixture();
+  await renewModels(renew);
+  assert.equal(renew.calls.filter(c => c === 'account').length, 1, 'renewModels refreshes Codex once');
+  assert.deepEqual(renew.agents.refreshOptions, [{ refreshCodex: true }]);
 });

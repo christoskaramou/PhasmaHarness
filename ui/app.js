@@ -544,7 +544,7 @@ function showProviderError(message) {
 async function apiProviderAction(run, id = null, label = null) {
   try {
     applyState(await (id ? withProviderAction(id, label, run) : run()));
-    for (const id of [...discoveredModels.keys()]) if (!['codex', 'claude-cli', 'cursor-cli'].includes(id)) discoveredModels.delete(id);
+    if (id) discoveredModels.delete(id);
     renderProviders(); $('#provider-status').textContent = '';
   }
   catch (error) { showProviderError(error.message); }

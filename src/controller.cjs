@@ -311,6 +311,9 @@ class Controller extends EventEmitter {
     this.connectingProviders = new Map();
     this.chatgptLoginPending = false;
     this.codex = { installed: null, connected: false };
+    this.codexDeferred = false;
+    this.codexClientStarted = false;
+    this.codexClientStarting = null;
     this.codexCapabilities = null;
     this.error = null;
     this.account = null;
@@ -379,6 +382,8 @@ class Controller extends EventEmitter {
     client.on('request', message => this.serverRequest(message));
     client.on('disconnected', error => {
       this.chatgptLoginPending = false;
+      this.codexClientStarted = false;
+      this.codexDeferred = false;
       const message = typeof error === 'string' ? error : error?.message;
       this.codex = { ...this.codex, connected: false, error: message };
       this.log.warn('Codex app-server disconnected', { error: message });
@@ -443,7 +448,9 @@ class Controller extends EventEmitter {
         }
         if (this.agents?.closing) return;
         await this.bridge.start();
-        if (!this.agents?.closing) await this.connectCodex();
+        if (this.agents?.closing) return;
+        if (shared) this.copyCodexFrom(shared);
+        else await this.connectCodex();
       } catch (error) { this.connection = 'disconnected'; this.error = error.message; }
     }));
     await Promise.all(checks);
@@ -957,6 +964,7 @@ class Controller extends EventEmitter {
   }
 
   async loadThread(session, choice) {
+    await this.ensureCodexClient();
     choice ||= [...session.routes].reverse().find(r => !r.directAnswer && !r.overrideModel) || PRESETS[0];
     const providerConfig = this.providers?.config(choice) || { config: {} };
     const permissions = accessMode(session.access);
@@ -2509,7 +2517,7 @@ class Controller extends EventEmitter {
   // still found. A Stop that fails or hangs only costs its time limit. Returns { stopped, remaining }.
   async shutdown({ stopMs = 5000, graceMs = 2000, killMs = 5000 } = {}) {
     this.testPoolsClosed = true;
-    const known = processTree.snapshotOwned();
+    const known = await processTree.snapshotOwnedAsync();
     if (this.busy) {
       const end = Date.now() + stopMs;
       let timer;
@@ -2517,12 +2525,12 @@ class Controller extends EventEmitter {
       await Promise.race([stopped, new Promise(resolve => { timer = setTimeout(resolve, stopMs); })]);
       clearTimeout(timer);
       while (this.busy && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 50));
-      processTree.snapshotOwned(known);
+      await processTree.snapshotOwnedAsync(known);
     }
     try { this.close(); } catch (error) { this.log?.error('Close failed during shutdown', { message: error.message }); }
     await processTree.settleOwned(graceMs);
     await processTree.stopJobs();
-    const result = processTree.stopOwned({ known, deadline: Date.now() + killMs });
+    const result = await processTree.stopOwnedAsync({ known, deadline: Date.now() + killMs });
     // Whatever could not be confirmed stopped keeps new work blocked at the next start until it is.
     if (result.record) { this.holdCleanup(result.record, false); try { this.save(); } catch { /* logged by the caller */ } }
     return { stopped: result.stopped, remaining: result.remaining };
@@ -2633,6 +2641,8 @@ class Controller extends EventEmitter {
     this.coordinatorAbort?.abort();
     this.client.removeAllListeners('request');
     this.client.removeAllListeners('disconnected');
+    this.codexClientStarted = false;
+    this.codexDeferred = false;
     this.client.close();
     processTree.cleanup.off('pending', this.onCleanupPending).off('done', this.onCleanupDone);
     clearTimeout(this.cleanupRetry); this.cleanupRetry = null;
