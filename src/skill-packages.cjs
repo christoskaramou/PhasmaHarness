@@ -3,7 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID, createHash } = require('node:crypto');
-const { spawnSync } = require('node:child_process');
+const { spawnSync, execFile } = require('node:child_process');
 const { DEFAULT_SKILLS, skillDir, skillContent, skillDescription } = require('./worker-instructions.cjs');
 const { folderHash, skillHashes } = require('./setup-fingerprint.cjs');
 
@@ -212,18 +212,48 @@ function prune(root, records, pending = []) {
   return removed;
 }
 
-function requireIgnoredCandidate(workspace, candidate) {
+const UNIGNORED_CANDIDATE_ERROR = 'Put the candidate skill in an ignored, untracked folder (use .gitignore or .git/info/exclude) so it cannot reach the baseline run.';
+
+function candidateRelativePath(workspace, candidate) {
   const relative = path.relative(workspace, candidate).replace(/\\/g, '/');
   if (!relative || relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) throw new Error('The candidate must be inside the workspace.');
+  return relative;
+}
+
+function isCandidateExposed(ignored, tracked, committed) {
+  return ignored.status !== 0 || tracked.status !== 0 || Boolean(tracked.stdout.trim()) || Boolean(committed.stdout?.trim());
+}
+
+function requireIgnoredCandidate(workspace, candidate) {
+  const relative = candidateRelativePath(workspace, candidate);
   const git = args => spawnSync('git', ['-C', workspace, ...args], { encoding: 'utf8', windowsHide: true, timeout: 10000 });
   if (git(['rev-parse', '--show-toplevel']).status !== 0)
     throw new Error('Skill comparisons require a Git workspace with Git available. Initialize or open a repository first.');
   const ignored = git(['check-ignore', '--quiet', '--', relative + '/']);
   const tracked = git(['ls-files', '--', relative + '/']);
   const committed = git(['ls-tree', '-r', '--name-only', 'HEAD', '--', relative + '/']);
-  if (ignored.status !== 0 || tracked.status !== 0 || tracked.stdout.trim() || committed.stdout?.trim() ||
+  if (isCandidateExposed(ignored, tracked, committed) ||
       (committed.status !== 0 && git(['rev-parse', '--verify', 'HEAD']).status === 0))
-    throw new Error('Put the candidate skill in an ignored, untracked folder (use .gitignore or .git/info/exclude) so it cannot reach the baseline run.');
+    throw new Error(UNIGNORED_CANDIDATE_ERROR);
 }
 
-module.exports = { directories, packageFiles, prepare, adopt, undo, prune, requireIgnoredCandidate };
+async function requireIgnoredCandidateAsync(workspace, candidate) {
+  const relative = candidateRelativePath(workspace, candidate);
+  const gitAsync = args => new Promise(resolve => {
+    execFile('git', ['-C', workspace, ...args], { encoding: 'utf8', windowsHide: true, timeout: 10000 }, (error, stdout, stderr) => {
+      resolve({ status: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout: stdout || '', stderr: stderr || '' });
+    });
+  });
+  if ((await gitAsync(['rev-parse', '--show-toplevel'])).status !== 0)
+    throw new Error('Skill comparisons require a Git workspace with Git available. Initialize or open a repository first.');
+  const [ignored, tracked, committed] = await Promise.all([
+    gitAsync(['check-ignore', '--quiet', '--', relative + '/']),
+    gitAsync(['ls-files', '--', relative + '/']),
+    gitAsync(['ls-tree', '-r', '--name-only', 'HEAD', '--', relative + '/']),
+  ]);
+  if (isCandidateExposed(ignored, tracked, committed) ||
+      (committed.status !== 0 && (await gitAsync(['rev-parse', '--verify', 'HEAD'])).status === 0))
+    throw new Error(UNIGNORED_CANDIDATE_ERROR);
+}
+
+module.exports = { directories, packageFiles, prepare, adopt, undo, prune, requireIgnoredCandidate, requireIgnoredCandidateAsync };

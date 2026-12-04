@@ -597,3 +597,57 @@ test('skill history recovery preserves corrupt bytes, restores chat cards and al
   skills.prune(store, comparisons.readComparisons(wiki));
   assert.ok(!fs.existsSync(skill.runs[0].dirs.workflow), 'recovery retention expires with the normal history window');
 });
+
+test('requireIgnoredCandidateAsync validates workspace isolation asynchronously across git states', async t => {
+  const { root, candidate } = fixture(t);
+  await assert.rejects(skills.requireIgnoredCandidateAsync(root, path.join(root, '..', 'outside')), /inside the workspace/);
+  await assert.rejects(skills.requireIgnoredCandidateAsync(root, root), /inside the workspace/);
+  await assert.rejects(skills.requireIgnoredCandidateAsync(root, candidate), /require a Git workspace/);
+
+  const git = (...args) => require('node:child_process').execFileSync('git', ['-C', root, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+  git('init', '-q');
+  await assert.rejects(skills.requireIgnoredCandidateAsync(root, candidate), /ignored, untracked/);
+
+  fs.appendFileSync(path.join(root, '.git/info/exclude'), '\n/candidate/\n');
+  await skills.requireIgnoredCandidateAsync(root, candidate);
+
+  fs.writeFileSync(path.join(root, '.git/info/exclude'), '');
+  fs.writeFileSync(path.join(root, '.gitignore'), '/candidate/\n');
+  await skills.requireIgnoredCandidateAsync(root, candidate);
+
+  git('add', '-f', 'candidate/SKILL.md');
+  await assert.rejects(skills.requireIgnoredCandidateAsync(root, candidate), /ignored, untracked/);
+
+  git('-c', 'user.name=Harness fixture', '-c', 'user.email=fixture@invalid', 'commit', '-qm', 'Candidate fixture');
+  git('rm', '--cached', 'candidate/SKILL.md');
+  await assert.rejects(skills.requireIgnoredCandidateAsync(root, candidate), /ignored, untracked/, 'a staged deletion still exposes the candidate through copied Git history');
+});
+
+test('requireIgnoredCandidateAsync uses non-blocking execFile instead of spawnSync', async t => {
+  const { root, candidate } = fixture(t);
+  const childProcess = require('node:child_process');
+  childProcess.execFileSync('git', ['init', '-q', root]);
+  fs.writeFileSync(path.join(root, '.gitignore'), '/candidate/\n');
+
+  const resolved = require.resolve('../src/skill-packages.cjs');
+  const cachedModule = require.cache[resolved];
+  const originalSpawnSync = childProcess.spawnSync;
+  let syncCalls = 0;
+  let yielded = false;
+  childProcess.spawnSync = () => {
+    syncCalls++;
+    throw new Error('spawnSync must not be called by requireIgnoredCandidateAsync');
+  };
+  delete require.cache[resolved];
+  try {
+    const freshSkills = require('../src/skill-packages.cjs');
+    setImmediate(() => { yielded = true; });
+    await freshSkills.requireIgnoredCandidateAsync(root, candidate);
+  } finally {
+    childProcess.spawnSync = originalSpawnSync;
+    if (cachedModule) require.cache[resolved] = cachedModule;
+    else delete require.cache[resolved];
+  }
+  assert.equal(syncCalls, 0);
+  assert.equal(yielded, true, 'event loop remained responsive while git checks ran asynchronously');
+});

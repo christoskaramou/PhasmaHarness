@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { SessionStore, readSessionData } = require('../src/session-store.cjs');
+const { SessionStore, readSessionData, atomicWriteAsync } = require('../src/session-store.cjs');
+const { Controller } = require('../src/controller.cjs');
 const { backupStores } = require('../src/runner.cjs');
 const { randomUUID } = require('node:crypto');
 
@@ -320,4 +321,90 @@ test('saves and checkpoints reuse all unchanged item types and session fields, w
   store.save(data);
   assert.equal(readSessionData(file).sessions[0].items[0].text, 'after failed checkpoint');
   store.closeJournal();
+});
+
+test('needsCheckpoint tracks clean vs journaled store state across checkpoint, load, and save', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-needs-ckpt-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'sessions.json');
+  const data = { version: 1, settings: {}, sessions: [{ id: 'chat', items: [] }] };
+  const store = new SessionStore(file);
+  assert.equal(store.needsCheckpoint(), true, 'missing store file needs checkpoint');
+  store.checkpoint(data);
+  assert.equal(store.needsCheckpoint(), false, 'clean after checkpoint');
+
+  const loaded = new SessionStore(file);
+  loaded.load({ sessions: [] });
+  assert.equal(loaded.needsCheckpoint(), false, 'clean after loading an already-checkpointed store');
+
+  data.sessions[0].items.push({ id: 'm1', text: 'Journaled' });
+  loaded.save(data);
+  assert.equal(loaded.needsCheckpoint(), true, 'dirty after save journals a change');
+  loaded.checkpoint(data);
+  assert.equal(loaded.needsCheckpoint(), false, 'clean again after checkpoint');
+  loaded.closeJournal();
+});
+
+test('checkpointAsync writes standalone store, truncates journal, preserves pack refs, and cleans up .tmp on failure', async t => {
+  const { file, journal, store, data } = fixture(t);
+  const big = { id: 'big1', type: 'mcpToolCall', status: 'completed', result: [{ type: 'text', text: 'p'.repeat(20000) }] };
+  data.sessions[0].items.push({ id: 'm1', text: 'small' }, big);
+  store.checkpoint(data);
+
+  data.sessions[0].items.push({ id: 'm2', text: 'journaled before async checkpoint' });
+  store.save(data);
+  assert.equal(store.needsCheckpoint(), true);
+  assert.ok(fs.statSync(journal).size > 0);
+
+  await store.checkpointAsync(data);
+  assert.equal(fs.statSync(journal).size, 0, 'journal is truncated to 0 bytes');
+  assert.equal(store.needsCheckpoint(), false, 'needsCheckpoint is cleared');
+  const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.equal(raw._pack, 'sessions.json.pack-1', 'pack reference is preserved');
+  assert.equal(raw._journalRevision, store.revision);
+  assert.deepEqual(raw.sessions[0].items[1], { $pack: raw.sessions[0].items[1].$pack });
+  assert.deepEqual(readSessionData(file), data);
+
+  data.sessions[0].items.push({ id: 'm3', text: 'after checkpointAsync' });
+  store.save(data);
+  const before = fs.readFileSync(file, 'utf8');
+  const rename = t.mock.method(fs.promises, 'rename', async () => { throw new Error('Injected async rename failure'); });
+  await assert.rejects(() => store.checkpointAsync(data), /Injected async rename failure/);
+  rename.mock.restore();
+  assert.equal(fs.existsSync(file + '.tmp'), false, '.tmp is cleaned up on rename failure');
+  assert.equal(fs.readFileSync(file, 'utf8'), before, 'existing store file is uncorrupted');
+  assert.deepEqual(readSessionData(file), data, 'journal still preserves acknowledged data');
+
+  // Verify atomicWriteAsync handles multi-chunk iterables (> 4 MB) in order.
+  const multiFile = path.join(path.dirname(file), 'multi.txt');
+  const chunks = [ 'A'.repeat(2_500_000), 'B'.repeat(2_500_000), 'C'.repeat(100) ];
+  await atomicWriteAsync(multiFile, chunks);
+  assert.equal(fs.readFileSync(multiFile, 'utf8'), chunks.join(''));
+  store.closeJournal();
+});
+
+test('Controller.close skips sync checkpoint when clean and Controller.shutdown checkpoints async when dirty', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-ctrl-ckpt-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const file = path.join(root, 'sessions.json');
+
+  const cleanCtrl = new Controller(file, root);
+  cleanCtrl.store.checkpoint(cleanCtrl.data);
+  assert.equal(cleanCtrl.store.needsCheckpoint(), false);
+  const syncCkptClean = t.mock.method(cleanCtrl.store, 'checkpoint');
+  const closeJournal = t.mock.method(cleanCtrl.store, 'closeJournal');
+  cleanCtrl.close();
+  assert.equal(syncCkptClean.mock.callCount(), 0, 'Controller.close skips sync checkpoint when clean');
+  assert.ok(closeJournal.mock.callCount() >= 1, 'Controller.close still closes the journal');
+  t.mock.restoreAll();
+
+  const dirtyCtrl = new Controller(file, root);
+  dirtyCtrl.data.sessions.push({ id: 's1', items: [{ id: 'm1', text: 'unsaved shutdown work' }] });
+  const syncCkptDirty = t.mock.method(dirtyCtrl.store, 'checkpoint');
+  const asyncCkptDirty = t.mock.method(dirtyCtrl.store, 'checkpointAsync');
+  await dirtyCtrl.shutdown({ graceMs: 0 });
+  assert.equal(asyncCkptDirty.mock.callCount(), 1, 'Controller.shutdown uses checkpointAsync when dirty');
+  assert.equal(syncCkptDirty.mock.callCount(), 0, 'Controller.shutdown does not fall back to sync checkpoint');
+  assert.equal(fs.statSync(file + '.journal').size, 0);
+  assert.equal(readSessionData(file).sessions[0].items[0].text, 'unsaved shutdown work');
 });

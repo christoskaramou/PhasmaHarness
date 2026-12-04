@@ -2527,6 +2527,14 @@ class Controller extends EventEmitter {
       while (this.busy && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 50));
       await processTree.snapshotOwnedAsync(known);
     }
+    if (this.store && typeof this.save === 'function') {
+      try {
+        this.save();
+        if (this.store.needsCheckpoint()) await this.store.checkpointAsync(this.data);
+      } catch (error) {
+        this.log?.error('Checkpoint failed during shutdown', { message: error.message });
+      }
+    }
     try { this.close(); } catch (error) { this.log?.error('Close failed during shutdown', { message: error.message }); }
     await processTree.settleOwned(graceMs);
     await processTree.stopJobs();
@@ -2636,7 +2644,8 @@ class Controller extends EventEmitter {
     this.contextSearch?.cancel();
     this.bridge?.close();
     this.save();
-    this.store.checkpoint(this.data);
+    if (this.store.needsCheckpoint()) this.store.checkpoint(this.data);
+    else this.store.closeJournal();
     this.client.removeAllListeners('notification');
     this.coordinatorAbort?.abort();
     this.client.removeAllListeners('request');

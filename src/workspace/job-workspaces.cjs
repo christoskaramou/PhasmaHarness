@@ -330,7 +330,7 @@ class JobWorkspaces {
     const comparison = this.agents.primary.data.comparisons?.[copy?.comparisonId];
     if (comparison?.target === 'skill') {
       if (!comparison.skill?.candidateRelative) throw new Error('The skill candidate isolation record is unavailable.');
-      require('../skill-packages.cjs').requireIgnoredCandidate(source, path.resolve(source, comparison.skill.candidateRelative));
+      await require('../skill-packages.cjs').requireIgnoredCandidateAsync(source, path.resolve(source, comparison.skill.candidateRelative));
     }
     await fs.mkdir(path.join(this.directory, 'empty-hooks'), { recursive: true });
     if (identity(await fs.realpath(this.directory)) !== identity(this.directory)) throw new Error('Job storage cannot be redirected through a link.');

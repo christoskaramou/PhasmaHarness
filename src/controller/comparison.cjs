@@ -94,7 +94,7 @@ module.exports = {
       if (!relative || relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative))
         throw new Error('The candidate skill folder must be inside the workspace.');
       skillPackages.packageFiles(candidate);
-      skillPackages.requireIgnoredCandidate(workspace, candidate);
+      await skillPackages.requireIgnoredCandidateAsync(workspace, candidate);
     }
 
     const checks = this.data.settings.checks?.[workspace] || [];

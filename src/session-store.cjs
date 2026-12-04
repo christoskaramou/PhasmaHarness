@@ -14,6 +14,13 @@ function syncDirectory(directory) {
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
+/** @param {string} directory */
+async function syncDirectoryAsync(directory) {
+  if (process.platform === 'win32') return;
+  const fh = await fs.promises.open(directory, 'r');
+  try { await fh.sync(); } finally { await fh.close(); }
+}
+
 /** Flush the replacement before exposing its name. Pieces are written about 4 MB at a time, never joined into one
  * string (a checkpoint of the user's 148 MB store spent about 300 ms joining it, 2026-11-12).
  * @param {string} filename @param {string | Iterable<string>} content */
@@ -37,6 +44,41 @@ function atomicWrite(filename, content) {
     fs.renameSync(temporary, filename);
     syncDirectory(path.dirname(filename));
   } finally { fs.rmSync(temporary, { force: true }); }
+}
+
+/** Flush the replacement asynchronously before exposing its name.
+ * @param {string} filename @param {string | Iterable<string>} content */
+async function atomicWriteAsync(filename, content) {
+  await fs.promises.mkdir(path.dirname(filename), { recursive: true });
+  const temporary = filename + '.tmp';
+  try {
+    const fh = await fs.promises.open(temporary, 'w', 0o600);
+    try {
+      if (typeof content === 'string') await fh.writeFile(content);
+      else {
+        /** @type {string[]} */
+        let batch = [];
+        let size = 0;
+        const flush = async () => {
+          const buffer = Buffer.from(batch.join(''));
+          batch = []; size = 0;
+          for (let written = 0; written < buffer.length;) {
+            const { bytesWritten } = await fh.write(buffer, written, buffer.length - written);
+            if (!bytesWritten) throw new Error('Session store write made no progress.');
+            written += bytesWritten;
+          }
+        };
+        for (const piece of content) {
+          batch.push(piece); size += piece.length;
+          if (size >= 4e6) await flush();
+        }
+        if (batch.length) await flush();
+      }
+      await fh.sync();
+    } finally { await fh.close(); }
+    await fs.promises.rename(temporary, filename);
+    await syncDirectoryAsync(path.dirname(filename));
+  } finally { await fs.promises.rm(temporary, { force: true }); }
 }
 
 /** @param {unknown} value @returns {value is Record<string, any>} */
@@ -449,12 +491,12 @@ class SessionStore {
     }
   }
 
-  /** @param {StoreData} data */
-  checkpoint(data) {
-    // Written from the encodings (the same JSON, with each chat's items last), and remembered only once on disk.
-    const encoded = this.encode(data);
-    const { refs, pack } = this.packItems(data, encoded);
-    atomicWrite(this.filename, storeText(data, encoded, this.revision, refs, pack.name));
+  needsCheckpoint() {
+    return !this.exists || this.records > 0 || this.bytes > 0 || !fs.existsSync(this.filename);
+  }
+
+  /** @param {StoreData} data @param {ReturnType<SessionStore['encode']>} encoded @param {(number[] | null)[][]} refs @param {{name: string | null, size: number}} pack */
+  finishCheckpoint(data, encoded, refs, pack) {
     this.exists = true;
     this.remember(data, encoded);
     const replaced = this.pack.name !== pack.name;
@@ -462,9 +504,29 @@ class SessionStore {
     this.packed = new Map(data.sessions.map((session, index) => [session.id, { items: encoded.chats[index].items, refs: refs[index] }]));
     if (replaced) this.removeOldPacks();
     this.closeJournal();
+  }
+
+  /** @param {StoreData} data */
+  checkpoint(data) {
+    // Written from the encodings (the same JSON, with each chat's items last), and remembered only once on disk.
+    const encoded = this.encode(data);
+    const { refs, pack } = this.packItems(data, encoded);
+    atomicWrite(this.filename, storeText(data, encoded, this.revision, refs, pack.name));
+    this.finishCheckpoint(data, encoded, refs, pack);
     const fd = fs.openSync(this.filename + '.journal', 'w', 0o600);
     this.bytes = 0; this.records = 0;
     try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
+  }
+
+  /** @param {StoreData} data */
+  async checkpointAsync(data) {
+    const encoded = this.encode(data);
+    const { refs, pack } = this.packItems(data, encoded);
+    await atomicWriteAsync(this.filename, storeText(data, encoded, this.revision, refs, pack.name));
+    this.finishCheckpoint(data, encoded, refs, pack);
+    const jfh = await fs.promises.open(this.filename + '.journal', 'w', 0o600);
+    this.bytes = 0; this.records = 0;
+    try { await jfh.sync(); } finally { await jfh.close(); }
   }
 
   /** Where each large message is in the pack: unchanged ones where they were at the last checkpoint, new ones appended
@@ -527,4 +589,4 @@ class SessionStore {
   }
 }
 
-module.exports = { SessionStore, readSessionData, atomicWrite };
+module.exports = { SessionStore, readSessionData, atomicWrite, atomicWriteAsync };

@@ -2962,6 +2962,14 @@ class Agents extends EventEmitter {
     await Promise.race([Promise.allSettled([this.routines.close(), this.workspaces.close(), this.artifactRuns.shutdown(), this.downloads.close(), ...[...this.allControllers()].map(c => c.stop())]), new Promise(resolve => { timer = setTimeout(resolve, Math.max(0, end - Date.now())); })]);
     clearTimeout(timer);
     while (this.busy && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 50));
+    await Promise.all(this.allControllers().filter(controller => controller !== this.primary && controller.store).map(async controller => {
+      try {
+        if (typeof controller.save === 'function') controller.save();
+        if (controller.store.needsCheckpoint()) await controller.store.checkpointAsync(controller.data);
+      } catch (error) {
+        controller.log?.error('Checkpoint failed during shutdown', { message: error.message });
+      }
+    }));
     for (const controller of this.allControllers()) if (controller !== this.primary) {
       try { controller.close(); } catch (error) { controller.log.error('Agent close failed', { message: error.message }); }
     }
