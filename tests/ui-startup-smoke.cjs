@@ -2741,6 +2741,69 @@ app.whenReady().then(async () => {
     agents.conversation(agents.execution(profile.id), true).items = [];
   await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); selectAgent(' + JSON.stringify(researcher.id) + ')');
   console.log('Sub-bots sit under their creator, read only and without Edit passed');
+  // Edit Bot & Edit main Bot list nested sub-bots (including sub-bots of sub-bots) and delete selected or all cleanly.
+  {
+    const parentBot = await agents.saveAgent({ name: 'EditTreeParent', instructions: 'Parent.', workspace: root, access: 'read-only', mode: 'auto' });
+    const childSub = await agents.saveAgent({ name: 'EditTreeChild', instructions: 'Child.', workspace: root, access: 'read-only', mode: 'auto', createdBy: parentBot.id });
+    const grandSub = await agents.saveAgent({ name: 'EditTreeGrandchild', instructions: 'Grandchild.', workspace: root, access: 'read-only', mode: 'auto', createdBy: childSub.id });
+    const siblingSub = await agents.saveAgent({ name: 'EditTreeWorker', instructions: 'Worker.', workspace: root, access: 'read-only', mode: 'auto', createdBy: parentBot.id, role: 'worker' });
+    await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); true');
+
+    // Edit Bot dialog lists all recursive sub-bots under ParentBot with depth and nesting metadata.
+    await window.webContents.executeJavaScript(`editAgent(state.agents.find(a => a.id === ${JSON.stringify(parentBot.id)})); true`);
+    const agentRows = await window.webContents.executeJavaScript(`[...document.querySelectorAll('#agent-subbots li')].map(li => ({
+      id: li.dataset.subbotId, depth: Number(li.dataset.depth), text: li.textContent.trim()
+    }))`);
+    assert.deepEqual(agentRows.map(r => [r.id, r.depth]), [[childSub.id, 0], [grandSub.id, 1], [siblingSub.id, 0]]);
+    assert.match(agentRows[1].text, /EditTreeGrandchild.*under EditTreeChild/);
+    assert.match(agentRows[2].text, /EditTreeWorker.*Worker/);
+
+    // Delete selected removes only the selected nested grandchild sub-bot.
+    await window.webContents.executeJavaScript(`(() => {
+      const box = document.querySelector('#agent-subbots input[value=${JSON.stringify(grandSub.id)}]');
+      box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true }));
+      document.querySelector('#agent-subbots .subbot-delete-selected').click();
+    })()`);
+    await until(() => window.webContents.executeJavaScript("!!document.querySelector('.confirmation-dialog[open]')"), 'delete selected confirmation opens');
+    await window.webContents.executeJavaScript("document.querySelector('.confirmation-accept').click(); true");
+    await until(() => !agents.profile(grandSub.id), 'grandchild sub-bot deleted');
+    assert.ok(agents.profile(childSub.id) && agents.profile(siblingSub.id), 'unselected sub-bots remain');
+
+    // Delete all inside Edit Bot removes remaining sub-bots under ParentBot.
+    await window.webContents.executeJavaScript("document.querySelector('#agent-subbots .subbot-delete-all').click(); true");
+    await until(() => window.webContents.executeJavaScript("!!document.querySelector('.confirmation-dialog[open]')"), 'delete all confirmation opens');
+    await window.webContents.executeJavaScript("document.querySelector('.confirmation-accept').click(); true");
+    await until(() => !agents.profile(childSub.id) && !agents.profile(siblingSub.id), 'all sub-bots under parent deleted');
+    assert.equal(await window.webContents.executeJavaScript("document.querySelector('#agent-subbots').hidden"), true);
+    await window.webContents.executeJavaScript("document.querySelector('#agent-dialog').close(); true");
+
+    // Edit main Bot lists top-level bots, sub-bots, and sub-bots of sub-bots; selecting both parent and descendant deletes cleanly once.
+    const child2 = await agents.saveAgent({ name: 'HubTreeChild', instructions: 'Child.', workspace: root, access: 'read-only', mode: 'auto', createdBy: parentBot.id });
+    const grand2 = await agents.saveAgent({ name: 'HubTreeGrandchild', instructions: 'Grandchild.', workspace: root, access: 'read-only', mode: 'auto', createdBy: child2.id });
+    await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); true');
+    await window.webContents.executeJavaScript("editHub(state.agents.find(a => a.id === 'main')); true");
+    const hubRows = await window.webContents.executeJavaScript(`[...document.querySelectorAll('#hub-subbots li')].map(li => ({
+      id: li.dataset.subbotId, depth: Number(li.dataset.depth), text: li.textContent.trim()
+    }))`);
+    const pRow = hubRows.find(r => r.id === parentBot.id);
+    const cRow = hubRows.find(r => r.id === child2.id);
+    const gRow = hubRows.find(r => r.id === grand2.id);
+    assert.deepEqual([pRow?.depth, cRow?.depth, gRow?.depth], [0, 1, 2]);
+    assert.match(gRow.text, /HubTreeGrandchild.*under HubTreeChild/);
+    await window.webContents.executeJavaScript(`(() => {
+      for (const id of [${JSON.stringify(parentBot.id)}, ${JSON.stringify(grand2.id)}]) {
+        const box = document.querySelector('#hub-subbots input[value="' + id + '"]');
+        box.checked = true; box.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      document.querySelector('#hub-subbots .subbot-delete-selected').click();
+    })()`);
+    await until(() => window.webContents.executeJavaScript("!!document.querySelector('.confirmation-dialog[open]')"), 'hub delete selected confirmation opens');
+    await window.webContents.executeJavaScript("document.querySelector('.confirmation-accept').click(); true");
+    await until(() => !agents.profile(parentBot.id) && !agents.profile(child2.id) && !agents.profile(grand2.id), 'parent and nested sub-bots deleted from Hub Edit');
+    assert.equal(await window.webContents.executeJavaScript("document.querySelector('#hub-error').textContent.trim()"), '');
+    await window.webContents.executeJavaScript("document.querySelector('#hub-dialog').close(); true");
+    console.log('Edit bot & main bot nested sub-bots list and selected/all deletion passed');
+  }
   console.log('Background work shows read only in the bot’s chat passed');
   for (const mode of ['light', 'dark']) {
     await chooseAppearance(mode);

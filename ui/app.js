@@ -1238,6 +1238,154 @@ $('#group-mention').onchange = () => {
   if (previous) text = text.slice(previous.name.length + 1).trimStart();
   prompt.value = '@' + bot.name + ' ' + text; select.value = ''; prompt.focus(); updatePreview();
 };
+// All bots under `ownerId` in DFS tree order (parent before its nested sub-bots), cycle-safe.
+// For 'main' (Hub), lists every bot in state.agents (top-level bots, Hub's role sub-bots, nested sub-bots of sub-bots,
+// and any orphan whose creator is missing). For a regular bot, lists all recursive non-temporaryBatch sub-bots under it.
+function botTreeOf(ownerId) {
+  const agents = (state?.agents || []).filter(agent => agent && agent.id !== 'main' && !agent.temporaryBatch);
+  const byId = new Map(agents.map(agent => [agent.id, agent]));
+  const result = [], seen = new Set();
+  const visit = (parentId, depth) => {
+    for (const agent of agents) {
+      if (seen.has(agent.id)) continue;
+      const creator = agent.createdBy || 'main';
+      if (ownerId === 'main') {
+        if (depth === 0 ? (creator !== 'main' && byId.has(creator)) : creator !== parentId) continue;
+      } else if (!isSubBot(agent) || creator !== parentId) continue;
+      seen.add(agent.id);
+      const parentName = creator !== ownerId ? byId.get(creator)?.name || null : null;
+      result.push({ agent, depth, parentId: creator, parentName });
+      visit(agent.id, depth + 1);
+    }
+  };
+  visit(ownerId, 0);
+  return result;
+}
+const SUBBOT_ROLE_LABELS = { worker: 'Worker', advisor: 'Advisor', reviewer: 'Reviewer' };
+function syncSubBotActions(section) {
+  const checked = [...section.querySelectorAll('input[type=checkbox]:checked')];
+  const delSelected = section.querySelector('.subbot-delete-selected');
+  const delAll = section.querySelector('.subbot-delete-all');
+  if (delSelected) {
+    delSelected.textContent = checked.length ? `Delete selected (${checked.length})` : 'Delete selected';
+    delSelected.disabled = !checked.length || deletingAgent;
+  }
+  if (delAll) delAll.disabled = deletingAgent || !section.querySelector('input[type=checkbox]');
+}
+function renderSubBots(section, ownerId, reset = false) {
+  const list = section?.querySelector('ul');
+  if (!list) return;
+  const previous = reset ? new Set() : new Set([...section.querySelectorAll('input[type=checkbox]:checked')].map(input => input.value));
+  section.dataset.ownerId = ownerId || '';
+  const entries = ownerId ? botTreeOf(ownerId) : [];
+  if (!entries.length) {
+    list.replaceChildren();
+    section.hidden = true;
+    syncSubBotActions(section);
+    return;
+  }
+  list.replaceChildren(...entries.map(({ agent, depth, parentName }) => {
+    const item = element('li');
+    item.style.setProperty('--depth', String(Math.min(depth, 6)));
+    item.dataset.subbotId = agent.id;
+    item.dataset.depth = String(depth);
+    const label = element('label', 'subbot-row');
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.value = agent.id;
+    box.checked = previous.has(agent.id);
+    box.disabled = deletingAgent;
+    const stopBubble = event => { event.stopPropagation(); syncSubBotActions(section); };
+    box.addEventListener('change', stopBubble);
+    box.addEventListener('input', event => event.stopPropagation());
+    const name = element('span', 'subbot-name', agent.name);
+    const busy = !!(agent.busy || fleetState?.agentStates?.[agent.id]?.busy || fleetState?.executionStates?.[agent.id]?.busy);
+    const parts = [SUBBOT_ROLE_LABELS[agent.role], parentName ? `under ${parentName}` : null, busy ? 'Working' : null].filter(Boolean);
+    label.append(box, name);
+    if (parts.length) label.append(element('span', 'hint subbot-meta', parts.join(' · ')));
+    item.append(label);
+    return item;
+  }));
+  section.hidden = false;
+  syncSubBotActions(section);
+}
+async function deleteDialogBots(section, ownerId, ids, mode) {
+  if (deletingAgent || !ownerId || !ids.length) return;
+  const byId = new Map((state?.agents || []).map(agent => [agent.id, agent]));
+  const idSet = new Set(ids);
+  const hasSelectedAncestor = id => {
+    const seen = new Set([id]);
+    let cur = byId.get(id)?.createdBy;
+    while (cur && cur !== 'main' && !seen.has(cur)) {
+      if (idSet.has(cur)) return true;
+      seen.add(cur);
+      cur = byId.get(cur)?.createdBy;
+    }
+    return false;
+  };
+  const roots = ids.filter(id => byId.has(id) && !hasSelectedAncestor(id));
+  if (!roots.length) return;
+  const affected = new Map();
+  for (const id of roots) {
+    const bot = byId.get(id);
+    if (bot) affected.set(id, bot);
+    for (const sub of subBotsOf(id)) affected.set(sub.id, sub);
+  }
+  const names = [...affected.values()].map(agent => agent.name);
+  const shown = names.length <= 6 ? names.join(', ') : `${names.slice(0, 6).join(', ')} and ${names.length - 6} more`;
+  const title = mode === 'all'
+    ? (names.length === 1 ? `Delete ${names[0]}?` : `Delete all ${names.length} bots?`)
+    : (names.length === 1 ? `Delete ${names[0]}?` : `Delete ${names.length} bots?`);
+  const accepted = await confirmAction({
+    title,
+    message: `${shown}. Their conversations and routines will be removed.`,
+    confirmLabel: mode === 'all' ? 'Delete all' : 'Delete',
+    danger: true,
+  });
+  if (!accepted) return;
+  const dialog = section.closest('dialog');
+  const errorBox = dialog?.querySelector('[role=alert]');
+  if (errorBox) errorBox.textContent = '';
+  deletingAgent = true;
+  renderSubBots(section, ownerId);
+  const failures = [];
+  try {
+    for (const id of roots) {
+      if (!(state?.agents || fleetState?.agents)?.some(agent => agent.id === id)) continue;
+      const goneIds = [id, ...subBotsOf(id).map(sub => sub.id)];
+      const draftKeys = goneIds.flatMap(botId => [`new:${botId}`, ...(fleetState?.agentStates?.[botId]?.sessions || []).map(s => s.id)]);
+      try {
+        applyState(await api.deleteAgent(id));
+        for (const key of draftKeys) { drafts.delete(key); imageDrafts.delete(key); fileDrafts.delete(key); }
+      } catch (error) {
+        failures.push(errorText(error));
+      }
+    }
+    updatePreview();
+  } finally {
+    deletingAgent = false;
+    renderSubBots(section, ownerId, !failures.length);
+    if (errorBox && failures.length) errorBox.textContent = failures.join(' ');
+    render();
+  }
+}
+for (const [sectionId, getOwner] of [
+  ['#agent-subbots', () => $('#agent-dialog').dataset.agentId],
+  ['#hub-subbots', () => 'main'],
+]) {
+  const section = $(sectionId);
+  const delSelected = section?.querySelector('.subbot-delete-selected');
+  const delAll = section?.querySelector('.subbot-delete-all');
+  if (delSelected) delSelected.onclick = () => {
+    const ids = [...section.querySelectorAll('input[type=checkbox]:checked')].map(input => input.value);
+    deleteDialogBots(section, getOwner(), ids, 'selected');
+  };
+  if (delAll) delAll.onclick = () => {
+    const ids = [...section.querySelectorAll('input[type=checkbox]')].map(input => input.value);
+    deleteDialogBots(section, getOwner(), ids, 'all');
+  };
+}
+
 // Read-only: routines change only by asking in chat. Hub's list holds every bot's routines, so it names the owner.
 async function showRoutines(section, agentId, withAgent) {
   section.hidden = true; section.dataset.agentId = agentId || '';
@@ -1293,6 +1441,7 @@ function editAgent(profile) {
   $('#agent-access').replaceChildren(...state.accessModes.map(p => new Option(p.label, p.id)));
   $('#agent-access').value = (pending && profile.access) || conversation?.access || profile?.access || 'read-only';
   agentEditor.start(!!profile);
+  renderSubBots($('#agent-subbots'), profile?.id, true);
   showRoutines($('#agent-routines'), profile?.id, false);
   showPendingEdit(profile?.name, !!pending && !pending.error);
   $('#agent-error').textContent = pending?.error ? `Your saved changes could not be applied: ${pending.error}` : '';
@@ -1655,6 +1804,7 @@ function editHub(profile) {
   $('#hub-model').replaceChildren();
   renderHubModels();
   hubEditor.start(true);
+  renderSubBots($('#hub-subbots'), 'main', true);
   showRoutines($('#hub-routines'), 'main', true);
   $('#hub-error').textContent = '';
   $('#hub-dialog').showModal();
@@ -2920,6 +3070,8 @@ function render() {
   renderCommandPanel();
   renderUsageWidget();
   renderSuggestion();
+  if ($('#agent-dialog').open && $('#agent-dialog').dataset.agentId) renderSubBots($('#agent-subbots'), $('#agent-dialog').dataset.agentId);
+  if ($('#hub-dialog').open) renderSubBots($('#hub-subbots'), 'main');
 }
 
 let jobActivityKey = '';
