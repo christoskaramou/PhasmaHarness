@@ -4857,3 +4857,65 @@ test('supervisor reads its own worker sub-bot report immediately while four othe
   complete(leadBot, chat, 'Handled late report.');
   await until(() => !leadBot.busy);
 });
+
+test('a paused-budget reply never head-of-line blocks active reports, and stale paused-budget replies are dropped to free queue slots', async t => {
+  const { agents, primary, workspace } = await setup(t);
+  const lead = await agents.saveAgent({ name: 'Lead', instructions: 'Lead.', workspace, access: 'workspace-write', mode: 'terra-light', workerModel: 'chat' });
+  const leadBot = agents.controller(lead.id);
+  await agents.initializeController(leadBot);
+  const chat = agents.conversation(leadBot, true, workspace, 'workspace-write');
+  const reviewer = await agents.saveAgent({ name: 'Lead Reviewer', instructions: 'Review.', role: 'reviewer', createdBy: lead.id, workspace, access: 'read-only', mode: 'terra-light' });
+
+  const makeBudget = (id, patch = {}) => ({
+    id, version: 1, state: 'active', limitsEnabled: true, limitMs: 60000, usedMs: 60000,
+    activeSince: null, reason: null, limitAttempts: 10, limitTokens: null, requests: {}, ...patch,
+  });
+  // 1. Resumable limit-paused budget (kept for user resume), 2. Stale cancelled paused budget,
+  // 3. Stale restart-estimated paused budget with no open job, 4. Active budget for a live review.
+  agents.budgets.records['resumable-pause'] = makeBudget('resumable-pause', { state: 'paused', reason: 'Time limit reached.' });
+  agents.budgets.records['stale-cancelled'] = makeBudget('stale-cancelled', { state: 'paused', estimated: true, reason: 'Runner restarted with active work.' });
+  agents.budgets.records['stale-restart'] = makeBudget('stale-restart', { state: 'paused', estimated: true, reason: 'Runner restarted with active work.' });
+  agents.budgets.records['active-review'] = makeBudget('active-review', { state: 'active', usedMs: 0 });
+  agents.budgets.records['pending-review'] = makeBudget('pending-review', { state: 'active', usedMs: 0 });
+  primary.save();
+
+  const replyFor = (id, budgetId, text, extra = {}) => ({
+    id: `agent-result-${id}`, text, images: [], mode: 'terra-light', task: 'off', agentReply: true,
+    agentResult: { deliveryId: id, agentId: reviewer.id, status: 'completed', report: text, request: { id: `req-${id}`, text, budgetId } },
+    ...extra,
+  });
+
+  // Put resumable-pause at queue[0], stale items behind it, and a live active review at the end.
+  // Also fill remaining slots up to 10 so a waiting pendingReply can only flush once stale items drop.
+  chat.queue = [
+    replyFor('keep-paused', 'resumable-pause', 'LIMIT-PAUSED-REVIEW'),
+    replyFor('drop-cancelled', 'stale-cancelled', 'CANCELLED-RESTART', { agentReplyCancelled: true }),
+    replyFor('drop-orphan', 'missing-budget-id', 'ORPHAN-BUDGET'),
+    replyFor('drop-restart', 'stale-restart', 'RESTART-NO-OPEN-JOB'),
+    replyFor('live-review', 'active-review', 'LIVE-REVIEW-REPORT'),
+  ];
+  const pendingReply = replyFor('pending-live', 'pending-review', 'FLUSHED-PENDING-REVIEW');
+  chat.items.push(
+    { id: 'agent-result-drop-cancelled', type: 'agentResult', localOnly: true, deliveryId: 'drop-cancelled', agentId: reviewer.id, agentName: 'Lead Reviewer', status: 'cancelled', text: 'CANCELLED-RESTART', notified: true },
+    { id: 'agent-result-pending-live', type: 'agentResult', localOnly: true, deliveryId: 'pending-live', agentId: reviewer.id, agentName: 'Lead Reviewer', status: 'completed', text: 'FLUSHED-PENDING-REVIEW', pendingReply },
+  );
+
+  // Trigger pump(): stale items are dropped, pendingReply flushes in, and settle() skips resumable-pause at queue[0]
+  // to run both active-budget reviews immediately while keeping resumable-pause intact for user resume.
+  agents.pump();
+  await until(() => leadBot.activeTurns.has(chat.id));
+  const firstTurn = leadBot.client.calls.filter(call => call.method === 'turn/start').at(-1);
+  assert.match(firstTurn.params.input[0].text, /LIVE-REVIEW-REPORT/, 'settle skips paused-budget queue[0] and runs active review');
+  complete(leadBot, chat, 'Acted on live review.');
+
+  await until(() => leadBot.activeTurns.has(chat.id));
+  const secondTurn = leadBot.client.calls.filter(call => call.method === 'turn/start').at(-1);
+  assert.match(secondTurn.params.input[0].text, /FLUSHED-PENDING-REVIEW/, 'pendingReply flushed and ran after stale items dropped');
+  complete(leadBot, chat, 'Acted on pending review.');
+  await until(() => !leadBot.busy);
+
+  assert.deepEqual(chat.queue.map(m => m.id), ['agent-result-keep-paused'],
+    'only the genuinely resumable limit-paused review remains queued; all stale paused/missing-budget items were dropped');
+  assert.ok(chat.items.some(item => item.id === 'agent-result-drop-cancelled'),
+    'the visible agentResult card stays in chat history after its stale queued reply is dropped');
+});

@@ -2027,9 +2027,10 @@ class Controller extends EventEmitter {
     if (!session || this.blockedReason() || session.queueSending || this.connection !== 'ready' || session.queuePaused) return;
     setImmediate(() => {
       if (this.agents?.groupRuns.has(session.id) || this.blockedReason() || session.queueSending || this.connection !== 'ready' || session.queuePaused || !this.data.sessions.includes(session)) return;
+      const runnableReply = message => message.agentReply && !message.error && this.canReceiveQueued(session, message) &&
+        (!this.agents || this.agents.canStartReply(this, session, message));
       const userNext = session.queue?.find(message => !message.agentReply);
-      let next = (userNext && !userNext.error) ? userNext
-        : session.queue?.find(message => message.agentReply && !message.error && this.canReceiveQueued(session, message));
+      let next = (userNext && !userNext.error) ? userNext : session.queue?.find(runnableReply);
       if (!next) return;
       // A step the Secondary model split off waits while the last turn asks the user something ([task: needs-input]);
       // the user's answer runs first, and the steps go on after it (2026-11-06: step 2 ran past an open question).
@@ -2040,8 +2041,7 @@ class Controller extends EventEmitter {
       }
       if (waits) {
         const immediate = session.queue.find(message => !message.agentReply && !message.step);
-        next = (immediate && !immediate.error) ? immediate
-          : session.queue.find(message => message.agentReply && !message.error && this.canReceiveQueued(session, message));
+        next = (immediate && !immediate.error) ? immediate : session.queue.find(runnableReply);
         if (!next) return;
       }
       if (this.busy) {
@@ -2049,7 +2049,6 @@ class Controller extends EventEmitter {
         try { if (!groupChats.directRecipients(this.agents, session, next)) return; }
         catch { return; } // Invalid queued mentions are handled when the coordinator becomes idle.
       }
-      if (next.agentReply && this.agents && !this.agents.canStartReply(this, session, next)) return;
       this.queuedMessage(session.id, next.id, 'send').catch(() => { });
     });
   }

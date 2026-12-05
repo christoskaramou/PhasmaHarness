@@ -107,6 +107,7 @@ class Agents extends EventEmitter {
     const repaired = new Set();
     for (const controller of this.allControllers()) for (const session of controller.data.sessions) {
       if (this.dropEndedMail(session)) repaired.add(controller);
+      if (this.dropStaleReplies(session)) repaired.add(controller);
       // A tracked job that was still waiting for a background slot never reached a provider. Undo the start the
       // controller load marked as interrupted (and its unchecked task) so the job resumes as never started.
       for (const job of [session.delegation, ...(session.delegationQueue || [])]) {
@@ -1505,6 +1506,7 @@ class Agents extends EventEmitter {
           session.queuePaused = false; session.error = null; delete session.limitResume; controller.save(); controller.changed();
           controller.log.info('Queued reports resumed after the usage limit', { session: session.id });
         }
+        if (this.dropStaleReplies(session)) { controller.save(); controller.changed(); }
         this.flushReplies(controller, session);
         if (controller === this.primary && !session.archived && !controller.busy && session.queue?.some(message => !message.agentReply)) {
           controller.settle(session);
@@ -1877,7 +1879,8 @@ class Agents extends EventEmitter {
           report: result, verification, truncated: report.length > 16000 } } : {}) };
       const superseded = job.source === source.id && source.delegation?.id === job.ancestorJobIds?.at(-1) &&
         job.parentRevision && job.parentRevision !== (source.delegation.revision || 1);
-      const hasRoom = !superseded && (source.queue?.length || 0) < 10 && sourceController.canReceiveQueued(source, reply);
+      const staleCancelled = !!job.cancelled && this.stalePausedReply(reply);
+      const hasRoom = !superseded && !staleCancelled && (source.queue?.length || 0) < 10 && sourceController.canReceiveQueued(source, reply);
       source.items.push({ id: reply.id, type: 'agentResult', localOnly: true, createdAt: Date.now(),
         deliveryId, agentId: controller.agentId, agentName: this.agentName(controller.agentId), sessionId: session.id,
         ownerId: sourceController.agentId, ownerName: this.agentName(sourceController.agentId),
@@ -1895,7 +1898,7 @@ class Agents extends EventEmitter {
         // the run, so this receipt stays out of the chat.
         ...(job.originalRequest?.comparison ? { internal: true, corrections: task?.corrections ?? null,
           attempts: (task?.attempts || []).map(attempt => ({ setup: attempt.setup || null, skillReads: attempt.skillReads || [], restored: attempt.restored || [], diff: attempt.evidence?.diff || null })) } : {}),
-        ...(hasRoom || superseded ? { notified: true } : { pendingReply: reply }) });
+        ...(hasRoom || superseded || staleCancelled ? { notified: true } : { pendingReply: reply }) });
       const previousDirectContext = source.directContext;
       if (hasRoom) (source.queue ||= []).push(reply);
       // Record the report for Codex too so any turn that runs ahead of (or instead of) the queued reply still sees it.
@@ -1969,6 +1972,40 @@ class Agents extends EventEmitter {
     if (before) session.queue = session.queue.filter(message => !ended(message));
     let dropped = before - (session.queue?.length || 0);
     for (const item of session.items) if (ended(item.pendingReply)) { delete item.pendingReply; item.notified = true; dropped++; }
+    return dropped > 0;
+  }
+
+  // A queued/pending agentReply whose budget is paused or missing cannot start on its own. Keep genuinely resumable
+  // limit-paused reviews (non-cancelled, non-restart-estimated pauses), and drop stale unresumable ones (cancelled
+  // results on a paused budget, orphaned missing budgets, or restart-estimated pauses with no open job/task left)
+  // so they cannot clog the 10-item queue cap; the visible agentResult card stays in chat history.
+  stalePausedReply(message) {
+    if (!message?.agentReply) return false;
+    const budgetId = message.agentResult?.request?.budgetId || message.agentMail?.budgetId;
+    if (!budgetId) return false;
+    const budget = this.budgets.records[budgetId];
+    if (!budget) return true;
+    if (budget.state !== 'paused') return false;
+    if (message.agentReplyCancelled) return true;
+    if (!budget.estimated) return false;
+    return !this.pendingJobs().some(({ job }) => job.budgetId === budgetId) &&
+      !this.foregroundTasks().some(({ task }) => task.budgetId === budgetId);
+  }
+
+  dropStaleReplies(session) {
+    let dropped = 0;
+    const before = session.queue?.length || 0;
+    if (before) {
+      session.queue = session.queue.filter(message => !this.stalePausedReply(message));
+      dropped += before - session.queue.length;
+    }
+    for (const item of session.items || []) {
+      if (item.pendingReply && this.stalePausedReply(item.pendingReply)) {
+        delete item.pendingReply;
+        item.notified = true;
+        dropped++;
+      }
+    }
     return dropped > 0;
   }
 
