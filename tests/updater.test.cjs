@@ -196,12 +196,15 @@ test('a check that finishes during a download keeps the download state; a new ve
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-updater-'));
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
   let release = RELEASE, holdCheck = false, releaseCheck = null, releaseDownload = null;
+  let markCheckStarted, markDownloadStarted;
+  const checkStarted = new Promise(resolve => { markCheckStarted = resolve; });
+  const downloadStarted = new Promise(resolve => { markDownloadStarted = resolve; });
   const fetch = async url => {
     if (url === LATEST_URL) {
-      if (holdCheck) await new Promise(resolve => { releaseCheck = resolve; });
+      if (holdCheck) await new Promise(resolve => { releaseCheck = resolve; markCheckStarted(); });
       return { status: 200, ok: true, json: async () => release };
     }
-    await new Promise(resolve => { releaseDownload = resolve; });
+    await new Promise(resolve => { releaseDownload = resolve; markDownloadStarted(); });
     return new Response(DATA);
   };
   const spawn = () => {
@@ -223,7 +226,7 @@ test('a check that finishes during a download keeps the download state; a new ve
   const checking = updater.check();
   holdCheck = false;
   const installing = updater.install();
-  for (let i = 0; i < 100 && !(releaseCheck && releaseDownload); i++) await new Promise(resolve => setImmediate(resolve));
+  await Promise.all([checkStarted, downloadStarted]);
   releaseCheck();
   await checking;
   assert.equal(updater.state.status, 'downloading', 'a late check result does not reset the download banner');
