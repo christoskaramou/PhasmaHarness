@@ -1,7 +1,7 @@
 const { randomUUID } = require('node:crypto');
 const groupChats = require('../group-chats.cjs');
 const path = require('node:path');
-const { verificationGaps } = require('../job-reports.cjs');
+const { verificationGaps, agentResultText, coveredResultIds } = require('../job-reports.cjs');
 const { TOOLS } = require('../tools/agent-tools.cjs');
 const imageTools = require('../tools/image-tools.cjs');
 const { hubEffortAllowed, EFFORT_ORDER } = require('../routing/effort-cap.cjs');
@@ -129,12 +129,15 @@ function actionArguments(action) {
 // a model must not take an earlier model's reply, or Jev's answer behind it, for its own.
 function messages(session, images = null) {
   // A message that ended without running (queueState: stopped, dropped) was never a request.
-  return session.items.filter(i => (i.type === 'userMessage' && !i.queueState) || i.type === 'toolStep' || (i.type === 'agentMessage' && i.phase !== 'commentary')).map(i => ({
-    id: i.id, role: i.type === 'userMessage' ? 'user' : i.type === 'toolStep' ? 'step' : 'assistant',
+  const covered = coveredResultIds(session.items);
+  return session.items.filter(i => (i.type === 'userMessage' && !i.queueState) || i.type === 'toolStep' || (i.type === 'agentMessage' && i.phase !== 'commentary') ||
+    (i.type === 'agentResult' && !i.internal && !covered.has(i))).map(i => ({
+    id: i.id, role: i.type === 'agentMessage' ? 'assistant' : i.type === 'toolStep' ? 'step' : 'user',
     ...(i.groupSpeaker ? { speaker: i.groupSpeaker.name } : {}),
     ...(i.type === 'agentMessage' && i.routeLabel ? { model: i.routeLabel } : {}),
     // A step's title and, for image steps, its answers; a Hub tool's result JSON stays out of the history.
     text: i.type === 'toolStep' ? [i.title, ...(imageTools.NAMES.has(i.tool) ? i.lines || [] : [])].join('\n')
+      : i.type === 'agentResult' ? agentResultText(i)
       : (i.text || (i.content || []).filter(c => c.type === 'text').map(c => c.text).join('\n')) + (images?.has(i.id) ? ` [${imageTools.imageLabel(images.get(i.id))} attached]` : ''),
   }));
 }
@@ -456,7 +459,7 @@ module.exports = {
       if (choice) session.activeProvider = choice.provider || 'codex';
       // Result review uses bounded request/report data, not the chat history; direct returns need no model at all.
       if (!agentResult) await this.summarizeCoordinator(session, choice, abort);
-      const message = { id: randomUUID(), type: 'userMessage', localOnly: true, ...(fileMessage ? { fileMessage } : {}), ...(agentReply ? { agentReply: true } : {}), ...(routineRun ? { routineRun } : {}), createdAt: Date.now(), content: [{ type: 'text', text }, ...images.map(url => ({ type: 'image', url }))] };
+      const message = { id: randomUUID(), type: 'userMessage', localOnly: true, ...(fileMessage ? { fileMessage } : {}), ...(agentReply ? { agentReply: true } : {}), ...(agentResult?.deliveryId ? { deliveryId: agentResult.deliveryId } : {}), ...(routineRun ? { routineRun } : {}), createdAt: Date.now(), content: [{ type: 'text', text }, ...images.map(url => ({ type: 'image', url }))] };
       session.items.push(message);
       resultMessage = message;
       const mailedJob = agentMail?.jobId ? this.agents.pendingJobs().find(record => record.job.id === agentMail.jobId)?.job : null;

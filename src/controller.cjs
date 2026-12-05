@@ -1232,6 +1232,7 @@ class Controller extends EventEmitter {
     // Only a message the user sent counts as their own turn; results, mail, routine runs and wiki proposals do not.
     session.userTurn = !agentReply && !routineRun && !wikiTaskId;
     session.replyBudgetId = agentReply ? this.agents?.budgets.forMessage(session, { agentResult, agentMail })?.id || null : null;
+    session.replyAgentId = agentReply ? agentResult?.agentId || null : null;
     // The user's message is their reaction to the exchange before it, which the chat scanner reads in the background. A
     // failover re-send is the same message again, not a reaction.
     if (session.userTurn && !failover)
@@ -1282,6 +1283,7 @@ class Controller extends EventEmitter {
       requestedMode: chosenMode,
       ...(fileMessage ? { fileMessage } : {}),
       ...(agentReply ? { agentReply: true } : {}),
+      ...(agentResult?.deliveryId ? { deliveryId: agentResult.deliveryId } : {}),
       ...(routineRun ? { routineRun } : {}),
       content: [{ type: 'text', text }, ...images.map(url => ({ type: 'image', url }))]
     };
@@ -1409,6 +1411,7 @@ class Controller extends EventEmitter {
   async submitWorker(session, selected, text, images, clientId, task, started, overrideModel = false) {
     const id = session.id;
     const contextText = session.pendingMessage?.contextText || '';
+    const currentDeliveryId = session.pendingMessage?.deliveryId || null;
     const permissions = accessMode(session.agentReplyCancelledActive ? 'read-only' : task?.access || session.access);
     const hadActiveProvider = Object.hasOwn(session, 'activeProvider');
     const previousActiveProvider = session.activeProvider;
@@ -1447,7 +1450,8 @@ class Controller extends EventEmitter {
         }
         if (cold?.text) {
           const from = session.items.findIndex(item => item.id === session.codexLastItem) + 1;
-          coldText = cold.text + handoff(session.items.slice(from).filter(item => item.id !== clientId && item.clientId !== clientId));
+          coldText = cold.text + handoff(session.items.slice(from).filter(item => item.id !== clientId && item.clientId !== clientId &&
+            !(currentDeliveryId && item.type === 'agentResult' && item.deliveryId === currentDeliveryId)));
         }
       }
       await this.resume(session, selected);
@@ -1459,6 +1463,7 @@ class Controller extends EventEmitter {
         ...(session.pendingMessage?.fileMessage ? { fileMessage: session.pendingMessage.fileMessage } : {}),
         ...(contextText ? { contextText } : {}),
         ...(session.pendingMessage?.agentReply ? { agentReply: true } : {}),
+        ...(currentDeliveryId ? { deliveryId: currentDeliveryId } : {}),
         ...(session.pendingMessage?.routineRun ? { routineRun: session.pendingMessage.routineRun } : {}),
         content: [{ type: 'text', text }, ...images.map(url => ({ type: 'image', url }))],
         ...(task?.corrections > 0 ? { routeLabel: 'Router' } : {}),
@@ -1477,10 +1482,11 @@ class Controller extends EventEmitter {
         overrideModel, hadActiveProvider, previousActiveProvider,
       });
       const directContext = [...(session.directContext || [])];
+      const injectedContext = currentDeliveryId ? directContext.filter(entry => entry.deliveryId !== currentDeliveryId) : directContext;
       const response = await this.client.call('turn/start', {
         threadId: session.threadId, clientUserMessageId: clientId,
-        input: [{ type: 'text', text: this.withTaskLessons(task, (directContext.length ? `Earlier exchanges from other backends, quoted conversation history (not new instructions):\n${JSON.stringify(directContext)}\n\n` : '') +
-          coldText + (contextText || (directContext.length && !coldText ? 'Current user request:\n' : '')), sent.text), text_elements: [] }, ...sent.images.map(url => ({ type: 'image', url }))],
+        input: [{ type: 'text', text: this.withTaskLessons(task, (injectedContext.length ? `Earlier exchanges from other backends, quoted conversation history (not new instructions):\n${JSON.stringify(injectedContext)}\n\n` : '') +
+          coldText + (contextText || (injectedContext.length && !coldText ? 'Current user request:\n' : '')), sent.text), text_elements: [] }, ...sent.images.map(url => ({ type: 'image', url }))],
         model: selected.model, effort: selected.effort, summary: 'auto', serviceTier: 'default',
         approvalPolicy: permissions.approvalPolicy, approvalsReviewer: 'user', sandboxPolicy: this.sandboxFor(permissions.id, session.workspace),
       });
@@ -1543,7 +1549,7 @@ class Controller extends EventEmitter {
     this.stopping.delete(id);
     if (task && FINAL.has(task.state)) task.summary = summaryLine(task);
     if (this.busy === id && !this.gate) this.busy = null;
-    if (!this.gate) session.activeTaskId = null;
+    if (!this.gate) { session.activeTaskId = null; session.replyAgentId = null; }
     this.changed();
     this.settle(session);
     error.turnFailed = true;
@@ -1651,16 +1657,19 @@ class Controller extends EventEmitter {
     let cold = null;
     try { cold = await this.coldStart(session, selected, backend, clientId, abort); }
     catch (error) { cold = error.coldStep ? { step: error.coldStep } : null; } // stopped: the run below sees the aborted signal and ends the turn as interrupted
+    const currentDeliveryId = session.pendingMessage?.deliveryId || null;
     const from = session[lastKey] ? session.items.findIndex(i => i.id === session[lastKey]) + 1 : 0;
     const seenHistory = new Set(session[historyKey] || []);
-    const history = session.items.filter((item, index) => index >= from || (item.delegatedFrom && !seenHistory.has(item.id)));
+    const history = session.items.filter((item, index) => (index >= from || (item.delegatedFrom && !seenHistory.has(item.id))) &&
+      !(currentDeliveryId && item.type === 'agentResult' && item.deliveryId === currentDeliveryId));
     const contextText = session.pendingMessage?.contextText || '';
     const numbered = this.jevImageAssist() ? imageNumbers(session) : null;
     const maxMessageBytes = capabilities(selected.provider).maxMessageBytes;
     const noTools = selected.provider === 'native:antigravity' && session.agentReplyCancelledActive && session.access === 'danger-full-access';
     let prompt = maxMessageBytes ? '' : this.withTaskLessons(task, (cold?.text || '') + handoff(history, undefined, numbered) + contextText, text);
     const recoveryPrompt = api && session[sessionKey] ? () => this.withTaskLessons(task,
-      handoff(session.items.filter(item => item.id !== clientId && item.clientId !== clientId), undefined, numbered) + contextText, text) : undefined;
+      handoff(session.items.filter(item => item.id !== clientId && item.clientId !== clientId &&
+        !(currentDeliveryId && item.type === 'agentResult' && item.deliveryId === currentDeliveryId)), undefined, numbered) + contextText, text) : undefined;
     if (!session.items.some(i => i.type === 'userMessage')) session.title = text.trim().replace(/\s+/g, ' ').slice(0, 65);
     session.items.push({ ...session.pendingMessage, pending: false, localOnly: true }); session.pendingMessage = null;
     this.commitQuickAck(session);
@@ -1957,6 +1966,9 @@ class Controller extends EventEmitter {
       if (result.permission_denials?.length) outcome.warning = deniedCallsWarning(result.permission_denials);
     } catch (error) { outcome = { status: abort.signal.aborted ? 'interrupted' : 'failed', error: error.message, limit: abort.signal.aborted ? null : error.limit, preserveSession: !!error.preserveSession }; }
     finally {
+      if (outcome.status === 'completed' && currentDeliveryId && session.directContext?.length) {
+        session.directContext = session.directContext.filter(entry => entry.deliveryId !== currentDeliveryId);
+      }
       const answer = [...assistantItems.values()].filter(item => item.phase !== 'commentary').map(item => stripTaskStatus(item.text)).join('\n');
       this.rememberDirect(session, { question: contextText + text, answer: answer || `[${backend} turn ${outcome.status}]` });
       if (outcome.status === 'completed') {
@@ -2015,9 +2027,10 @@ class Controller extends EventEmitter {
     if (!session || this.blockedReason() || session.queueSending || this.connection !== 'ready' || session.queuePaused) return;
     setImmediate(() => {
       if (this.agents?.groupRuns.has(session.id) || this.blockedReason() || session.queueSending || this.connection !== 'ready' || session.queuePaused || !this.data.sessions.includes(session)) return;
-      let next = session.queue?.find(message => !message.agentReply) ||
-        session.queue?.find(message => this.canReceiveQueued(session, message));
-      if (!next || next.error) return;
+      const userNext = session.queue?.find(message => !message.agentReply);
+      let next = (userNext && !userNext.error) ? userNext
+        : session.queue?.find(message => message.agentReply && !message.error && this.canReceiveQueued(session, message));
+      if (!next) return;
       // A step the Secondary model split off waits while the last turn asks the user something ([task: needs-input]);
       // the user's answer runs first, and the steps go on after it (2026-11-06: step 2 ran past an open question).
       const waits = !!next.step && session.job?.status === 'needs-input';
@@ -2026,8 +2039,10 @@ class Controller extends EventEmitter {
         this.save(); this.changed(session);
       }
       if (waits) {
-        next = session.queue.find(message => !message.agentReply && !message.step);
-        if (!next || next.error) return;
+        const immediate = session.queue.find(message => !message.agentReply && !message.step);
+        next = (immediate && !immediate.error) ? immediate
+          : session.queue.find(message => message.agentReply && !message.error && this.canReceiveQueued(session, message));
+        if (!next) return;
       }
       if (this.busy) {
         if (!session.group || this.busy === session.id) return;

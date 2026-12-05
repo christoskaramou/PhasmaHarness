@@ -3214,3 +3214,37 @@ test('Hub sends work to a named bot in its own folder: inside the chat’s folde
   assert.equal(withdrawn.aborted, true);
   assert.equal(hub.busy, null);
 });
+
+test('Hub sees a visible agentResult card when a user message runs ahead of the queued reply, without duplicating it once the reply runs', async t => {
+  const { hub, session, agents, replies, assessments, calls, send } = await setup(t);
+  session.queuePaused = true;
+  replies.push(action('agent_work', { name: 'Scout', task: 'Check status.', resultHandling: 'review' }));
+  await send('Ask Scout to check status.');
+  const workerId = session.hubWorker;
+  const worker = agents.execution(workerId);
+  const work = agents.conversation(worker);
+  await until(() => worker.activeTurns.size);
+  session.queuePaused = true;
+  worker.notification({ method: 'item/completed', params: { threadId: work.threadId, turnId: work.turnId,
+    item: { id: randomUUID(), type: 'agentMessage', phase: 'final_answer', text: 'SCOUT-FINDING-77' } } });
+  worker.notification({ method: 'turn/completed', params: { threadId: work.threadId, turn: { id: work.turnId, status: 'completed' } } });
+  await until(() => work.delegation.delivered);
+
+  // User sends a follow-up while the worker's agentReply is still queued (queuePaused held it).
+  replies.push(answer('Scout reported the status.'));
+  assessments.push({ fulfilled: true, evidence: 'Checked.', gaps: [], reply: 'Confirmed the finding.' });
+  await send('What did Scout find?');
+  const userCall = calls.find(call => call.request.schema?.properties?.action && JSON.parse(call.request.prompt).conversation.some(entry => entry.text === 'What did Scout find?'));
+  const conversation = JSON.parse(userCall.request.prompt).conversation;
+  assert.ok(conversation.some(entry => entry.text.includes('SCOUT-FINDING-77')), 'Hub sees the un-replied agentResult card on the user turn');
+  assert.equal(conversation.filter(entry => entry.text.includes('SCOUT-FINDING-77')).length, 1);
+
+  // Wait for the queued agentReply review to settle; Hub's messages() deduplicates the agentResult card once its userMessage is added.
+  await until(() => session.items.some(item => item.type === 'userMessage' && item.deliveryId) && !hub.busy && !session.queue?.length);
+  assert.equal(session.items.filter(item => item.type === 'userMessage' && item.deliveryId).length, 1);
+  replies.push(answer('All clear.'));
+  await send('Anything else?');
+  const followUpConversation = JSON.parse(calls.at(-1).request.prompt).conversation;
+  const fullTexts = followUpConversation.filter(entry => entry.role === 'user' && entry.text.includes('SCOUT-FINDING-77'));
+  assert.equal(fullTexts.length, 1, 'agentResult card is not duplicated once its agentReply userMessage exists');
+});

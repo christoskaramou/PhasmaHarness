@@ -2,6 +2,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { summaryLine } = require('../tasks.cjs');
+const { agentResultText, coveredResultIds } = require('../job-reports.cjs');
 
 // Quick replies (2026-11-04, the user's design: "replies super fast and then checks"). The moment a user's message is
 // sent, the bot's Secondary model reads it in parallel with routing. When it can fully answer (a short question that
@@ -56,7 +57,8 @@ const FINAL = new Set(['passed', 'failed', 'blocked', 'not-checked', 'cancelled'
 
 const visibleText = item => item.type === 'userMessage'
   ? (item.fileMessage?.displayText ?? (item.content || []).filter(part => part.type === 'text').map(part => part.text).join('\n'))
-  : item.type === 'agentMessage' ? item.text || '' : '';
+  : item.type === 'agentMessage' ? item.text || ''
+  : item.type === 'agentResult' && !item.internal ? agentResultText(item) : '';
 
 module.exports = {
   // A queued message the Secondary model set an effort for, as it is sent: a restart mid-turn continues the stopped
@@ -93,8 +95,9 @@ module.exports = {
   readMessage(session, { text, mode, attached, running, question = null, except = null, abort = new AbortController() }) {
     const answerer = this.secondaryPick?.();
     if (!answerer) return Promise.resolve(null);
-    const conversation = session.items.filter(item => !item.pending && !item.queueState && visibleText(item).trim()).slice(-8)
-      .map(item => ({ role: item.type === 'userMessage' ? 'user' : 'assistant', text: visibleText(item).slice(0, 1500) }));
+    const covered = coveredResultIds(session.items);
+    const conversation = session.items.filter(item => !item.pending && !item.queueState && !covered.has(item) && visibleText(item).trim()).slice(-8)
+      .map(item => ({ role: item.type === 'agentMessage' ? 'assistant' : 'user', text: visibleText(item).slice(0, 1500) }));
     const main = this.resolveWorker?.(mode);
     // The messages it holds for later turns, under short ids it can drop them by.
     const held = this.heldMessages(session).filter(message => message !== except);

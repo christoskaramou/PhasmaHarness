@@ -339,6 +339,7 @@ module.exports = {
     }
     if (this.busy === session.id) this.busy = null;
     session.replyBudgetId = null;
+    session.replyAgentId = null;
     session.activeTaskId = null;
     this.changed();
     this.settle(session);

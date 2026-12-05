@@ -1,6 +1,7 @@
 const { WORKER_INSTRUCTIONS } = require('../worker-instructions.cjs');
 const { CLAUDE_MODEL_WINDOWS } = require('./limits.cjs');
 const { stripTaskStatus } = require('../routing/task-state.cjs');
+const { agentResultText, coveredResultIds } = require('../job-reports.cjs');
 const { imageData } = require('../image-input.cjs');
 const { spawn } = require('node:child_process');
 const { spawnOwned, stopTree } = require('../process-tree.cjs');
@@ -838,9 +839,12 @@ function handoff(items, maxLength = 1000000, images = null, { trim = false } = {
     return number ? `[Image ${number} attached]` : '[Earlier image attachment]';
   };
   // A message that ended without running (Stop, dropped by the Secondary model: queueState) was never a request.
-  const messages = items.filter(i => (i.type === 'userMessage' && !i.queueState) || (i.type === 'agentMessage' && i.phase !== 'commentary')).map(i => ({
-    role: i.type === 'userMessage' ? 'user' : 'assistant',
-    text: i.type === 'userMessage' ? (i.contextText || '') + (i.content || []).map(c => c.type === 'text' ? c.text : imageText(i, c)).join('\n') : stripTaskStatus(i.text),
+  const covered = coveredResultIds(items);
+  const messages = items.filter(i => (i.type === 'userMessage' && !i.queueState) || (i.type === 'agentMessage' && i.phase !== 'commentary') ||
+    (i.type === 'agentResult' && !i.internal && !covered.has(i))).map(i => ({
+    role: i.type === 'agentMessage' ? 'assistant' : 'user',
+    text: i.type === 'userMessage' ? (i.contextText || '') + (i.content || []).map(c => c.type === 'text' ? c.text : imageText(i, c)).join('\n')
+      : i.type === 'agentResult' ? agentResultText(i) : stripTaskStatus(i.text),
   }));
   if (!messages.length) return '';
   const text = JSON.stringify(messages);

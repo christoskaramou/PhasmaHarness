@@ -2,6 +2,7 @@
 const { randomUUID } = require('node:crypto');
 const { normalizedUsage } = require('../job-budgets.cjs');
 const { stripTaskStatus } = require('../routing/task-state.cjs');
+const { agentResultText, coveredResultIds } = require('../job-reports.cjs');
 
 // Cold start (Settings → General). Providers keep a prompt cache for minutes to an hour (Anthropic 5 minutes or 1 hour,
 // OpenAI about 5–60 minutes, DeepSeek hours, Cursor unreported) and none reports when it expires, so the idle time is an
@@ -13,12 +14,17 @@ const { stripTaskStatus } = require('../routing/task-state.cjs');
 // or before the first reply) WINDOW stands in.
 const COLD_START_MINUTES = 30, COLD_START_PERCENT = 60, WINDOW = 200000, KEEP = 4;
 
-const chatMessages = items => items
+const chatMessages = items => {
+  const covered = coveredResultIds(items);
   // A message that ended without running (queueState: stopped, dropped) was never a request.
-  .filter(item => (item.type === 'userMessage' && !item.queueState) || (item.type === 'agentMessage' && item.phase !== 'commentary'))
-  .map(item => ({ id: item.id, role: item.type === 'userMessage' ? 'user' : 'assistant',
-    text: item.type === 'userMessage' ? (item.contextText || '') + (item.content || []).filter(part => part.type === 'text').map(part => part.text).join('\n')
-      : stripTaskStatus(item.text || '') }));
+  return items
+    .filter(item => (item.type === 'userMessage' && !item.queueState) || (item.type === 'agentMessage' && item.phase !== 'commentary') ||
+      (item.type === 'agentResult' && !item.internal && !covered.has(item)))
+    .map(item => ({ id: item.id, role: item.type === 'agentMessage' ? 'assistant' : 'user',
+      text: item.type === 'userMessage' ? (item.contextText || '') + (item.content || []).filter(part => part.type === 'text').map(part => part.text).join('\n')
+        : item.type === 'agentResult' ? agentResultText(item)
+        : stripTaskStatus(item.text || '') }));
+};
 
 // Summary calls count toward the chat's total; `last` stays the worker's own last call, the context size measured below.
 function addUsage(session, usage) {

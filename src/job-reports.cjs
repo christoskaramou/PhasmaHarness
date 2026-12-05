@@ -219,4 +219,33 @@ function verificationGaps(evidence) {
     .map(kind => `${LABELS[kind]}: host check ${String(evidence[kind].status || 'not-verified').replace(/-/g, ' ')}. Review the check evidence; no further worker retry was started.`);
 }
 
-module.exports = { KINDS, verification, verificationText, verificationGaps, batchReports, batchText };
+function agentResultText(item) {
+  if (!item || item.type !== 'agentResult' || item.internal) return '';
+  const header = `Result from ${item.agentName || 'agent'}${item.status ? ` (${item.status})` : ''}${item.superseded ? ' [superseded]' : ''}.`;
+  const error = item.error ? `\nError: ${item.error}` : '';
+  const body = (item.text || '').trim();
+  return `${header}${error}${body ? '\n\n' + body : ''}`;
+}
+
+function coveredResultIds(items) {
+  const deliveryIds = new Set();
+  const replyTexts = [];
+  for (const item of items || []) {
+    if (item?.type !== 'userMessage' || item.queueState || !item.agentReply) continue;
+    if (item.deliveryId) deliveryIds.add(item.deliveryId);
+    else {
+      const text = (item.content || []).filter(part => part.type === 'text').map(part => part.text).join('\n');
+      if (text) replyTexts.push(text);
+    }
+  }
+  return {
+    has(item) {
+      if (!item || item.type !== 'agentResult') return false;
+      if (item.deliveryId && deliveryIds.has(item.deliveryId)) return true;
+      if (item.sessionId && replyTexts.some(text => text.includes(`(${item.sessionId})`))) return true;
+      return false;
+    },
+  };
+}
+
+module.exports = { KINDS, verification, verificationText, verificationGaps, batchReports, batchText, agentResultText, coveredResultIds };

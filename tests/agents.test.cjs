@@ -4714,3 +4714,146 @@ test('non-Hub bots inherit Hub Codex state at startup and lazy-start their Codex
   complete(activeBot, chat, 'Done 2.');
   await until(() => !activeBot.busy);
 });
+
+test('sub-bot reports stay visible across Codex, CLI handoff, Secondary model and cold start without duplicating on the reply turn', async t => {
+  const { handoff } = require('../src/providers/claude.cjs');
+  const { agents, workspace } = await setup(t);
+  const lead = await agents.saveAgent({ name: 'Lead', instructions: 'Lead.', workspace, access: 'workspace-write', mode: 'terra-light', workerModel: 'chat' });
+  const leadBot = agents.controller(lead.id);
+  await agents.initializeController(leadBot);
+  const chat = agents.conversation(leadBot, true, workspace, 'workspace-write');
+  const workerProfile = await agents.tool(leadBot, chat, 'agent_create', { name: 'Scout', instructions: 'Inspect.' });
+  const worker = agents.execution(workerProfile.id);
+  await agents.initializeController(worker);
+
+  // Establish a Codex thread on the supervisor first.
+  await leadBot.send({ id: chat.id, text: 'Start the investigation.', mode: 'terra-light', task: 'off' });
+  complete(leadBot, chat, 'Delegating now.');
+  await until(() => !leadBot.busy);
+
+  // Pause the supervisor's queue so a user turn runs BEFORE the queued agentReply executes.
+  chat.queuePaused = true;
+  agents.delegate(leadBot, chat, worker.agentId, 'Inspect widget.js');
+  const work = agents.conversation(worker);
+  await until(() => worker.activeTurns.size);
+  complete(worker, work, 'Scout found bug XYZ-42 in widget.js:19.');
+  await until(() => work.delegation.delivered);
+
+  const card = chat.items.find(item => item.type === 'agentResult');
+  assert.ok(card, 'visible agentResult card is saved in supervisor chat');
+  assert.ok(chat.directContext.some(entry => entry.deliveryId === card.deliveryId && entry.answer.includes('XYZ-42')),
+    'Codex directContext retains the report while the reply turn has not run');
+
+  // CLI handoff includes the un-replied visible report card and excludes internal comparison receipts.
+  const hiddenCard = { id: 'hidden', type: 'agentResult', internal: true, agentName: 'Hidden', status: 'completed', text: 'SECRET-INTERNAL' };
+  const cliHistory = handoff([...chat.items, hiddenCard]);
+  assert.match(cliHistory, /XYZ-42/);
+  assert.doesNotMatch(cliHistory, /SECRET-INTERNAL/);
+
+  // Secondary model readMessage also sees the visible report card before the reply turn runs.
+  let secondaryPrompt = null;
+  leadBot.secondaryPick = () => ({ id: 'terra-light', provider: 'codex', model: 'gpt-5.6-terra', effort: 'low', label: 'Terra light' });
+  leadBot.smartRouter.complete = async request => {
+    secondaryPrompt = JSON.parse(request.prompt);
+    return { decision: { kind: 'pass', text: '', stop: false, effort: 'none', when: 'now', deliver: 'now', drop: [] } };
+  };
+  await leadBot.readMessage(chat, { text: 'What did Scout find?', mode: 'terra-light', attached: false, running: false });
+  assert.ok(secondaryPrompt.conversation.some(entry => entry.text.includes('XYZ-42')), 'Secondary model sees the visible agentResult card');
+
+  // Cold-start summarization also includes an un-replied visible agentResult card (and skips internal receipts).
+  const coldSummaries = [];
+  leadBot.smartRouter.complete = async request => {
+    coldSummaries.push(JSON.parse(request.prompt));
+    return { decision: { summary: 'Cold summary.' }, usage: { inputTokens: 100, cachedInputTokens: 0, outputTokens: 10 } };
+  };
+  const coldSession = {
+    ...chat,
+    items: [
+      ...chat.items,
+      hiddenCard,
+      { id: 'u-1', type: 'userMessage', content: [{ type: 'text', text: 'Follow up 1' }] },
+      { id: 'a-1', type: 'agentMessage', phase: 'final_answer', text: 'Answer 1' },
+      { id: 'u-2', type: 'userMessage', content: [{ type: 'text', text: 'Follow up 2' }] },
+      { id: 'a-2', type: 'agentMessage', phase: 'final_answer', text: 'Answer 2' },
+    ],
+    threadId: 'thread-cold',
+    codexTurnEndedAt: Date.now() - 45 * 60000,
+    usage: { last: { inputTokens: 150000, cachedInputTokens: 0, outputTokens: 10 }, modelContextWindow: 200000 },
+    coldSummary: '',
+    coldSummaryThrough: null,
+  };
+  await leadBot.coldStart(coldSession, { id: 'terra-light', provider: 'codex', model: 'gpt-5.6-terra', effort: 'low' }, 'codex', 'next', new AbortController());
+  assert.ok(coldSummaries.some(chunk => chunk.messages.some(m => m.text.includes('XYZ-42'))), 'cold start includes visible agentResult card');
+  assert.equal(coldSummaries.some(chunk => chunk.messages.some(m => m.text.includes('SECRET-INTERNAL'))), false, 'cold start excludes internal receipts');
+  leadBot.secondaryPick = () => null;
+
+  // User turn jumps ahead on Codex: Codex still sees the report via directContext.
+  await leadBot.send({ id: chat.id, text: 'Summarize what Scout reported.', mode: 'terra-light', task: 'off' });
+  const jumpedTurn = leadBot.client.calls.filter(call => call.method === 'turn/start').at(-1);
+  assert.match(jumpedTurn.params.input[0].text, /XYZ-42/, 'Codex user turn sees the sub-bot report card');
+  complete(leadBot, chat, 'Scout reported XYZ-42.');
+  // Let the previously queued reply for XYZ-42 drain before starting the next delegation.
+  await until(() => leadBot.activeTurns.has(chat.id));
+  complete(leadBot, chat, 'Acknowledged XYZ-42.');
+  await until(() => !leadBot.busy && !chat.queue?.length);
+
+  // Normal path (no jump-ahead): when the queued agentReply turn runs on Codex, it is NOT duplicated via directContext.
+  agents.delegate(leadBot, chat, worker.agentId, 'Inspect gizmo.js');
+  await until(() => worker.activeTurns.size);
+  complete(worker, work, 'Scout found GIZMO-99.');
+  await until(() => leadBot.activeTurns.has(chat.id));
+  const replyTurn = leadBot.client.calls.filter(call => call.method === 'turn/start').at(-1);
+  const occurrences = replyTurn.params.input[0].text.match(/GIZMO-99/g)?.length || 0;
+  assert.equal(occurrences, 1, 'normal agentReply turn receives the report once, without directContext duplication');
+  complete(leadBot, chat, 'Acknowledged the second report.');
+  await until(() => !leadBot.busy);
+
+  // Once the agentReply userMessage exists in chat.items, handoff does not duplicate the agentResult card.
+  const fullHandoff = handoff(chat.items);
+  assert.equal(fullHandoff.match(/GIZMO-99/g)?.length || 0, 1, 'handoff deduplicates agentResult covered by its agentReply userMessage');
+});
+
+test('supervisor reads its own worker sub-bot report immediately while four other workers fill background slots, and stuck queues do not stall reports', async t => {
+  const { agents, workspace } = await setup(t);
+  const lead = await agents.saveAgent({ name: 'Lead', instructions: 'Lead.', workspace, access: 'workspace-write', mode: 'terra-light', workerModel: 'chat' });
+  const leadBot = agents.controller(lead.id);
+  await agents.initializeController(leadBot);
+  const chat = agents.conversation(leadBot, true, workspace, 'workspace-write');
+  const workers = [];
+  for (const name of ['W1', 'W2', 'W3', 'W4', 'W5']) {
+    const profile = await agents.tool(leadBot, chat, 'agent_create', { name, instructions: 'Build one part.' });
+    const execution = agents.execution(profile.id);
+    await agents.initializeController(execution);
+    workers.push(execution);
+  }
+  workers.forEach((worker, index) => agents.delegate(leadBot, chat, worker.agentId, `Build part ${index + 1}.`));
+  await until(() => workers.slice(0, 4).every(worker => worker.activeTurns.size));
+  assert.equal(agents.backgroundSlots.size, 4);
+
+  // W1 finishes: W5 fills the 4th worker slot AND leadBot immediately starts reading W1's report.
+  complete(workers[0], agents.conversation(workers[0]), 'PART-1-READY');
+  await until(() => workers[4].activeTurns.size && leadBot.activeTurns.has(chat.id));
+  assert.equal(agents.backgroundSlots.size, 4, 'supervisor reading its own sub-bot report does not steal a worker slot');
+  const leadTurn = leadBot.client.calls.filter(call => call.method === 'turn/start').at(-1);
+  assert.match(leadTurn.params.input[0].text, /PART-1-READY/);
+  complete(leadBot, chat, 'Reviewed part 1.');
+  await until(() => !leadBot.busy);
+
+  // An errored item at the head of a chat's queue does not block a healthy sub-bot report behind it,
+  // and a stuck queue on an earlier session does not stop pump() from settling another session.
+  const stuckSession = leadBot.create(workspace, 'workspace-write');
+  stuckSession.queue = [{ id: 'stuck-err', text: 'Failed user msg', images: [], mode: 'terra-light', task: 'off', error: 'Previous failure' }];
+  // Move stuckSession before chat in leadBot.data.sessions so pump() encounters it first.
+  leadBot.data.sessions = [stuckSession, ...leadBot.data.sessions.filter(s => s !== stuckSession)];
+  chat.queue = [
+    { id: 'bad-user', text: 'Failed msg', images: [], mode: 'terra-light', task: 'off', error: 'Previous error' },
+    { id: 'good-report', text: 'LATE-REPORT-OK', images: [], mode: 'terra-light', task: 'off', agentReply: true,
+      agentResult: { deliveryId: 'late-1', agentId: workers[0].agentId, status: 'completed', report: 'LATE-REPORT-OK' } },
+  ];
+  agents.pump();
+  await until(() => leadBot.activeTurns.has(chat.id));
+  const lateTurn = leadBot.client.calls.filter(call => call.method === 'turn/start').at(-1);
+  assert.match(lateTurn.params.input[0].text, /LATE-REPORT-OK/);
+  complete(leadBot, chat, 'Handled late report.');
+  await until(() => !leadBot.busy);
+});
