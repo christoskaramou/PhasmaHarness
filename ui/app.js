@@ -1300,7 +1300,7 @@ function renderSubBots(section, ownerId, reset = false) {
     box.addEventListener('input', event => event.stopPropagation());
     const name = element('span', 'subbot-name', agent.name);
     const busy = !!(agent.busy || fleetState?.agentStates?.[agent.id]?.busy || fleetState?.executionStates?.[agent.id]?.busy);
-    const parts = [SUBBOT_ROLE_LABELS[agent.role], parentName ? `under ${parentName}` : null, busy ? 'Working' : null].filter(Boolean);
+    const parts = [SUBBOT_ROLE_LABELS[agent.role], agent.transient ? 'Transient' : null, parentName ? `under ${parentName}` : null, busy ? 'Working' : null].filter(Boolean);
     label.append(box, name);
     if (parts.length) label.append(element('span', 'hint subbot-meta', parts.join(' · ')));
     item.append(label);

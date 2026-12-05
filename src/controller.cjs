@@ -1233,6 +1233,7 @@ class Controller extends EventEmitter {
     session.userTurn = !agentReply && !routineRun && !wikiTaskId;
     session.replyBudgetId = agentReply ? this.agents?.budgets.forMessage(session, { agentResult, agentMail })?.id || null : null;
     session.replyAgentId = agentReply ? agentResult?.agentId || null : null;
+    session.replyOwnSubBot = !!(agentReply && (agentResult?.ownSubBot || this.agents?.isOwnSubBotResult(this, agentResult?.agentId)));
     // The user's message is their reaction to the exchange before it, which the chat scanner reads in the background. A
     // failover re-send is the same message again, not a reaction.
     if (session.userTurn && !failover)
@@ -1549,7 +1550,7 @@ class Controller extends EventEmitter {
     this.stopping.delete(id);
     if (task && FINAL.has(task.state)) task.summary = summaryLine(task);
     if (this.busy === id && !this.gate) this.busy = null;
-    if (!this.gate) { session.activeTaskId = null; session.replyAgentId = null; }
+    if (!this.gate) { session.activeTaskId = null; session.replyAgentId = null; session.replyOwnSubBot = false; }
     this.changed();
     this.settle(session);
     error.turnFailed = true;

@@ -2207,8 +2207,8 @@ test('new and existing Codex chats expose agent tools through a session-bound MC
   assert.equal(started.params.config['features.multi_agent'], false, 'untracked agent chats must not expose provider-native subagents');
   assert.match(started.params.developerInstructions, /MUST call agent_create and confirm its returned id/);
   const server = started.params.config['mcp_servers.phasma_harness'];
-  assert.deepEqual(server.enabled_tools, ['agent_revise', 'agent_transfer_owner', 'agents_list', 'agent_models', 'agent_create', 'agent_delegate', 'agent_read_context', 'agent_stop', 'agent_set_access', 'agent_message', 'agent_artifact', 'routine', 'routines_report', 'harness_check_update', 'harness_restart', 'read_settings', 'write_settings', 'memory_note', 'ask_advisor', 'request_review', 'image_list', 'image_ask', 'image_read', 'connector_tools', 'connector_call', 'router_read_output']);
-  assert.ok(!MCP_TOOLS.some(tool => tool.name === 'agent_delete') && !claudeAllowedHelpers('danger-full-access').includes('mcp__phasma_harness__agent_delete'));
+  assert.deepEqual(server.enabled_tools, ['agent_revise', 'agent_transfer_owner', 'agents_list', 'agent_models', 'agent_create', 'agent_delegate', 'agent_read_context', 'agent_stop', 'agent_delete', 'agent_set_access', 'agent_message', 'agent_artifact', 'routine', 'routines_report', 'harness_check_update', 'harness_restart', 'read_settings', 'write_settings', 'memory_note', 'ask_advisor', 'request_review', 'image_list', 'image_ask', 'image_read', 'connector_tools', 'connector_call', 'router_read_output']);
+  assert.ok(MCP_TOOLS.some(tool => tool.name === 'agent_delete') && claudeAllowedHelpers('danger-full-access').includes('mcp__phasma_harness__agent_delete'));
   assert.equal(server.env.PHASMA_SESSION_ID, source.id);
   assert.equal(server.env.ELECTRON_RUN_AS_NODE, '1');
   assert.ok(MCP_TOOLS.some(tool => tool.name === 'agent_create'));
@@ -3042,21 +3042,20 @@ test('all provider bridges can change another agent access and stop it, but neve
     const stopped = await primary.bridgeTool(source.id, 'agent_stop', { agentId: worker.agentId });
     assert.equal(stopped.status, 'stopped');
     assert.equal(chat.queuePaused, true);
-    await assert.rejects(primary.bridgeTool(source.id, 'agent_delete', { agentId: worker.agentId }), /Only agent tools|Unsupported or inactive/);
+    await assert.rejects(primary.bridgeTool(source.id, 'agent_delete', { agentId: worker.agentId }), /Hub cannot delete agents/);
     assert.ok(agents.profile(worker.agentId));
     assert.equal(readSessionData(worker.filename).sessions[0].items[0].text, 'Conversation retained for recovery.');
   }
   source.activeProvider = 'codex'; complete(primary, source);
 });
 
-test('no agent can delete another agent; only the user can', async t => {
+test('Hub and unrelated bots cannot delete top-level agents or other bots’ sub-bots; only the user or the owning parent bot can', async t => {
   const { agents, primary, workspace, add } = await setup(t);
   const worker = await add('Target');
   const source = primary.create(workspace, 'danger-full-access');
   await start(primary, source);
-  await assert.rejects(primary.bridgeTool(source.id, 'agent_delete', { agentId: worker.agentId }), /Only agent tools/);
-  assert.ok(agents.profile(worker.agentId), 'the agent survives the request');
-  assert.ok(!require('../src/tools/agent-tools.cjs').TOOLS.some(tool => tool.name === 'agent_delete'), 'agents are not offered a delete tool');
+  await assert.rejects(primary.bridgeTool(source.id, 'agent_delete', { agentId: worker.agentId }), /Hub cannot delete agents/);
+  assert.ok(agents.profile(worker.agentId), 'the top-level agent survives the Hub delete attempt');
   complete(primary, source);
   await until(() => !primary.busy);
 
@@ -3075,7 +3074,7 @@ test('named agents can stop Main and change its access but cannot delete Main', 
   await until(() => !primary.busy);
   assert.equal(main.queuePaused, true);
   assert.ok(primary.client.calls.some(call => call.method === 'turn/interrupt' && call.params.threadId === main.threadId));
-  await assert.rejects(manager.bridgeTool(source.id, 'agent_delete', { agentId: 'main' }), /Only agent tools/);
+  await assert.rejects(manager.bridgeTool(source.id, 'agent_delete', { agentId: 'main' }), /only delete your own sub-bots/);
   await assert.rejects(manager.bridgeTool(source.id, 'agent_set_access', { agentId: 'main', access: 'read-only' }), /different workspace/);
   complete(manager, source);
   manager.permissions(source.id, 'danger-full-access');
@@ -4918,4 +4917,103 @@ test('a paused-budget reply never head-of-line blocks active reports, and stale 
     'only the genuinely resumable limit-paused review remains queued; all stale paused/missing-budget items were dropped');
   assert.ok(chat.items.some(item => item.id === 'agent-result-drop-cancelled'),
     'the visible agentResult card stays in chat history after its stale queued reply is dropped');
+});
+
+test('transient sub-bots auto-delete after returning while persistent sub-bots stay, and parent bots can delete only their own idle sub-bots', async t => {
+  const { agents, primary, workspace } = await setup(t);
+  const lead = await agents.saveAgent({ name: 'Lead', instructions: 'Lead.', workspace, access: 'workspace-write', mode: 'terra-light', workerModel: 'chat' });
+  const other = await agents.saveAgent({ name: 'Other', instructions: 'Other.', workspace, access: 'workspace-write', mode: 'terra-light', workerModel: 'chat' });
+  const leadBot = agents.controller(lead.id), otherBot = agents.controller(other.id);
+  await Promise.all([agents.initializeController(leadBot), agents.initializeController(otherBot)]);
+  const chat = agents.conversation(leadBot, true, workspace, 'workspace-write');
+  const otherChat = agents.conversation(otherBot, true, workspace, 'workspace-write');
+  const hubChat = primary.create(workspace, 'workspace-write');
+
+  // Hub cannot create transient top-level bots; non-boolean transient is rejected.
+  await start(primary, hubChat);
+  assert.throws(() => agents.tool(primary, hubChat, 'agent_create', { name: 'BadHub', instructions: 'X', transient: true }), /Only sub-bots/);
+  assert.throws(() => agents.tool(leadBot, chat, 'agent_create', { name: 'BadFlag', instructions: 'X', transient: 'yes' }), /Invalid transient/);
+  complete(primary, hubChat, 'Done.');
+  await until(() => !primary.busy);
+
+  // Parent chooses a transient worker (auto-deletes after returning) and a persistent worker (stays for reuse).
+  await start(leadBot, chat);
+  const oneOff = await leadBot.bridgeTool(chat.id, 'agent_create', { name: 'OneOff', instructions: 'Inspect once.', transient: true });
+  const keeper = await leadBot.bridgeTool(chat.id, 'agent_create', { name: 'Keeper', instructions: 'Reusable worker.', transient: false });
+  assert.equal(oneOff.transient, true);
+  assert.equal(oneOff.role, 'worker');
+  assert.equal(keeper.transient, undefined);
+  assert.equal(keeper.role, 'worker');
+  const listed = agents.tool(leadBot, chat, 'agents_list', {});
+  assert.equal(listed.find(a => a.id === oneOff.id).transient, true);
+  assert.equal(listed.find(a => a.id === keeper.id).transient, undefined);
+  assert.match(agents.instructions(leadBot, chat), /transient: true/);
+  assert.match(agents.instructions(leadBot, chat), /agent_delete/);
+
+  // Before running any task, a transient sub-bot is NOT deleted.
+  agents.pump();
+  assert.ok(agents.profile(oneOff.id), 'unused transient sub-bot waits for its task');
+
+  // Queue TWO tasks to the transient sub-bot: it finishes both before deleting itself.
+  const oneOffExec = agents.execution(oneOff.id);
+  const keeperExec = agents.execution(keeper.id);
+  await Promise.all([agents.initializeController(oneOffExec), agents.initializeController(keeperExec)]);
+  agents.delegate(leadBot, chat, oneOff.id, 'First one-off check.');
+  agents.delegate(leadBot, chat, oneOff.id, 'Second one-off check.');
+  agents.delegate(leadBot, chat, keeper.id, 'Persistent work.');
+  complete(leadBot, chat, 'Dispatched.');
+  await until(() => !leadBot.busy && oneOffExec.activeTurns.size && keeperExec.activeTurns.size);
+
+  // While keeper is busy, parent cannot delete it yet.
+  await start(leadBot, chat);
+  await assert.rejects(leadBot.bridgeTool(chat.id, 'agent_delete', { agentId: keeper.id }), /is running/);
+  complete(leadBot, chat, 'Waiting.');
+  await until(() => !leadBot.busy);
+
+  // Complete first task on transient sub-bot: still has second queued task, so it stays alive.
+  const oneOffWork = agents.conversation(oneOffExec);
+  complete(oneOffExec, oneOffWork, 'TRANSIENT-PART-1');
+  await until(() => leadBot.activeTurns.has(chat.id));
+  complete(leadBot, chat, 'Got part 1.');
+  await until(() => !leadBot.busy && oneOffExec.activeTurns.size);
+  assert.ok(agents.profile(oneOff.id), 'transient sub-bot stays alive until all its queued tasks finish');
+
+  // Complete second task: report reaches parent AND transient sub-bot auto-deletes!
+  complete(oneOffExec, oneOffWork, 'TRANSIENT-PART-2');
+  await until(() => !agents.profile(oneOff.id) && leadBot.activeTurns.has(chat.id));
+  assert.equal(agents.profile(oneOff.id), undefined, 'transient sub-bot is automatically deleted after returning');
+  const reportCard = chat.items.findLast(item => item.type === 'agentResult' && item.text.includes('TRANSIENT-PART-2'));
+  assert.ok(reportCard, 'parent chat retains the visible report card after transient sub-bot deletion');
+  const leadReplyTurn = leadBot.client.calls.filter(call => call.method === 'turn/start').at(-1);
+  assert.match(leadReplyTurn.params.input[0].text, /TRANSIENT-PART-2/, 'parent receives the report after auto-deletion');
+  complete(leadBot, chat, 'Processed transient part 2.');
+  await until(() => !leadBot.busy);
+
+  // Persistent sub-bot completes and STAYS around after returning.
+  const keeperWork = agents.conversation(keeperExec);
+  complete(keeperExec, keeperWork, 'KEEPER-DONE');
+  await until(() => leadBot.activeTurns.has(chat.id));
+  complete(leadBot, chat, 'Processed keeper.');
+  await until(() => !leadBot.busy);
+  assert.ok(agents.profile(keeper.id), 'persistent sub-bot stays after returning');
+
+  // Ownership boundaries for agent_delete:
+  // 1) Another bot cannot delete Lead's sub-bot, top-level bots, or Main.
+  await start(otherBot, otherChat);
+  await assert.rejects(otherBot.bridgeTool(otherChat.id, 'agent_delete', { agentId: keeper.id }), /only delete your own sub-bots/);
+  await assert.rejects(otherBot.bridgeTool(otherChat.id, 'agent_delete', { agentId: lead.id }), /only delete your own sub-bots/);
+  await assert.rejects(otherBot.bridgeTool(otherChat.id, 'agent_delete', { agentId: other.id }), /Choose another agent/);
+  complete(otherBot, otherChat, 'Done.');
+  await until(() => !otherBot.busy);
+
+  // 2) Inactive call cannot delete even an own sub-bot.
+  await assert.rejects(leadBot.bridgeTool(chat.id, 'agent_delete', { agentId: keeper.id }), /no active turn/);
+
+  // 3) Parent bot CAN delete its own idle sub-bot during an active turn.
+  await start(leadBot, chat);
+  const deleted = await leadBot.bridgeTool(chat.id, 'agent_delete', { agentId: keeper.id });
+  assert.deepEqual(deleted, { agentId: keeper.id, name: 'Keeper', status: 'deleted' });
+  assert.equal(agents.profile(keeper.id), undefined, 'parent bot deleted its own idle sub-bot');
+  complete(leadBot, chat, 'Cleaned up Keeper.');
+  await until(() => !leadBot.busy);
 });

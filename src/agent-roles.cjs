@@ -154,8 +154,10 @@ function roleInstructions(agents, controller, profile) {
   return '\nWorker sub-bots are on for you: the user turned on Workers for this bot, which is their explicit request for delegation ' +
     '(the exception in "one agent unless delegation requested"). You are the supervisor, and workers run at a cheaper setting. When a request has two or ' +
     'more independent parts that each need more than a few edits, give each part to a worker with agent_delegate; do only small, ' +
-    'single-part edits yourself. Split so workers do not edit the same files. Reuse an idle worker from agents_list (role worker, ' +
-    'worksFor you) before creating one; create one with agent_create without mode or effort, so Harness gives it the Workers model. ' +
+    'single-part edits yourself. Split so workers do not edit the same files. Reuse a suitable idle persistent worker from agents_list (role worker, ' +
+    'worksFor you) when one fits; otherwise create one with agent_create without mode or effort (so Harness gives it the Workers model) and choose the type you need: ' +
+    'pass transient: true for a one-off sub-bot that deletes itself automatically after returning its result, or omit it / transient: false for a persistent sub-bot kept for reuse. ' +
+    'You can also delete any of your own idle sub-bots when no longer needed using agent_delete. ' +
     'Workers see only the task you send, not the user\'s request: give each a complete, self-contained task with the user\'s exact ' +
     'requirements for its part (exports, behavior, edge cases, file paths and tests), and say that missing folders are new. ' +
     'Any number may work at once: dispatch every part, then finish your turn; each result comes back to you as a new turn. Review and ' +
@@ -170,7 +172,7 @@ function supervisorTurnNote(agents, controller) {
   if (profile?.role || controller.isCoordinator?.() || !workersEnabled(agents, controller)) return '';
   const advisorNote = controller.hasAdvisor?.() ? ' Use ask_advisor only when stuck, never to review a plan.' : '';
   return '[Harness: Workers are on for this bot, the user\'s request for delegation. Before editing, list this request\'s independent ' +
-    'parts. If two or more each need more than a few edits, give each to a worker (agents_list, agent_create, agent_delegate) with a ' +
+    'parts. If two or more each need more than a few edits, give each to a worker (agents_list, agent_create with transient: true for one-off work or false to keep for reuse, agent_delegate; agent_delete to remove idle sub-bots) with a ' +
     'complete task: the user\'s exact requirements for that part, since workers never see this message. Then finish your turn; do ' +
     `only small single-part edits yourself.${advisorNote}]\n\n`;
 }
