@@ -1800,6 +1800,9 @@ function chatModels(controller, { flagFirst = true, verdict = 'avoided', escalat
     // The same checker also reads each response as it ends; it accepts them all here.
     if (request.schema === require('../src/critique.cjs').SCHEMA)
       return { decision: { verdict: 'accept', findings: [] } };
+    // Daily dreaming is independent of the chat checker; answer empty so scanner tests inspect only scan/escalation calls.
+    if (request.schema === require('../src/dream.cjs').SCHEMA)
+      return { decision: { actions: [] } };
 
     calls.push({ schema: request.schema, preset: preset.id, prompt: JSON.parse(request.prompt) });
     if (request.schema === chatScan.ESCALATION_SCHEMA)

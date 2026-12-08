@@ -3,6 +3,7 @@
 // enough new evidence, the strongest model reviews the project's memory across its chats in the background. Its rules go
 // on trial, its notes join the notes, and each change posts a notice with Undo in the chat whose task settled. These are
 // Controller methods (see ../controller.cjs); `this` is the Controller.
+const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { redact } = require('../log.cjs');
@@ -12,6 +13,11 @@ const chatScan = require('../chat-scan.cjs');
 const trials = require('../trials.cjs');
 
 const sentence = text => (/[.!?]$/.test(text) ? text : `${text}.`);
+const projectKey = workspace => {
+  let resolved = workspace;
+  try { resolved = fs.realpathSync(workspace); } catch { resolved = path.resolve(workspace); }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+};
 
 // Settings → General → Dream model, one for every bot: the model picked there while it is usable, else Hub's model at its
 // highest effort.
@@ -24,7 +30,8 @@ function dreamPreset(controller) {
     const picked = owner.catalog().find(p => p.worker && p.id === id);
     return picked && owner.available(picked) && !owner.limits?.limited(picked.provider || 'codex', picked.model) ? picked : null;
   }
-  return owner.strongestPreset();
+  // "hub" is Hub's own model at its highest effort — never Hub's Secondary model.
+  return typeof owner.higherEffort === 'function' ? owner.higherEffort() : owner.strongestPreset?.() || null;
 }
 
 module.exports = {
@@ -40,7 +47,7 @@ module.exports = {
 
   // Settings > General > Dream now: a dream for the open chat's project, without the once-a-day wait, the five-new-items
   // minimum or the Dream switch (the user asked for this one). It still needs something unread, a usable model and room in
-  // the background usage limit, and still reads chats only with the chat checker's consent. Resolves to the run's record.
+  // the background usage limit. Resolves to the run's record.
   async dreamNow(id) {
     const session = this.session(id);
     const started = this.startDream(session, { manual: true });
@@ -79,17 +86,14 @@ module.exports = {
     const state = dream.readDreams(root);
     const ruleRecords = trials.readRules(root);
     const notes = chatScan.readNotes(root);
-    // Chats are read only with the user's consent to chat reading (a Secondary model saved for Hub, or, while none is
-    // saved, the checker picked before Secondary models; and Find rules from your replies on); otherwise the dream works
-    // from lessons alone. The old router standing in for an unsaved Secondary model is not consent, and Off is a refusal.
-    const consent = owner.secondarySaved?.() ? owner.secondaryPick() : this.sharedChatScanner();
-    const readChats = !!consent && owner.data.settings.scanReplies !== false;
+    // Automatic dreams honor "Find rules from your replies" Off (working from lessons alone); manual "Dream now" reads
+    // project chats directly. Neither depends on Hub's or any bot's Secondary model.
+    const readChats = manual || owner.data.settings.scanReplies !== false;
     const sessions = readChats ? this.projectSessions(project) : [];
     const input = dream.dreamInput({ sessions, lessons: readLessons(root), rules: this.learnedRules(project, ruleRecords), ruleRecords, notes,
       since: state.lastAt, read: state.read, earlier: state.earlier });
     if (input.newEvidence < (manual ? 1 : dream.MIN_NEW))
-      return { skipped: manual ? `Nothing new to read in ${path.basename(project)}${readChats ? '' : ' (your replies are read only while Hub has a Secondary model)'}.`
-        : 'Not enough new evidence yet.' };
+      return { skipped: manual ? `Nothing new to read in ${path.basename(project)}.` : 'Not enough new evidence yet.' };
     if (!dream.claimDream(root, Date.now(), manual))
       return { skipped: 'A dream already ran today.' };
 
@@ -126,10 +130,10 @@ module.exports = {
 
   // The chats of every agent whose project is this one (batch copies count toward their source project).
   projectSessions(project) {
-    // A bot whose own Secondary model is Off (saved or inherited) keeps its chats out of the dream.
-    const controllers = (this.agents?.allControllers?.() || [this]).filter(controller => controller.data?.settings?.secondaryModel !== 'off');
+    const target = projectKey(project);
+    const controllers = this.agents?.allControllers?.() || [this];
     return controllers.flatMap(controller => controller.data?.sessions || [])
-      .filter(session => !session.archived && session.workspace && this.lessonWorkspace(session.workspace) === project);
+      .filter(session => !session.archived && session.workspace && projectKey(this.lessonWorkspace(session.workspace)) === target);
   },
 
   // One checked action: what it changed, for the run record, or null when nothing changed.

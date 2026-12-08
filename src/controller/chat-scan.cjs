@@ -192,7 +192,7 @@ module.exports = {
     return this.secondaryPick();
   },
 
-  // The checker saved for the whole app before Secondary models; dreaming (per project, across bots) still reads it.
+  // The checker saved for the whole app before Secondary models; secondaryChoice still reads it when never saved.
   sharedChatScanner() {
     const owner = this.agents?.primary || this;
     const picked = owner.chatScanChoices().find(p => p.id === owner.data.settings.chatScanModel);

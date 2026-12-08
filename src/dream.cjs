@@ -162,39 +162,74 @@ function chatExchanges(session, since) {
 // `read` holds each chat's read position; `since` (the last dream) only decides which lessons count as new.
 function dreamInput({ sessions = [], lessons = [], rules = '', ruleRecords = [], notes = [], since = 0, read = {}, earlier = [], now = Date.now() }) {
   const sources = new Map();
-  const earlierEntries = earlier.map((entry, index) => {
-    const source = `earlier-${index + 1}`;
-    sources.set(source, { text: `${entry.problem}\n${entry.moment}`, earlier: entry });
-    return { source, problem: entry.problem, quote: entry.moment, seenOn: day(entry.at) };
-  });
-  const lessonEntries = lessons.slice(0, 15).map((record, index) => {
-    const source = `lesson-${index + 1}`;
-    const entry = { source, goal: clip(redact(record.goal || ''), 300), seen: record.seen || 1,
-      failures: (record.failures || []).map(failure => ({ check: failure.check, output: clip(redact(failure.excerpt || ''), 300) })) };
-    sources.set(source, { text: [entry.goal, ...entry.failures.flatMap(failure => [failure.check, failure.output])].join('\n'), lesson: record });
-    return entry;
-  });
-
-  // The chat waiting longest first, until the budget is spent; each chat is one source. A chat left out keeps its position.
-  const chats = [];
-  const positions = {};
-  let size = JSON.stringify([lessonEntries, earlierEntries]).length;
   const floor = now - READ_WINDOW_MS;
   const unreadChats = sessions.map(session => ({ session, ...chatExchanges(session, Math.max(read[session.id] || 0, floor)) }))
     .filter(chat => chat.exchanges.length);
   const ordered = [...unreadChats].sort((a, b) => a.exchanges[0].at - b.exchanges[0].at);
+
+  // Reserve room for the oldest unread exchange so large lessons/earlier lists never starve chats or exceed MATERIAL_LIMIT.
+  const firstChatMin = ordered.length
+    ? { source: 'chat-1', exchanges: [{ agent: ordered[0].exchanges[0].agent, user: ordered[0].exchanges[0].user }] }
+    : null;
+  const materialLength = (l, e, c) => JSON.stringify([l, e, c]).length;
+  const reserved = firstChatMin ? [firstChatMin] : [];
+
+  const earlierCandidates = earlier.map(entry => ({
+    raw: entry,
+    body: { problem: entry.problem, quote: entry.moment, seenOn: day(entry.at) },
+    text: `${entry.problem}\n${entry.moment}`,
+  }));
+  const lessonCandidates = lessons.slice(0, 15).map(record => {
+    const body = { goal: clip(redact(record.goal || ''), 300), seen: record.seen || 1,
+      failures: (record.failures || []).map(failure => ({ check: failure.check, output: clip(redact(failure.excerpt || ''), 300) })) };
+    return {
+      raw: record,
+      body,
+      text: [body.goal, ...body.failures.flatMap(failure => [failure.check, failure.output])].join('\n'),
+    };
+  });
+
+  // Pack lessons and earlier mistakes round-robin within MATERIAL_LIMIT (leaving room for `reserved`), preserving order.
+  const lessonEntries = [];
+  const earlierEntries = [];
+  const maxSteps = Math.max(lessonCandidates.length, earlierCandidates.length);
+  for (let i = 0; i < maxSteps; i++) {
+    if (i < lessonCandidates.length) {
+      const candidate = { source: `lesson-${lessonEntries.length + 1}`, ...lessonCandidates[i].body };
+      if (materialLength([...lessonEntries, candidate], earlierEntries, reserved) <= MATERIAL_LIMIT) {
+        lessonEntries.push(candidate);
+        sources.set(candidate.source, { text: lessonCandidates[i].text, lesson: lessonCandidates[i].raw });
+      }
+    }
+    if (i < earlierCandidates.length) {
+      const candidate = { source: `earlier-${earlierEntries.length + 1}`, ...earlierCandidates[i].body };
+      if (materialLength(lessonEntries, [...earlierEntries, candidate], reserved) <= MATERIAL_LIMIT) {
+        earlierEntries.push(candidate);
+        sources.set(candidate.source, { text: earlierCandidates[i].text, earlier: earlierCandidates[i].raw });
+      }
+    }
+  }
+
+  // The chat waiting longest first, until the budget is spent; each chat is one source. A chat left out keeps its position.
+  const chats = [];
+  const positions = {};
   for (const { session, exchanges } of ordered) {
     const source = `chat-${chats.length + 1}`;
-    const entry = { source, exchanges: exchanges.map(({ agent, user }) => ({ agent, user })) };
-    const length = JSON.stringify(entry).length;
-    if (size + length > MATERIAL_LIMIT)
-      break;
+    let picked = exchanges;
+    let entry = { source, exchanges: picked.map(({ agent, user }) => ({ agent, user })) };
+    if (materialLength(lessonEntries, earlierEntries, [...chats, entry]) > MATERIAL_LIMIT) {
+      if (chats.length > 0)
+        break;
+      while (picked.length > 1 && materialLength(lessonEntries, earlierEntries, [entry]) > MATERIAL_LIMIT) {
+        picked = picked.slice(0, -1);
+        entry = { source, exchanges: picked.map(({ agent, user }) => ({ agent, user })) };
+      }
+    }
 
-    size += length;
     chats.push(entry);
-    positions[session.id] = exchanges.at(-1).at;
+    positions[session.id] = picked.at(-1).at;
     sources.set(source, { text: entry.exchanges.flatMap(exchange => [exchange.agent, exchange.user]).join('\n'), session,
-      requests: exchanges.map(exchange => exchange.user) });
+      requests: entry.exchanges.map(exchange => exchange.user) });
   }
 
   const input = {
@@ -261,5 +296,5 @@ function checkDream(decision, { sources, memory, noteIds }) {
   });
 }
 
-module.exports = { RECORDS, PAGE, DREAM_EVERY_MS, MIN_NEW, MAX_ACTIONS, MAX_SEEN, MAX_EARLIER, READ_WINDOW_MS, SCHEMA, INSTRUCTIONS, readDreams, claimDream, due, saveRun,
+module.exports = { RECORDS, PAGE, DREAM_EVERY_MS, MIN_NEW, MATERIAL_LIMIT, MAX_ACTIONS, MAX_SEEN, MAX_EARLIER, READ_WINDOW_MS, SCHEMA, INSTRUCTIONS, readDreams, claimDream, due, saveRun,
   chatExchanges, dreamInput, checkDream };

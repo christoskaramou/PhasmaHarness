@@ -167,22 +167,19 @@ test('a due dream with enough evidence asks the strongest model once; its rule g
   assert.equal(calls.length, 1, 'not again the same day');
 });
 
-test('no dream without enough new evidence, without consent to read chats, in a comparison run, or past the background limit', async t => {
+test('no dream without enough new evidence, in a comparison run, or past the background limit', async t => {
   const root = tempRoot(t);
   let asked = 0;
   const base = {
     wikiStore: { ensure: () => ({ root }) }, comparisonOf: () => null, lessonWorkspace: workspace => workspace, agents: null,
     available: () => true, strongestPreset: () => ({ id: 'big', model: 'big' }), learnedRules: () => '', log: { warn() {} },
-    sharedChatScanner: () => ({ id: 'checker' }), data: { settings: {}, sessions: [chat('a', [user('One message', 10)])] }, smartRouter: { complete: async () => { asked++; return { decision: { actions: [] } }; } },
+    data: { settings: {}, sessions: [chat('a', [user('One message', 10)])] }, smartRouter: { complete: async () => { asked++; return { decision: { actions: [] } }; } },
   };
   Object.assign(base, methods);
   const session = { workspace: 'C:/project' };
   assert.equal(methods.maybeDream.call(base, session), null);
   assert.equal(dream.due(root), true, 'too little evidence leaves the dream due');
   base.data.sessions = chats;
-  assert.equal(methods.maybeDream.call({ ...base, sharedChatScanner: () => null }, session), null, 'chat checker Off: chats are not read');
-  assert.equal(methods.maybeDream.call({ ...base, data: { ...base.data, settings: { scanReplies: false } } }, session), null,
-    'Find rules from your replies off: chats are not read');
   assert.equal(methods.maybeDream.call({ ...base, comparisonOf: () => ({}) }, session), null);
   assert.equal(methods.maybeDream.call({ ...base, agents: { backgroundQuota: () => true } }, session), null);
   assert.equal(asked, 0);
@@ -190,37 +187,47 @@ test('no dream without enough new evidence, without consent to read chats, in a 
   assert.equal(asked, 1);
 });
 
-test('whether the dream reads chats comes from the saved chat checker setting, not a default', async t => {
-  const chatScanMethods = require('../src/controller/chat-scan.cjs');
-  const run = async (settings, secondary = {}) => {
+test('dreaming does not depend on Hub or per-bot Secondary models; scheduled dreams honor scanReplies Off while Dream now reads chats', async t => {
+  const run = async (settings, { manual = false, secondary = {} } = {}) => {
     const root = tempRoot(t);
     let asked = 0;
+    const session = { id: 's', workspace: 'C:/project', items: [] };
     const self = {
-      ...methods, chatScanChoices: chatScanMethods.chatScanChoices, sharedChatScanner: chatScanMethods.sharedChatScanner,
-      catalog: () => [{ id: 'claude-cli:claude-haiku-5-5:high', worker: true }, { id: 'big', worker: true }],
+      ...methods,
       wikiStore: { ensure: () => ({ root }) }, comparisonOf: () => null, lessonWorkspace: workspace => workspace, agents: null,
-      available: () => true, strongestPreset: () => ({ id: 'big', model: 'big' }), learnedRules: () => '', log: { warn() {} },
+      available: () => true, strongestPreset: () => ({ id: 'big', model: 'big', label: 'Big' }), learnedRules: () => '', log: { warn() {} },
+      session: () => session, save() {}, changed() {},
       data: { settings, sessions: chats }, smartRouter: { complete: async () => { asked++; return { decision: { actions: [] } }; } },
       ...secondary,
     };
-    await methods.maybeDream.call(self, { workspace: 'C:/project' });
+    if (manual) await methods.dreamNow.call(self, 's');
+    else await methods.maybeDream.call(self, session);
     return asked;
   };
-  assert.equal(await run({ chatScanModel: 'claude-cli:claude-haiku-5-5:high' }), 1, 'a picked checker: chats are read');
-  assert.equal(await run({ chatScanModel: 'claude-cli:claude-haiku-5-5:high', scanReplies: false }), 0, 'Find rules from your replies off');
-  assert.equal(await run({}), 0, 'no checker saved');
-  assert.equal(await run({ chatScanModel: 'off' }), 0, 'checker set to Off');
-  // Hub's Secondary model: never saved, the old router standing in is no consent; Off refuses even with an old checker.
-  assert.equal(await run({}, { secondarySaved: () => null, secondaryPick: () => ({ id: 'old-router' }) }), 0, 'the old router is not consent');
-  assert.equal(await run({ chatScanModel: 'claude-cli:claude-haiku-5-5:high' }, { secondarySaved: () => 'off', secondaryPick: () => null }), 0,
-    'Secondary model Off: chats are not read, whatever checker was saved before');
-  assert.equal(await run({}, { secondarySaved: () => 'big', secondaryPick: () => ({ id: 'big' }) }), 1, 'a saved Secondary model: chats are read');
+  assert.equal(await run({}), 1, 'no Secondary model or chat checker saved: scheduled dream reads chats');
+  assert.equal(await run({ secondaryModel: 'off' }, { secondary: { secondarySaved: () => 'off', secondaryPick: () => null } }), 1,
+    'Hub Secondary model Off does not block scheduled dreaming');
+  assert.equal(await run({ scanReplies: false }), 0, 'Find rules from your replies off keeps scheduled dreams from reading chats');
+  assert.equal(await run({ scanReplies: false, secondaryModel: 'off' }, { manual: true, secondary: { secondarySaved: () => 'off', secondaryPick: () => null } }), 1,
+    'Dream now reads chats even with scanReplies off and Hub Secondary model off');
 });
 
-test('a bot whose own Secondary model is Off keeps its chats out of the dream', () => {
-  const own = (secondaryModel, id) => ({ data: { settings: { secondaryModel }, sessions: [{ id, workspace: 'C:/project' }] } });
-  const self = { agents: { allControllers: () => [own('big', 'kept'), own('off', 'refused'), own(undefined, 'inherits-hub')] }, lessonWorkspace: workspace => workspace };
-  assert.deepEqual(methods.projectSessions.call(self, 'C:/project').map(session => session.id), ['kept', 'inherits-hub']);
+test('projectSessions includes every non-archived bot chat in the same project regardless of Secondary model or path style', () => {
+  const own = (secondaryModel, id, workspace = 'C:/project', extra = {}) => ({
+    data: { settings: { secondaryModel }, sessions: [{ id, workspace, ...extra }] },
+  });
+  const altPath = process.platform === 'win32' ? 'c:\\PROJECT\\' : 'C:/project/';
+  const self = {
+    agents: { allControllers: () => [
+      own('big', 'kept'),
+      own('off', 'bot-secondary-off'),
+      own(undefined, 'alt-path', altPath),
+      own('big', 'archived', 'C:/project', { archived: true }),
+      own('big', 'other-project', 'C:/other'),
+    ] },
+    lessonWorkspace: workspace => workspace,
+  };
+  assert.deepEqual(methods.projectSessions.call(self, 'C:/project').map(session => session.id), ['kept', 'bot-secondary-off', 'alt-path']);
 });
 
 test('Dream off in Settings: no dream until it is turned back on', async t => {
@@ -295,11 +302,77 @@ test('Dream now runs without the daily wait, the five-message minimum or the Dre
   assert.match(fs.readFileSync(path.join(root, dream.PAGE), 'utf8'), /\(Dream now\) · Big · nothing to change/);
 
   await assert.rejects(methods.dreamNow.call(self, 's'), /Nothing new to read in project\./, 'what it read is not read again');
-  await assert.rejects(methods.dreamNow.call({ ...self, sharedChatScanner: () => null }, 's'), /only while Hub has a Secondary model/);
   await assert.rejects(methods.dreamNow.call({ ...self, strongestPreset: () => null }, 's'), /No model is available/);
   await assert.rejects(methods.dreamNow.call({ ...self, agents: { backgroundQuota: () => true } }, 's'), /usage limit/);
   await assert.rejects(methods.dreamNow.call({ ...self, session: () => ({ id: 'x', items: [] }) }, 'x'), /project folder/);
   assert.equal(asked, 1);
+});
+
+test('large lessons and earlier entries do not starve unread chats and stay within MATERIAL_LIMIT', () => {
+  const lessons = Array.from({ length: 15 }, (_, index) => ({
+    goal: `Goal ${index} ${'g'.repeat(280)}`, seen: 2, at: at(1),
+    failures: [{ check: 'test', excerpt: `Failure ${index} ${'f'.repeat(280)}` }],
+  }));
+  const earlier = Array.from({ length: 20 }, (_, index) => ({
+    id: `e-${index}`, problem: `Problem ${index} ${'p'.repeat(180)}`, moment: `Moment ${index} ${'m'.repeat(180)}`, at: at(2),
+  }));
+  const longChat = chat('starved', Array.from({ length: 6 }, (_, index) => user(`Unread message ${index} ${'u'.repeat(500)}`, 10 + index)));
+  const input = dream.dreamInput({ sessions: [longChat], lessons, earlier });
+  const shown = JSON.parse(input.prompt);
+  assert.equal(shown.chats.length, 1, 'at least one chat is included');
+  assert.ok(shown.chats[0].exchanges.length >= 1, 'at least one exchange is shown so read positions advance');
+  assert.equal(input.positions.starved, at(10 + shown.chats[0].exchanges.length - 1));
+  assert.ok(JSON.stringify([shown.lessons, shown.earlier, shown.chats]).length <= dream.MATERIAL_LIMIT,
+    'material stays within MATERIAL_LIMIT');
+  assert.ok(shown.lessons.length > 0 && shown.earlier.length > 0, 'both lessons and earlier entries remain represented');
+});
+
+test('default Dream model works for no-effort Hub models and never falls back to Hub’s Secondary model when unavailable', async t => {
+  const providerMethods = require('../src/controller/providers.cjs');
+  const chatScanMethods = require('../src/controller/chat-scan.cjs');
+  const root = tempRoot(t);
+  const preset = { id: 'native:antigravity:gemini-4-neon-high', provider: 'native:antigravity', model: 'gemini-4-neon-high',
+    label: 'Gemini 4 Neon (High)', worker: true, effort: null };
+  const secondary = { id: 'codex:gpt-5.6-luna:low', provider: 'codex', model: 'gpt-5.6-luna', label: 'Luna', worker: true, effort: 'low' };
+  const session = { id: 's', workspace: 'C:/project', items: [] };
+  let hubAvailable = true;
+  let calledWith = null;
+  const hub = {
+    ...methods, ...trialMethods,
+    ownVariants: providerMethods.ownVariants,
+    higherEffort: providerMethods.higherEffort,
+    strongestPreset: chatScanMethods.strongestPreset,
+    resolveWorker: id => (id === preset.id ? preset : null),
+    catalog: () => [preset, secondary],
+    available: p => (p === preset ? hubAvailable : true),
+    limits: { limited: () => false },
+    secondaryPick: () => secondary,
+    wikiStore: { ensure: () => ({ root }) },
+    comparisonOf: () => null,
+    lessonWorkspace: workspace => workspace,
+    agents: null,
+    learnedRules: () => '',
+    log: { warn() {} },
+    session: () => session,
+    save() {}, changed() {},
+    data: { settings: { mode: preset.id, effortCap: 'high', secondaryModel: secondary.id },
+      sessions: [chat('a', [said('Used spaces.'), user('Please use tabs in this project.', 5)])] },
+    smartRouter: { complete: async (_req, choice) => { calledWith = choice.id; return { decision: { actions: [] } }; } },
+  };
+  assert.equal(hub.higherEffort(preset), null, 'escalation with a route still refuses no-effort models');
+  assert.equal(hub.strongestPreset()?.id, preset.id, 'strongestPreset resolves a no-effort model');
+
+  // When Hub's own model is unavailable, dreaming must refuse rather than switching to Hub's Secondary model.
+  hubAvailable = false;
+  assert.equal(hub.strongestPreset()?.id, secondary.id, 'strongestPreset itself falls back to Secondary when ownVariants is empty');
+  await assert.rejects(methods.dreamNow.call(hub, 's'), /No model is available to dream with/, 'dreamNow never falls back to Hub’s Secondary model');
+  assert.equal(calledWith, null, 'Secondary model was never called');
+
+  hubAvailable = true;
+  const run = await methods.dreamNow.call(hub, 's');
+  assert.equal(run.model, 'Gemini 4 Neon (High)');
+  assert.equal(calledWith, preset.id);
+  assert.deepEqual(run.read, { chats: 1, messages: 1 });
 });
 
 test('the Dream model is one setting for every bot: a picked model dreams while usable, and only it; Hub’s model at its highest effort is the default', async t => {

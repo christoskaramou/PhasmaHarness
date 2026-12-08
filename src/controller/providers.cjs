@@ -647,13 +647,15 @@ module.exports = {
       (parseAutoEffort(mode) ? this.autoEffortDefault(mode) : this.resolveWorker(mode)) || null;
   },
 
-  // Escalation: the bot's model at its highest effort within its cap, when that is higher than `route`'s. None while its
-  // provider is at a usage limit, so a repair, rule writer or dream does not start a call that cannot run.
+  // Escalation: the bot's model at its highest effort within its cap, when that is higher than `route`'s. Without
+  // `route` (rule writer / default Dream model), returns the bot's model at its highest effort (or its only preset for
+  // models without separate effort levels). None while its provider is at a usage limit.
   higherEffort(route) {
     const variants = this.ownVariants(route ? `autoeffort:${route.provider || 'codex'}:${route.model}` : undefined);
     const top = variants.at(-1);
-    if (!top || !top.effort || this.limits.limited(top.provider || 'codex', top.model)) return null;
-    return !route || EFFORT_ORDER.indexOf(top.effort) > EFFORT_ORDER.indexOf(route.effort) ? top : null;
+    if (!top || this.limits.limited(top.provider || 'codex', top.model)) return null;
+    if (!route) return top;
+    return top.effort && route.effort && EFFORT_ORDER.indexOf(top.effort) > EFFORT_ORDER.indexOf(route.effort) ? top : null;
   },
 
   // The workers Auto routes among: enabled, within the effort cap, image-capable for images, and without those of a
