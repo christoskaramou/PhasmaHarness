@@ -495,6 +495,183 @@ var HarnessAgentState = (() => {
     return chat;
   }
 
-  return { INHERITED, AUTO_EFFORT, autoEffortMode, parseAutoEffort, BOT_SETTINGS, ROLE_STEPS, autoStep, EFFORT_ORDER, effortVariants, hasSeparateEffort, isSubBot, inheritedSource, backgroundView, trimFleet, keepSessions, stateStream, acceptState, FULL_STATE_MS };
+  const CLAUDE_PROVIDER_WIDE_LABELS = new Set(['5-hour', 'weekly', 'cli/sdk weekly']);
+  const ANTIGRAVITY_STOP_WORDS = new Set(['model', 'models', 'and', 'or', 'the', 'for', 'quota', 'limit', 'window', 'usage']);
+
+  /** @param {string} text @returns {string[]} */
+  function tokenize(text) {
+    return String(text || '').toLowerCase().match(/[a-z0-9]+/g) || [];
+  }
+
+  /** @param {string} windowLabel */
+  function claudeScopedFamily(windowLabel) {
+    const base = String(windowLabel || '').trim().replace(/\s+weekly$/i, '').trim().toLowerCase();
+    const family = base.match(/^(?:claude\s+)?([a-z]+)(?:\s+\d+(?:\.\d+)*)?$/)?.[1];
+    return family && family !== 'claude' ? family : null;
+  }
+
+  /** @param {string} providerId @param {{label?:string}} w */
+  function isProviderWideWindow(providerId, w) {
+    const label = String(w?.label || '').trim();
+    if (providerId === 'claude-cli') return CLAUDE_PROVIDER_WIDE_LABELS.has(label.toLowerCase());
+    if (providerId === 'codex' || providerId === 'native:antigravity') return !label.includes(' · ');
+    return true;
+  }
+
+  /** @param {string} groupName @param {Set<string>} targetTokens */
+  function antigravityGroupMatches(groupName, targetTokens) {
+    const branches = String(groupName || '').split(/[,/]|\band\b|\bor\b/i);
+    return branches.some(branch => {
+      const tokens = tokenize(branch).filter(t => !ANTIGRAVITY_STOP_WORDS.has(t));
+      return tokens.length > 0 && tokens.every(t => targetTokens.has(t));
+    });
+  }
+
+  /** @template { {label?:string} } T @param {string} providerId @param {T[]} windows @param {string} model @param {string} label */
+  function scopedUsageWindows(providerId, windows, model, label) {
+    if (!windows.length) return [];
+    const targetText = `${model || ''} ${label || ''}`;
+    const targetTokens = new Set(tokenize(targetText));
+
+    if (providerId === 'claude-cli') {
+      return windows.filter(w => {
+        if (isProviderWideWindow(providerId, w)) return true;
+        const family = claudeScopedFamily(w.label || '');
+        return family ? targetTokens.has(family) : true;
+      });
+    }
+
+    if (providerId === 'codex') {
+      return windows.filter(w => {
+        const raw = String(w.label || '');
+        const sep = raw.indexOf(' · ');
+        if (sep === -1) return true;
+        const prefixTokens = tokenize(raw.slice(0, sep));
+        return prefixTokens.length > 0 && prefixTokens.every(t => targetTokens.has(t));
+      });
+    }
+
+    if (providerId === 'native:antigravity') {
+      const matchedGroups = windows.filter(w => {
+        const raw = String(w.label || '');
+        const sep = raw.indexOf(' · ');
+        return sep !== -1 && antigravityGroupMatches(raw.slice(0, sep), targetTokens);
+      });
+      if (matchedGroups.length) {
+        return windows.filter(w => !String(w.label || '').includes(' · ') || matchedGroups.includes(w));
+      }
+      return windows;
+    }
+
+    return windows;
+  }
+
+  /** @param {string} label */
+  function isWeeklyWindowLabel(label) {
+    return /weekly|7[- ]?day|seven[- ]?day/i.test(String(label || ''));
+  }
+
+  /** @param {number} ms */
+  function formatTimeLeft(ms) {
+    if (!Number.isFinite(ms) || ms < 60000) return '<1m';
+    const totalMins = Math.max(1, Math.round(ms / 60000));
+    const days = Math.floor(totalMins / (24 * 60));
+    const hours = Math.floor((totalMins % (24 * 60)) / 60);
+    const mins = totalMins % 60;
+    if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+    if (hours > 0) return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+    return `${mins}m`;
+  }
+
+  /** @typedef {{label:string, usedPercent:number, resetsAt?:number|null}} UsageWindow */
+  /** @typedef {{id:string, label?:string, status?:string, windows?:UsageWindow[], limits?:{family?:string|null, until?:number|null, known?:boolean, reason?:string}[]}} UsageProvider */
+
+  /** @param {number|null|undefined} time */
+  function finiteTime(time) {
+    return typeof time === 'number' && Number.isFinite(time) ? time : null;
+  }
+
+  /** @param {UsageProvider} provider @param {number} now */
+  function meteredWindows(provider, now) {
+    return (provider.windows || []).filter(w => w && Number.isFinite(w.usedPercent)
+      && (finiteTime(w.resetsAt) ?? Infinity) > now);
+  }
+
+  /** @param {UsageProvider} p */
+  function shortProviderName(p) {
+    return (p.label || p.id).replace(/^(Codex|Claude|Antigravity|Cursor|Muse Code|DeepSeek Harness) CLI(?: \/ ChatGPT)?$/i, '$1');
+  }
+
+  /**
+   * @param {UsageProvider[]} providers
+   * @param {string|null} currentProvider
+   * @param {{currentModel?:string, currentLabel?:string, now?:number, nearLimitPercent?:number}} options
+   */
+  function providerSwapSuggestion(providers, currentProvider, { currentModel = '', currentLabel = '', now = Date.now(), nearLimitPercent = 85 } = {}) {
+    if (!Array.isArray(providers) || providers.length < 2 || !currentProvider) return null;
+    const cur = providers.find(p => p && p.id === currentProvider);
+    if (!cur) return null;
+
+    const windows = meteredWindows(cur, now);
+    const applicable = currentModel || currentLabel ? scopedUsageWindows(cur.id, windows, currentModel, currentLabel) : windows;
+    const issues = applicable.filter(w => w.usedPercent >= nearLimitPercent).map(w => {
+      const weekly = isWeeklyWindowLabel(w.label);
+      return {
+        windowKind: weekly ? 'weekly' : '5-hour', windowLabel: w.label || (weekly ? 'Weekly' : '5-hour'),
+        usedPercent: Math.round(Math.max(0, w.usedPercent)), remainingPercent: Math.max(0, Math.round(100 - w.usedPercent)),
+        reached: w.usedPercent >= 100, resetsAt: finiteTime(w.resetsAt),
+      };
+    });
+    const targetTokens = tokenize(currentModel + ' ' + currentLabel);
+    for (const limit of cur.limits || []) {
+      if (!limit || (finiteTime(limit.until) ?? Infinity) <= now) continue;
+      if (limit.family && !targetTokens.includes(limit.family.toLowerCase())) continue;
+      issues.push({
+        windowKind: 'limit', windowLabel: limit.family ? limit.family[0].toUpperCase() + limit.family.slice(1) + ' limit' : 'usage limit',
+        usedPercent: 100, remainingPercent: 0, reached: true, resetsAt: finiteTime(limit.until),
+      });
+    }
+    const [issue] = issues.sort((a, b) => Number(b.reached) - Number(a.reached)
+      || Number(b.windowKind === 'weekly') - Number(a.windowKind === 'weekly')
+      || b.usedPercent - a.usedPercent || (b.resetsAt ?? 0) - (a.resetsAt ?? 0));
+    if (!issue) return null;
+
+    const alternatives = [];
+    for (const p of providers) {
+      if (!p || p.id === cur.id || p.status === 'disconnected' || p.status === 'error') continue;
+      if (p.limits?.some(l => l && !l.family && (finiteTime(l.until) ?? Infinity) > now)) continue;
+      const active = meteredWindows(p, now);
+      const wide = active.filter(w => isProviderWideWindow(p.id, w));
+      let minRem = null, weeklyRem = null;
+      for (const w of wide.length ? wide : active) {
+        const remaining = Math.max(0, Math.round(100 - w.usedPercent));
+        minRem = Math.min(minRem ?? Infinity, remaining);
+        if (isWeeklyWindowLabel(w.label)) weeklyRem = Math.min(weeklyRem ?? Infinity, remaining);
+      }
+      if (minRem !== null && (minRem <= 100 - nearLimitPercent || minRem - issue.remainingPercent < 15)) continue;
+      alternatives.push({ id: p.id, label: p.label || p.id, shortLabel: shortProviderName(p), remainingPercent: minRem, weeklyRemainingPercent: weeklyRem });
+    }
+    alternatives.sort((a, b) => (b.weeklyRemainingPercent ?? b.remainingPercent ?? -1) - (a.weeklyRemainingPercent ?? a.remainingPercent ?? -1)
+      || (b.remainingPercent ?? -1) - (a.remainingPercent ?? -1) || a.label.localeCompare(b.label));
+    const bestAlternative = alternatives[0];
+    if (!bestAlternative) return null;
+
+    let windowText = issue.windowLabel;
+    if (issue.windowKind === 'weekly') {
+      windowText = /^(weekly|7[- ]?day|seven[- ]?day)$/i.test(issue.windowLabel) ? 'weekly limit' : issue.windowLabel + ' limit';
+    } else if (issue.windowKind === '5-hour') {
+      windowText = /5[- ]?hour|\b5h\b/i.test(issue.windowLabel) ? '5-hour limit' : issue.windowLabel + ' limit';
+    }
+    const reset = issue.resetsAt === null ? '' : 'resets in ' + formatTimeLeft(issue.resetsAt - now);
+    const details = [issue.reached ? '' : issue.usedPercent + '% used', reset].filter(Boolean).join(', ');
+    const lead = `${shortProviderName(cur)} ${issue.reached ? 'reached' : 'is near'} its ${windowText}${details ? ' (' + details + ')' : ''}.`;
+    const room = bestAlternative.remainingPercent === null ? 'is available' : `has more room (${bestAlternative.remainingPercent}% left)`;
+    return {
+      key: `${cur.id}:${issue.windowLabel}:${issue.resetsAt ?? 'none'}`, currentProvider: cur.id, currentLabel: cur.label || cur.id,
+      ...issue, bestAlternative, alternatives, message: `${lead} ${bestAlternative.shortLabel} ${room} if you want to switch.`,
+    };
+  }
+
+  return { scopedUsageWindows, isWeeklyWindowLabel, isProviderWideWindow, providerSwapSuggestion, INHERITED, AUTO_EFFORT, autoEffortMode, parseAutoEffort, BOT_SETTINGS, ROLE_STEPS, autoStep, EFFORT_ORDER, effortVariants, hasSeparateEffort, isSubBot, inheritedSource, backgroundView, trimFleet, keepSessions, stateStream, acceptState, FULL_STATE_MS };
 })();
 if (typeof module !== 'undefined') module.exports = HarnessAgentState;

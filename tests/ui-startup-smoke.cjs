@@ -1985,7 +1985,16 @@ app.whenReady().then(async () => {
       const inheritHubExplicit = readRow('advisor');
       dialog.close();
 
-      return { separateRows, neonInitial, neonTicked, savesAfterTick, neonPicked, ossRows, deepseekRows, beforeSwitch, afterSwitch, inheritHubAutoBotNone, inheritHubNoneBotSep, hubNoEffortRows, hubSavesOnClose, inheritHubExplicit };
+      // 5d. Legacy autoeffort:<provider>:<model> saved on workerModel renders as the real model + effort (never "unavailable").
+      editAgent({ id: 'legacy-autoeffort-worker', name: 'Legacy Auto Worker', workspace: state.settings.workspace, mode: 'native:antigravity:gemini-4-neon-high', advisorModel: 'off', workerModel: 'autoeffort:codex:gpt-6-sol' });
+      const legacyAutoWorker = {
+        ...readRow('workers'),
+        selectedText: $('#agent-workers').selectedOptions[0]?.textContent || '',
+        effortValue: $('#agent-workers-effort').value,
+      };
+      dialog.close();
+
+      return { separateRows, neonInitial, neonTicked, savesAfterTick, neonPicked, ossRows, deepseekRows, beforeSwitch, afterSwitch, inheritHubAutoBotNone, inheritHubNoneBotSep, hubNoEffortRows, hubSavesOnClose, inheritHubExplicit, legacyAutoWorker };
     } finally {
       if (dialog.open) dialog.close();
       if (hubDialog.open) hubDialog.close();
@@ -1998,6 +2007,10 @@ app.whenReady().then(async () => {
       window.router.settings = savedRouterSettings;
     }
   })()`);
+  assert.deepEqual(
+    [roleAutoResult.legacyAutoWorker.checked, roleAutoResult.legacyAutoWorker.selectedText.includes('unavailable'), roleAutoResult.legacyAutoWorker.effortDisabled, roleAutoResult.legacyAutoWorker.effortValue],
+    [true, false, false, 'low'],
+    'legacy autoeffort workerModel renders as the real model and effort instead of unavailable');
   assert.deepEqual(
     [roleAutoResult.separateRows.advisor.checked, roleAutoResult.separateRows.advisor.selectDisabled, roleAutoResult.separateRows.advisor.value, roleAutoResult.separateRows.advisor.hasAuto, roleAutoResult.separateRows.advisor.effortDisabled, roleAutoResult.separateRows.advisor.effortOptions],
     [true, false, 'chat', true, false, ['One higher', 'Two higher', 'Highest', 'Same as bot']],
@@ -2634,6 +2647,61 @@ app.whenReady().then(async () => {
   assert.deepEqual(await listed(), [false, '1'], 'hidden while another bot is selected, counted on its creator');
   await window.webContents.executeJavaScript('selectAgent(' + JSON.stringify(researcher.id) + ')');
   assert.deepEqual(await listed(), [true, '1'], 'shown while its creator is selected');
+  // Transient sub-bots are visually marked in sidebar, chat header, composer note, and Overview cards while keeping normal folding.
+  const persistentMarks = await window.webContents.executeJavaScript(`(() => {
+    const row = document.querySelector('#agent-list .agent-nav[data-agent=${JSON.stringify(reviewer.id)}]');
+    return [row.classList.contains('agent-nav-transient'), !!row.querySelector('.agent-transient'), document.querySelector('#session-transient').hidden];
+  })()`);
+  assert.deepEqual(persistentMarks, [false, false, true], 'persistent sub-bots have no transient marker');
+  reviewer.transient = true;
+  await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); selectAgent(' + JSON.stringify(reviewer.id) + ')');
+  const transientView = await window.webContents.executeJavaScript(`(() => {
+    const row = document.querySelector('#agent-list .agent-nav[data-agent=${JSON.stringify(reviewer.id)}]');
+    const pill = row.querySelector('.agent-transient');
+    const header = document.querySelector('#session-transient');
+    document.querySelector('#agents-overview').click();
+    const cardOf = id => document.querySelector('#agent-cards button[data-agent="' + id + '"]').closest('.agent-card');
+    const reviewerCard = cardOf(${JSON.stringify(reviewer.id)}).querySelector('.agent-badge.transient')?.textContent || null;
+    const researcherCard = cardOf(${JSON.stringify(researcher.id)}).querySelector('.agent-badge.transient')?.textContent || null;
+    document.querySelector('#agents-dialog').close();
+    return {
+      navClass: row.classList.contains('agent-nav-transient'),
+      pill: pill?.textContent || null,
+      aria: row.getAttribute('aria-label').includes('Transient'),
+      title: row.title.includes('auto-deletes'),
+      branchStyle: getComputedStyle(row, '::before').borderLeftStyle,
+      headerHidden: header.hidden,
+      headerText: header.textContent,
+      headerTitle: header.title.includes('auto-deletes'),
+      placeholder: document.querySelector('#prompt').placeholder,
+      reviewerCard,
+      researcherCard,
+    };
+  })()`);
+  assert.deepEqual(transientView, {
+    navClass: true,
+    pill: 'Transient',
+    aria: true,
+    title: true,
+    branchStyle: 'dashed',
+    headerHidden: false,
+    headerText: 'Transient',
+    headerTitle: true,
+    placeholder: 'Read only: Researcher gives this transient bot its work; it deletes itself after returning.',
+    reviewerCard: 'Transient',
+    researcherCard: null,
+  }, 'transient sub-bots are marked in sidebar, header, composer, and Overview card');
+  const savedAppearance = await window.webContents.executeJavaScript('document.documentElement.dataset.appearance || ""');
+  for (const mode of ['light', 'dark']) {
+    await window.webContents.executeJavaScript(`document.documentElement.dataset.appearance = ${JSON.stringify(mode)}; true`);
+    await new Promise(resolve => setTimeout(resolve, 100));
+    fs.writeFileSync(path.resolve(__dirname, `../.scratch/transient-subbot-${mode}.png`), (await window.webContents.capturePage()).toPNG());
+  }
+  await window.webContents.executeJavaScript(`document.documentElement.dataset.appearance = ${JSON.stringify(savedAppearance)}; true`);
+  await window.webContents.executeJavaScript('selectAgent(' + JSON.stringify(agents.primary.data.agents[2].id) + ')');
+  assert.deepEqual(await listed(), [false, '1'], 'transient sub-bots still fold away when another bot is selected');
+  delete reviewer.transient;
+  await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); selectAgent(' + JSON.stringify(researcher.id) + ')');
   // A working sub-bot animates its creator's icon too; the creator's own status is unchanged (2026-11-10, the user).
   // Hosted Windows runners report reduced motion, which turns this animation off, so motion is allowed for this check.
   window.webContents.debugger.attach('1.3');
@@ -3152,8 +3220,10 @@ app.whenReady().then(async () => {
   assert.match(await panelText(), /No compaction time recorded/);
   await closeCommand(); oldConversation.activeProvider = 'codex';
   const usageCalls = [];
+  let swapUsageFixture = null;
   ipcMain.handle('providerUsage', async (_event, filter = '') => {
     usageCalls.push(filter);
+    if (swapUsageFixture) return { providers: swapUsageFixture, checkedAt: Date.now() };
     const all = [
       { id: 'codex', label: 'Codex CLI / ChatGPT', connected: true, status: 'ok', plan: 'Pro', account: 'user@example.com',
         windows: [{ label: '5-hour', usedPercent: 45, remainingPercent: 55, resetsAt: Date.now() + 3600000 }],
@@ -3260,6 +3330,44 @@ app.whenReady().then(async () => {
   await window.webContents.executeJavaScript('document.querySelector("#usage-widget-toggle").click(); true');
   await window.webContents.executeJavaScript('document.querySelector("#usage-widget-toggle").click(); true');
   assert.deepEqual(await window.webContents.executeJavaScript('[document.querySelector("#usage-widget").hidden, document.querySelector("#usage-widget-toggle").getAttribute("aria-expanded")]'), [true, 'false'], 'clicking the usage button again hides the widget');
+  // The selected worker uses Codex auto effort. Refresh the same UI with single, healthy and near-limit reports.
+  const quotaProvider = (id, label, usedPercent) => ({ id, label, connected: true, status: 'ok',
+    windows: [{ label: '5-hour', usedPercent, remainingPercent: 100 - usedPercent, resetsAt: Date.now() + 3600000 }] });
+  const nearCodex = quotaProvider('codex', 'Codex', 90), healthyClaude = quotaProvider('claude-cli', 'Claude', 20);
+  for (const providers of [[nearCodex], [quotaProvider('codex', 'Codex', 30), healthyClaude], [nearCodex, healthyClaude]]) {
+    swapUsageFixture = providers;
+    const expectSwap = providers.length > 1 && providers[0] === nearCodex;
+    await openCommand('usage');
+    assert.equal(await window.webContents.executeJavaScript(`(async () => {
+      for (let i = 0; usagePanelState.loading && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 20));
+      return document.querySelectorAll('#command-content .usage-provider').length;
+    })()`), providers.length, 'usage renders fixture');
+    for (const surface of ['#command-dialog', '#usage-widget']) {
+      if (surface === '#usage-widget') {
+        await closeCommand();
+        await window.webContents.executeJavaScript('document.querySelector("#usage-widget-toggle").click()');
+      }
+      const result = await window.webContents.executeJavaScript(`(() => {
+        const notice = document.querySelector('${surface} .usage-swap-notice');
+        return { text: notice?.textContent || '', action: notice?.querySelector('button')?.textContent || '',
+          banner: document.querySelector('#usage-swap-banner').getBoundingClientRect().height > 0 };
+      })()`);
+      assert.equal(result.banner, expectSwap);
+      if (expectSwap) {
+        assert.match(result.text, /Codex.*5.hour.*90%.*reset.*1h.*Claude.*80%/i);
+        assert.equal(result.action, 'Switch model');
+      } else assert.equal(result.text, '');
+    }
+    await window.webContents.executeJavaScript('document.querySelector("#usage-widget-toggle").click()');
+  }
+  swapUsageFixture = null;
+  assert.deepEqual(await window.webContents.executeJavaScript(`(() => {
+    const banner = document.querySelector('#usage-swap-banner'), prompt = document.querySelector('#prompt');
+    const above = banner.getBoundingClientRect().bottom <= prompt.getBoundingClientRect().top;
+    banner.querySelector('[aria-label="Dismiss provider swap suggestion"]').click();
+    renderUsageWidget();
+    return [above, banner.hidden, document.activeElement === prompt, !prompt.disabled && !prompt.readOnly];
+  })()`), [true, true, true, true], 'dismissing the banner leaves the composer available and focused');
   // Stopping with Escape requires two presses less than 500 ms apart in the same chat (single press, key repeat, >= 500 ms delay, and switching chats do not stop).
   const doubleEscapeStop = await window.webContents.executeJavaScript(`(() => {
     const savedBusy = state.busy, savedStop = api.stop, savedNow = Date.now, savedSelectedId = selectedId;

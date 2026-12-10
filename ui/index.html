@@ -86,9 +86,12 @@
  <div class="session-heading">
   <span id="session-icon" aria-hidden="true"></span>
   <div class="session-names">
-   <h1 id="session-title">
-    New session
-   </h1>
+   <div class="session-title-row">
+    <h1 id="session-title">
+     New session
+    </h1>
+    <span id="session-transient" class="agent-badge transient" hidden>Transient</span>
+   </div>
    <span class="session-workspace" id="session-path">
     Your workspace, your models.
    </span>
@@ -156,6 +159,7 @@
       <div id="background-tasks" aria-label="Background tasks" hidden></div>
       <div id="message-queue" aria-label="Queued messages"></div>
       <div id="chat-goal" class="chat-goal" aria-label="Pinned goal" hidden></div>
+      <div id="usage-swap-banner" class="usage-swap-banner" role="status" hidden></div>
       <div id="route-preview" class="route-preview"><span class="route-dot"></span><strong>Auto</strong><span>Choose a starting preset for each message.</span></div>
       <form id="composer" class="composer">  <span class="options-label" id="composer-model-label" hidden>Model</span>
   <div class="composer-model" hidden>

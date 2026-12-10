@@ -1,5 +1,7 @@
 'use strict';
 
+const { autoEffortMode, parseAutoEffort, scopedUsageWindows, isWeeklyWindowLabel, isProviderWideWindow, providerSwapSuggestion } = require('../ui/agent-state.js');
+
 const CLAUDE_STANDARD_WINDOWS = Object.freeze([
   ['five_hour', '5-hour'],
   ['seven_day', 'Weekly'],
@@ -783,6 +785,263 @@ async function readProviderUsage(runner, { filter = '' } = {}) {
   };
 }
 
+function activeWindows(entry, now = Date.now()) {
+  return (entry?.windows || []).filter(w =>
+    w && Number.isFinite(w.remainingPercent) && !(Number.isFinite(w.resetsAt) && w.resetsAt <= now));
+}
+
+function shapeWindow(w) {
+  return {
+    label: w.label,
+    usedPercent: w.usedPercent,
+    remainingPercent: w.remainingPercent,
+    resetsAt: w.resetsAt ?? null,
+  };
+}
+
+function lowestRemainingWindow(windows) {
+  let best = null;
+  for (const w of windows) {
+    if (!best || w.remainingPercent < best.remainingPercent) best = w;
+  }
+  return best ? shapeWindow(best) : null;
+}
+
+const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
+const FIVE_HOUR_MS = 5 * 60 * 60 * 1000;
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+function windowDurationMs(label) {
+  const text = String(label || '');
+  if (isWeeklyWindowLabel(text)) return WEEK_MS;
+  if (/\bdaily\b/i.test(text)) return DAY_MS;
+  const hours = text.match(/(\d+(?:\.\d+)?)\s*(?:-?\s*hours?|\bh\b)/i);
+  if (hours) {
+    const n = Number(hours[1]);
+    if (Number.isFinite(n) && n > 0) return n * 60 * 60 * 1000;
+  }
+  const mins = text.match(/(\d+(?:\.\d+)?)\s*(?:-?\s*mins?|\bm\b)/i);
+  if (mins) {
+    const n = Number(mins[1]);
+    if (Number.isFinite(n) && n > 0) return n * 60 * 1000;
+  }
+  return FIVE_HOUR_MS;
+}
+
+function windowMetrics(w, now = Date.now()) {
+  if (!w) return null;
+  const shaped = shapeWindow(w);
+  const durationMs = windowDurationMs(shaped.label);
+  const timeLeftMs = Number.isFinite(shaped.resetsAt) ? Math.max(0, shaped.resetsAt - now) : null;
+  const timeLeftPercent = timeLeftMs !== null && durationMs > 0
+    ? Math.min(100, Math.round((timeLeftMs / durationMs) * 1000) / 10)
+    : null;
+  let adjustedScore;
+  if (shaped.remainingPercent <= 0) {
+    adjustedScore = 0;
+  } else if (timeLeftPercent === null) {
+    adjustedScore = shaped.remainingPercent;
+  } else {
+    const delta = shaped.remainingPercent - timeLeftPercent;
+    const effectiveDelta = shaped.remainingPercent > 10 ? delta : Math.min(0, delta);
+    adjustedScore = Math.max(0, Math.round((shaped.remainingPercent + effectiveDelta * 0.5) * 10) / 10);
+  }
+  return { ...shaped, timeLeftMs, timeLeftPercent, adjustedScore };
+}
+
+// Weekly first, then 5-hour (if present), factoring in time remaining until reset.
+function combineWindowScore(weeklyWindow, shortTermWindow, blocked = false) {
+  if (blocked) return 0;
+  if (!weeklyWindow && !shortTermWindow) return null;
+  if (weeklyWindow && !shortTermWindow) return weeklyWindow.adjustedScore;
+  if (!weeklyWindow && shortTermWindow) return shortTermWindow.adjustedScore;
+  const base = weeklyWindow.adjustedScore;
+  if (shortTermWindow.adjustedScore >= base) return base;
+  // Imminent 5-hour wall (<=20% left AND behind pace) caps score so we don't slam into a 5h limit.
+  if (shortTermWindow.remainingPercent <= 20 && shortTermWindow.adjustedScore <= 20) {
+    return Math.min(base, shortTermWindow.adjustedScore);
+  }
+  return Math.round((base * 0.7 + shortTermWindow.adjustedScore * 0.3) * 10) / 10;
+}
+
+function splitWindowMetrics(windows, now = Date.now()) {
+  const weekly = windows.filter(w => isWeeklyWindowLabel(w.label));
+  const shortTerm = windows.filter(w => !isWeeklyWindowLabel(w.label));
+  const lowestByAdjusted = list => {
+    let best = null;
+    for (const w of list) {
+      const m = windowMetrics(w, now);
+      if (!best || m.remainingPercent < best.remainingPercent
+        || (m.remainingPercent === best.remainingPercent && m.adjustedScore < best.adjustedScore)) {
+        best = m;
+      }
+    }
+    return best;
+  };
+  return {
+    weeklyWindow: lowestByAdjusted(weekly),
+    shortTermWindow: lowestByAdjusted(shortTerm),
+  };
+}
+
+function providerHeadroom(providerEntry, now = Date.now()) {
+  const windows = activeWindows(providerEntry, now);
+  const limitingWindow = lowestRemainingWindow(windows);
+  const minRemainingPercent = limitingWindow ? limitingWindow.remainingPercent : null;
+
+  const hasWideLimit = (providerEntry?.limits || []).some(limit =>
+    limit && !limit.family && !(Number.isFinite(limit.until) && limit.until <= now));
+  const wideWindows = windows.filter(w => isProviderWideWindow(providerEntry?.id, w));
+  const blocked = hasWideLimit
+    || wideWindows.some(w => w.remainingPercent <= 0)
+    || (providerEntry?.id === 'native:antigravity' && wideWindows.length === 0 && windows.length > 0 && windows.every(w => w.remainingPercent <= 0));
+
+  const summaryWindows = wideWindows.length ? wideWindows : windows;
+  const { weeklyWindow, shortTermWindow } = splitWindowMetrics(summaryWindows, now);
+  const effectiveScore = combineWindowScore(weeklyWindow, shortTermWindow, blocked);
+
+  return { blocked, minRemainingPercent, limitingWindow, weeklyWindow, shortTermWindow, effectiveScore };
+}
+
+function modelUsageStatus(providerEntry, model, label, activeLimit, now = Date.now()) {
+  const windows = scopedUsageWindows(providerEntry?.id, activeWindows(providerEntry, now), model, label);
+  const limitingWindow = lowestRemainingWindow(windows);
+  const remainingPercent = limitingWindow ? limitingWindow.remainingPercent : null;
+  const { weeklyWindow, shortTermWindow } = splitWindowMetrics(windows, now);
+  const weeklyRemainingPercent = weeklyWindow ? weeklyWindow.remainingPercent : null;
+  const limit = activeLimit && !(Number.isFinite(activeLimit.until) && activeLimit.until <= now)
+    ? { reason: activeLimit.reason, until: activeLimit.until, known: !!activeLimit.known }
+    : null;
+  const blocked = Boolean(limit) || (remainingPercent !== null && remainingPercent <= 0);
+  const usageStatus = providerEntry?.status || 'unavailable';
+  const effectiveScore = combineWindowScore(weeklyWindow, shortTermWindow, blocked);
+
+  return {
+    usageStatus,
+    blocked,
+    remainingPercent,
+    weeklyRemainingPercent,
+    weeklyWindow,
+    shortTermWindow,
+    effectiveScore,
+    limitingWindow,
+    limit,
+  };
+}
+
+function modelTier(entry) {
+  if (entry.blocked) return 2;
+  return entry.effectiveScore !== null && entry.effectiveScore !== undefined
+    ? 0
+    : (entry.remainingPercent !== null ? 0 : 1);
+}
+
+function modelResetAt(entry) {
+  const until = Number.isFinite(entry.limit?.until) ? entry.limit.until : Infinity;
+  const resetsAt = Number.isFinite(entry.limitingWindow?.resetsAt) ? entry.limitingWindow.resetsAt : Infinity;
+  return Math.min(until, resetsAt);
+}
+
+function capabilityHint(model, label) {
+  const text = `${model || ''} ${label || ''}`.toLowerCase();
+  if (/\b(haiku|mini|nano|lite|light|flash|small|fast|spark|cheap|hydrogen|luna)\b/.test(text)) return -1;
+  if (/\b(opus|astra|pro|neon|ultra|max|flagship|fable)\b/.test(text)) return 1;
+  return 0;
+}
+
+function compareModelsForEqualization(a, b) {
+  const tierDiff = modelTier(a) - modelTier(b);
+  if (tierDiff !== 0) return tierDiff;
+  if (!a.blocked && (a.effectiveScore !== null || a.remainingPercent !== null)) {
+    const aScore = a.effectiveScore ?? a.remainingPercent;
+    const bScore = b.effectiveScore ?? b.remainingPercent;
+    if (bScore !== aScore) return bScore - aScore;
+    const aw = a.weeklyRemainingPercent ?? -1;
+    const bw = b.weeklyRemainingPercent ?? -1;
+    if (bw !== aw) return bw - aw;
+    if (b.remainingPercent !== a.remainingPercent) return (b.remainingPercent ?? -1) - (a.remainingPercent ?? -1);
+  } else if (a.blocked) {
+    const ar = modelResetAt(a);
+    const br = modelResetAt(b);
+    if (ar !== br) return ar - br;
+  }
+  const rankDiff = (b._rank ?? 0) - (a._rank ?? 0);
+  if (rankDiff !== 0) return rankDiff;
+  const capDiff = capabilityHint(b.model, b.label) - capabilityHint(a.model, a.label);
+  if (capDiff !== 0) return capDiff;
+  return a.provider.localeCompare(b.provider) || a.model.localeCompare(b.model);
+}
+
+function buildAgentUsageReport(agents, controller, usageData, { now = usageData?.checkedAt || Date.now() } = {}) {
+  const agentId = controller?.agentId || 'main';
+  const name = agents.agentName(agentId);
+  const mode = controller?.data?.settings?.mode || 'auto';
+  const currentResolved = parseAutoEffort(mode)
+    || agents.primary.resolveWorker?.(mode === 'auto' ? agents.primary.data?.hubMode : mode)
+    || null;
+  const botSetting = key => (typeof agents.botSetting === 'function' ? agents.botSetting(agentId, key) ?? null : null);
+  const currentAgent = {
+    agentId,
+    name,
+    mode,
+    provider: currentResolved?.provider || null,
+    model: currentResolved?.model || null,
+    workerModel: botSetting('workerModel'),
+    advisorModel: botSetting('advisorModel'),
+    reviewerModel: botSetting('reviewerModel'),
+    secondaryModel: botSetting('secondaryModel'),
+    router: botSetting('router'),
+    effortCap: botSetting('effortCap'),
+    ...(agentId === 'main' ? { dreamModel: agents.primary.data?.settings?.dreamModel || 'hub' } : {}),
+  };
+
+  const providers = (usageData?.providers || []).map(entry => ({
+    ...entry,
+    headroom: providerHeadroom(entry, now),
+  }));
+  const providerById = new Map(providers.map(entry => [entry.id, entry]));
+
+  const groups = new Map();
+  for (const worker of agents.primary.catalog().filter(p => p.worker && agents.primary.available(p))) {
+    const provider = worker.provider || 'codex';
+    if (usageData?.filter && !providerById.has(provider)) continue;
+    const key = JSON.stringify([provider, worker.model]);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(worker);
+  }
+
+  const models = [...groups.values()].map(variants => {
+    const worker = variants.find(p => p.preferred) || variants.find(p => p.effort === 'medium') || variants[0];
+    const provider = worker.provider || 'codex';
+    const label = worker.label || worker.model;
+    const providerEntry = providerById.get(provider) || null;
+    const activeLimit = agents.primary.limits?.limited?.(provider, worker.model) || null;
+    const status = modelUsageStatus(providerEntry, worker.model, label, activeLimit, now);
+    const maxRank = Math.max(0, ...variants.map(p => (Number.isFinite(p.rank) ? p.rank : 0)));
+    return {
+      mode: autoEffortMode(provider, worker.model),
+      provider,
+      model: worker.model,
+      label,
+      ...(typeof worker.description === 'string' && worker.description.trim() ? { description: worker.description.trim() } : {}),
+      efforts: ['auto', ...new Set(variants.map(p => p.effort || 'default'))],
+      current: Boolean(currentAgent.provider && currentAgent.model && provider === currentAgent.provider && worker.model === currentAgent.model),
+      ...status,
+      _rank: maxRank,
+    };
+  }).sort(compareModelsForEqualization).map(({ _rank, ...entry }) => entry);
+
+  const swapSuggestion = providerSwapSuggestion(providers, currentAgent.provider, { currentModel: currentAgent.model || '', now });
+  return {
+    ...(swapSuggestion ? { swapSuggestion } : {}),
+    checkedAt: usageData?.checkedAt,
+    filter: usageData?.filter ?? null,
+    currentAgent,
+    providers,
+    models,
+  };
+}
+
 module.exports = {
   readProviderUsage,
   formatPlanName,
@@ -791,4 +1050,9 @@ module.exports = {
   normalizeClaudeUsage,
   normalizeAntigravityUsage,
   normalizeMuseUsage,
+  providerHeadroom,
+  modelUsageStatus,
+  buildAgentUsageReport,
+  compareModelsForEqualization,
+  providerSwapSuggestion,
 };

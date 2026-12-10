@@ -3248,3 +3248,36 @@ test('Hub sees a visible agentResult card when a user message runs ahead of the 
   const fullTexts = followUpConversation.filter(entry => entry.role === 'user' && entry.text.includes('SCOUT-FINDING-77'));
   assert.equal(fullTexts.length, 1, 'agentResult card is not duplicated once its agentReply userMessage exists');
 });
+
+test('Hub schema and coordinator loop support provider_usage and agent_set_model', async t => {
+  const { hub, session, agents, calls, replies, send } = await setup(t);
+  const topProfile = await agents.saveAgent({ name: 'Coder', instructions: 'Code.', workspace: session.workspace, access: 'workspace-write', mode: 'terra-light' });
+
+  // Hub inspects provider_usage (with null optional filter), switches main's mode + role options, and switches Coder's mode + reviewerModel.
+  const emptyRoleArgs = { advisorModel: null, reviewerModel: null, secondaryModel: null, router: null, effortCap: null, dreamModel: null };
+  replies.push(
+    action('provider_usage', { filter: null }),
+    action('agent_set_model', { agentId: null, mode: 'autoeffort:codex:gpt-5.6-sol', effort: null, workerModel: 'codex:gpt-5.6-terra:low', ...emptyRoleArgs, reviewerModel: 'codex:gpt-5.6-terra:medium', secondaryModel: 'codex:gpt-5.6-terra:low' }),
+    action('agent_set_model', { agentId: topProfile.id, mode: 'autoeffort:codex:gpt-5.6-sol', effort: null, workerModel: null, ...emptyRoleArgs, reviewerModel: 'codex:gpt-5.6-sol:medium' }),
+    answer('Checked provider usage and equalized main, role options, and Coder to gpt-5.6-sol.')
+  );
+  await send('Check provider usage and equalize models.');
+  assert.equal(session.status, 'completed', session.error);
+  assert.equal(hub.data.settings.mode, 'autoeffort:codex:gpt-5.6-sol');
+  assert.equal(hub.data.settings.workerModel, 'codex:gpt-5.6-terra:low');
+  assert.equal(hub.data.settings.reviewerModel, 'codex:gpt-5.6-terra:medium');
+  assert.equal(hub.data.settings.secondaryModel, 'codex:gpt-5.6-terra:low');
+  assert.equal(agents.profile(topProfile.id).mode, 'autoeffort:codex:gpt-5.6-sol');
+  assert.equal(agents.profile(topProfile.id).reviewerModel, 'codex:gpt-5.6-sol:medium');
+
+  const firstCall = calls.find(call => call.request.schema?.properties?.action);
+  assert.match(firstCall.request.instructions, /provider_usage[\s\S]*agent_set_model/);
+  const toolNames = firstCall.request.schema.properties.action.anyOf.slice(1).map(entry => entry.properties.tool.enum[0]);
+  assert.ok(toolNames.includes('provider_usage'));
+  assert.ok(toolNames.includes('agent_set_model'));
+  const finalContext = JSON.parse(calls.at(-1).request.prompt);
+  assert.deepEqual(finalContext.toolResults.map(entry => entry.tool), ['provider_usage', 'agent_set_model', 'agent_set_model']);
+  assert.equal(finalContext.toolResults[0].result.currentAgent.agentId, 'main');
+  assert.ok(Array.isArray(finalContext.toolResults[0].result.models));
+  assert.ok(finalContext.toolResults[0].result.models.some(model => model.mode === 'autoeffort:codex:gpt-5.6-sol'));
+});

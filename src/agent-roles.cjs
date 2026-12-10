@@ -1,7 +1,7 @@
 'use strict';
 
 const { randomUUID } = require('node:crypto');
-const { autoStep } = require('../ui/agent-state.js');
+const { autoStep, parseAutoEffort } = require('../ui/agent-state.js');
 
 // Advisor and worker sub-bots (2026-11-20, the user): a bot is the supervisor at its own model and effort. Its advisor
 // sub-bot answers ask_advisor and /advisor; worker sub-bots take well-defined parts of its work at the Workers setting
@@ -110,7 +110,7 @@ function workerMode(agents, sourceController, source, profile) {
   const step = autoStep('workerModel', setting);
   if (step === null) {
     const choice = sourceController.resolveWorker(setting);
-    return choice && sourceController.available(choice) ? choice.id : null;
+    return choice && sourceController.available(choice) ? (parseAutoEffort(setting) ? setting : choice.id) : null;
   }
   if (sourceController.canStepEffort && !sourceController.canStepEffort(undefined, source)) return null;
   return sourceController.stepEffort(sourceController.currentRoute(source), step)?.id || null;

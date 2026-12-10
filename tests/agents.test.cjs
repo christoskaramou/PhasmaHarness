@@ -2207,7 +2207,7 @@ test('new and existing Codex chats expose agent tools through a session-bound MC
   assert.equal(started.params.config['features.multi_agent'], false, 'untracked agent chats must not expose provider-native subagents');
   assert.match(started.params.developerInstructions, /MUST call agent_create and confirm its returned id/);
   const server = started.params.config['mcp_servers.phasma_harness'];
-  assert.deepEqual(server.enabled_tools, ['agent_revise', 'agent_transfer_owner', 'agents_list', 'agent_models', 'agent_create', 'agent_delegate', 'agent_read_context', 'agent_stop', 'agent_delete', 'agent_set_access', 'agent_message', 'agent_artifact', 'routine', 'routines_report', 'harness_check_update', 'harness_restart', 'read_settings', 'write_settings', 'memory_note', 'ask_advisor', 'request_review', 'image_list', 'image_ask', 'image_read', 'connector_tools', 'connector_call', 'router_read_output']);
+  assert.deepEqual(server.enabled_tools, ['agent_revise', 'agent_transfer_owner', 'agents_list', 'agent_models', 'agent_create', 'agent_delegate', 'agent_read_context', 'agent_stop', 'agent_delete', 'agent_set_access', 'agent_message', 'agent_artifact', 'routine', 'routines_report', 'harness_check_update', 'harness_restart', 'read_settings', 'write_settings', 'memory_note', 'ask_advisor', 'request_review', 'provider_usage', 'agent_set_model', 'image_list', 'image_ask', 'image_read', 'connector_tools', 'connector_call', 'router_read_output']);
   assert.ok(MCP_TOOLS.some(tool => tool.name === 'agent_delete') && claudeAllowedHelpers('danger-full-access').includes('mcp__phasma_harness__agent_delete'));
   assert.equal(server.env.PHASMA_SESSION_ID, source.id);
   assert.equal(server.env.ELECTRON_RUN_AS_NODE, '1');
@@ -5016,4 +5016,241 @@ test('transient sub-bots auto-delete after returning while persistent sub-bots s
   assert.equal(agents.profile(keeper.id), undefined, 'parent bot deleted its own idle sub-bot');
   complete(leadBot, chat, 'Cleaned up Keeper.');
   await until(() => !leadBot.busy);
+});
+
+test('provider_usage and agent_set_model are restricted to Hub and top-level main bots', async t => {
+  const { agents, primary, workspace, add } = await setup(t);
+  const providerUsage = require('../src/provider-usage.cjs');
+  const origBuilder = providerUsage.buildAgentUsageReport;
+  const builderCalls = [];
+  t.mock.method(providerUsage, 'buildAgentUsageReport', (agentsArg, controllerArg, usageArg) => {
+    builderCalls.push({ agentsArg, controllerArg, usageArg });
+    return origBuilder(agentsArg, controllerArg, usageArg);
+  });
+
+  const lead = await add('Lead');
+  const leadChat = agents.conversation(lead, true);
+  // Top-level main bot can call provider_usage (including optional filter).
+  const report = await agents.tool(lead, leadChat, 'provider_usage', { filter: 'codex' });
+  assert.equal(builderCalls.length, 1);
+  assert.equal(builderCalls[0].agentsArg, agents);
+  assert.equal(builderCalls[0].controllerArg, lead);
+  assert.equal(builderCalls[0].usageArg.filter, 'codex');
+  assert.equal(report.currentAgent.agentId, lead.agentId);
+  assert.ok(Array.isArray(report.models));
+
+  // Read-only cancelled/revising allowlists permit provider_usage, while agent_set_model is blocked.
+  leadChat.delegation = { id: 'job-cancelled', cancelled: true, delivered: false };
+  await agents.tool(lead, leadChat, 'provider_usage', {});
+  await assert.rejects(Promise.resolve().then(() => agents.tool(lead, leadChat, 'agent_set_model', { mode: 'terra-light' })), /assignment was stopped/);
+  leadChat.delegation = null;
+
+  leadChat.agentReplyCancelledActive = true;
+  await agents.tool(lead, leadChat, 'provider_usage', {});
+  await assert.rejects(Promise.resolve().then(() => agents.tool(lead, leadChat, 'agent_set_model', { mode: 'terra-light' })), /cancelled result/);
+  leadChat.agentReplyCancelledActive = false;
+
+  leadChat.delegation = { id: 'job-revise', state: 'revising', delivered: false };
+  await agents.tool(lead, leadChat, 'provider_usage', {});
+  await assert.rejects(Promise.resolve().then(() => agents.tool(lead, leadChat, 'agent_set_model', { mode: 'terra-light' })), /accepted assignment change/);
+  leadChat.delegation = null;
+
+  // Worker sub-bot, advisor sub-bot, reviewer sub-bot, and batch worker are all rejected from both tools.
+  const workerProfile = await agents.saveAgent({ name: 'WorkerSub', instructions: 'Work.', workspace, access: 'workspace-write', mode: 'terra-light', createdBy: lead.agentId, role: 'worker' });
+  const advisorProfile = await agents.saveAgent({ name: 'AdvisorSub', instructions: 'Advise.', workspace, access: 'read-only', mode: 'terra-light', createdBy: lead.agentId, role: 'advisor' });
+  const reviewerProfile = await agents.saveAgent({ name: 'ReviewerSub', instructions: 'Review.', workspace, access: 'read-only', mode: 'terra-light', createdBy: lead.agentId, role: 'reviewer' });
+  const batchId = 'batch-test-1';
+  agents.workspaces.record = dir => (path.resolve(dir) === path.resolve(workspace) ? { workspace, source: workspace, batchId, index: 1 } : null);
+  const batchProfile = await agents.saveAgent({ name: 'BatchWorker', instructions: 'Batch.', workspace, access: 'workspace-write', mode: 'terra-light' }, batchId);
+
+  for (const profile of [workerProfile, advisorProfile, reviewerProfile, batchProfile]) {
+    const bot = agents.controller(profile.id);
+    await agents.initializeController(bot);
+    const botChat = agents.conversation(bot, true);
+    assert.equal(agents.isMainBot(bot), false, `${profile.name} is not a main bot`);
+    assert.doesNotMatch(agents.instructions(bot, botChat), /provider_usage|agent_set_model/);
+    await assert.rejects(Promise.resolve().then(() => agents.tool(bot, botChat, 'provider_usage', {})),
+      profile.role === 'reviewer' ? /reviewer uses no agent tools/ : /Only top-level bots and Hub/);
+    await assert.rejects(Promise.resolve().then(() => agents.tool(bot, botChat, 'agent_set_model', { mode: 'terra-light' })),
+      profile.role === 'reviewer' ? /reviewer uses no agent tools/ : /Only top-level bots and Hub/);
+  }
+
+  assert.equal(agents.isMainBot(primary), true);
+  assert.equal(agents.isMainBot(lead), true);
+  assert.match(agents.instructions(lead, leadChat), /provider_usage[\s\S]*agent_set_model/);
+});
+
+test('top-level main bot uses agent_set_model for mid-turn mode queueing, immediate workerModel, and worker pinning', async t => {
+  const { agents, primary, workspace, add } = await setup(t);
+  primary.models = [
+    { model: 'gpt-5.6-terra', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+    { model: 'gpt-5.6-sol', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] },
+  ];
+  agents.configure = async controller => { controller.client.models = primary.models; };
+  await agents.initializeController(primary);
+  const leadBot = await add('Lead');
+  const otherBot = await add('Other');
+  await agents.saveAgent({ ...agents.profile(leadBot.agentId), inheritMode: true, workerModel: 'chat' });
+  const leadChat = agents.conversation(leadBot, true);
+
+  // Persistent worker sub-bot + advisor/reviewer sub-bots under Lead.
+  const workerProfile = await agents.tool(leadBot, leadChat, 'agent_create', { name: 'Helper', instructions: 'Build parts.' });
+  assert.equal(workerProfile.role, 'worker');
+  const workerExec = agents.execution(workerProfile.id);
+  await agents.initializeController(workerExec);
+  leadBot.smartRouter.choose = async () => ({ ...leadBot.resolveWorker('codex:gpt-5.6-sol:medium'), assessment: { needsChecks: false } });
+  workerExec.smartRouter.choose = async () => ({ ...workerExec.resolveWorker('codex:gpt-5.6-sol:low'), assessment: { needsChecks: false } });
+  const advisorProfile = await agents.saveAgent({ name: 'Lead Advisor', instructions: 'Advise.', workspace, access: 'read-only', mode: 'terra-light', createdBy: leadBot.agentId, role: 'advisor' });
+  const reviewerProfile = await agents.saveAgent({ name: 'Lead Reviewer', instructions: 'Review.', workspace, access: 'read-only', mode: 'terra-light', createdBy: leadBot.agentId, role: 'reviewer' });
+
+  // Mid-turn on Lead: switching own mode queues in pendingEdits with inheritMode: false.
+  await start(leadBot, leadChat);
+  const solAuto = 'autoeffort:codex:gpt-5.6-sol';
+  const terraHigh = 'codex:gpt-5.6-terra:high';
+  const queued = await leadBot.bridgeTool(leadChat.id, 'agent_set_model', { mode: solAuto });
+  assert.equal(queued.status, 'pending');
+  assert.equal(agents.primary.data.pendingEdits[leadBot.agentId].value.mode, solAuto);
+  assert.equal(agents.primary.data.pendingEdits[leadBot.agentId].value.inheritMode, false);
+  assert.equal(agents.profile(leadBot.agentId).mode, 'auto', 'active turn keeps current mode until idle');
+  assert.equal(agents.profile(leadBot.agentId).inheritMode, true);
+
+  // Mid-turn: switching own workerModel applies IMMEDIATELY, resolves autoeffort: to a concrete preset ID for the Edit dialog, and survives pending mode edit!
+  const solMedium = 'codex:gpt-5.6-sol:medium';
+  const workerUpdated = await leadBot.bridgeTool(leadChat.id, 'agent_set_model', { workerModel: solAuto });
+  assert.equal(workerUpdated.status, 'updated');
+  assert.equal(workerUpdated.workerModel, solMedium);
+  assert.equal(agents.profile(leadBot.agentId).workerModel, solMedium);
+  assert.equal(leadBot.data.settings.workerModel, solMedium);
+  assert.equal(agents.primary.data.pendingEdits[leadBot.agentId].value.workerModel, solMedium);
+
+  // Delegate in the SAME turn: worker sub-bot picks up the new concrete workerModel immediately!
+  const job1 = agents.delegate(leadBot, leadChat, workerProfile.id, 'Task with new workerModel.');
+  assert.equal(agents.findJob(job1.jobId).job.mode, solMedium);
+  await until(() => workerExec.activeTurns.size > 0);
+  complete(workerExec, agents.conversation(workerExec), 'Done 1.');
+  await until(() => !workerExec.busy);
+
+  // Finish Lead's turn (and deliver worker reply): pending mode edit applies while retaining workerModel!
+  complete(leadBot, leadChat, 'Dispatched.');
+  await until(() => leadBot.activeTurns.has(leadChat.id));
+  complete(leadBot, leadChat, 'Handled reply.');
+  await until(() => !leadBot.busy && !agents.primary.data.pendingEdits?.[leadBot.agentId]);
+  assert.equal(agents.profile(leadBot.agentId).mode, solAuto);
+  assert.equal(agents.profile(leadBot.agentId).inheritMode, false);
+  assert.equal(agents.profile(leadBot.agentId).workerModel, solMedium);
+
+  // Pinning worker sub-bot's mode sets pinnedMode: true so delegate() preserves it instead of overwriting with workerModel.
+  const pinned = await agents.tool(leadBot, leadChat, 'agent_set_model', { agentId: workerProfile.id, mode: terraHigh });
+  assert.deepEqual([pinned.status, pinned.mode, pinned.pinnedMode], ['updated', terraHigh, true]);
+  assert.equal(agents.profile(workerProfile.id).pinnedMode, true);
+  const job2 = agents.delegate(leadBot, leadChat, workerProfile.id, 'Task while pinned.');
+  assert.equal(agents.findJob(job2.jobId).job.mode, terraHigh);
+  await until(() => workerExec.activeTurns.size > 0);
+  complete(workerExec, agents.conversation(workerExec), 'Done 2.');
+  await until(() => !workerExec.busy);
+
+  // Resetting worker sub-bot with mode: "inherit" unpins it so delegate() follows workerModel again.
+  const unpinned = await agents.tool(leadBot, leadChat, 'agent_set_model', { agentId: workerProfile.id, mode: 'inherit' });
+  assert.equal(unpinned.pinnedMode, false);
+  assert.equal(agents.profile(workerProfile.id).pinnedMode, undefined);
+  assert.equal(agents.profile(workerProfile.id).inheritMode, true);
+  const job3 = agents.delegate(leadBot, leadChat, workerProfile.id, 'Task after unpin.');
+  assert.equal(agents.findJob(job3.jobId).job.mode, solMedium);
+  await until(() => workerExec.activeTurns.size > 0);
+  complete(workerExec, agents.conversation(workerExec), 'Done 3.');
+  await until(() => !workerExec.busy);
+
+  // Authorization boundaries for top-level main bots: cannot change Hub, another top-level bot, or advisor/reviewer.
+  await assert.rejects(agents.tool(leadBot, leadChat, 'agent_set_model', { agentId: 'main', mode: solAuto }), /only change your own model/);
+  await assert.rejects(agents.tool(leadBot, leadChat, 'agent_set_model', { agentId: otherBot.agentId, mode: solAuto }), /only change your own model/);
+  await assert.rejects(agents.tool(leadBot, leadChat, 'agent_set_model', { agentId: workerProfile.id, workerModel: 'off' }), /Role\/model options.*only be changed on your own bot/);
+  await assert.rejects(agents.tool(leadBot, leadChat, 'agent_set_model', { agentId: advisorProfile.id, mode: solAuto }), /Advisor and Reviewer sub-bots/);
+  await assert.rejects(agents.tool(leadBot, leadChat, 'agent_set_model', { agentId: reviewerProfile.id, mode: solAuto }), /Advisor and Reviewer sub-bots/);
+  await assert.rejects(agents.tool(leadBot, leadChat, 'agent_set_model', { dreamModel: 'hub' }), /dreamModel can only be changed on Hub/);
+
+  // Top-level main bots can manage ALL of their own role/model options (advisor, reviewer, secondary, router, effortCap).
+  const roleRes = await agents.tool(leadBot, leadChat, 'agent_set_model', {
+    advisorModel: 'chat:2',
+    reviewerModel: solAuto,
+    secondaryModel: 'codex:gpt-5.6-terra:low',
+    router: 'secondary',
+    effortCap: 'high',
+  });
+  assert.equal(roleRes.status, 'updated');
+  assert.equal(roleRes.advisorModel, 'chat:2');
+  assert.equal(roleRes.reviewerModel, 'codex:gpt-5.6-sol:medium');
+  assert.equal(roleRes.secondaryModel, 'codex:gpt-5.6-terra:low');
+  assert.equal(roleRes.router, 'secondary');
+  assert.equal(roleRes.effortCap, 'high');
+  assert.equal(agents.botSetting(leadBot.agentId, 'advisorModel'), 'chat:2');
+  assert.equal(agents.botSetting(leadBot.agentId, 'reviewerModel'), 'codex:gpt-5.6-sol:medium');
+  assert.equal(agents.botSetting(leadBot.agentId, 'secondaryModel'), 'codex:gpt-5.6-terra:low');
+  assert.equal(agents.botSetting(leadBot.agentId, 'router'), 'secondary');
+  assert.equal(agents.botSetting(leadBot.agentId, 'effortCap'), 'high');
+  // Resolving an autoeffort mode for secondaryModel / advisorModel resolves to an available chatScan choice, and 'inherit' clears overrides.
+  const scanRes = await agents.tool(leadBot, leadChat, 'agent_set_model', { advisorModel: solAuto, secondaryModel: solAuto, router: 'inherit', effortCap: 'inherit' });
+  assert.equal(scanRes.advisorModel, 'codex:gpt-5.6-sol:medium');
+  assert.equal(scanRes.secondaryModel, 'codex:gpt-5.6-sol:medium');
+  assert.equal(agents.profile(leadBot.agentId).router, undefined);
+  assert.equal(agents.profile(leadBot.agentId).effortCap, undefined);
+});
+
+test('Hub uses agent_set_model on main and top-level bots with workspace and access checks', async t => {
+  const { agents, primary, workspace, directory, add } = await setup(t);
+  primary.models = [
+    { model: 'gpt-5.6-terra', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+    { model: 'gpt-5.6-sol', supportedReasoningEfforts: [{ reasoningEffort: 'low' }, { reasoningEffort: 'medium' }] },
+  ];
+  agents.configure = async controller => { controller.client.models = primary.models; };
+  await agents.initializeController(primary);
+  const source = primary.create(workspace, 'workspace-write');
+  const topBot = await add('Top', workspace, 'read-only');
+  const strongBot = await add('Strong', workspace, 'danger-full-access');
+  const otherDir = path.join(directory, 'other-ws');
+  fs.mkdirSync(otherDir);
+  const remoteBot = await add('Remote', otherDir, 'read-only');
+  const subBot = await agents.saveAgent({ name: 'TopWorker', instructions: 'Work.', workspace, access: 'workspace-write', mode: 'terra-light', createdBy: topBot.agentId, role: 'worker' });
+
+  const solAuto = 'autoeffort:codex:gpt-5.6-sol';
+  const own = await agents.tool(primary, source, 'agent_set_model', {
+    mode: solAuto,
+    workerModel: 'codex:gpt-5.6-terra:low',
+    advisorModel: 'chat:max',
+    reviewerModel: 'codex:gpt-5.6-terra:high',
+    secondaryModel: 'codex:gpt-5.6-terra:low',
+    router: 'secondary',
+    effortCap: 'high',
+    dreamModel: 'codex:gpt-5.6-sol:medium',
+  });
+  assert.equal(own.agentId, 'main');
+  assert.equal(own.mode, solAuto);
+  assert.equal(own.workerModel, 'codex:gpt-5.6-terra:low');
+  assert.equal(own.advisorModel, 'chat:max');
+  assert.equal(own.reviewerModel, 'codex:gpt-5.6-terra:high');
+  assert.equal(own.secondaryModel, 'codex:gpt-5.6-terra:low');
+  assert.equal(own.router, 'secondary');
+  assert.equal(own.effortCap, 'high');
+  assert.equal(own.dreamModel, 'codex:gpt-5.6-sol:medium');
+  assert.equal(own.status, 'updated');
+  assert.equal(primary.data.settings.mode, solAuto);
+  assert.equal(primary.data.settings.workerModel, 'codex:gpt-5.6-terra:low');
+  assert.equal(primary.data.settings.advisorModel, 'chat:max');
+  assert.equal(primary.data.settings.reviewerModel, 'codex:gpt-5.6-terra:high');
+  assert.equal(primary.data.settings.secondaryModel, 'codex:gpt-5.6-terra:low');
+  assert.equal(primary.data.settings.router, 'secondary');
+  assert.equal(primary.data.settings.effortCap, 'high');
+  assert.equal(primary.data.settings.dreamModel, 'codex:gpt-5.6-sol:medium');
+
+  await assert.rejects(agents.tool(primary, source, 'agent_set_model', { workerModel: 'inherit' }), /Hub has no Inherit/);
+  await assert.rejects(agents.tool(primary, source, 'agent_set_model', { mode: 'inherit' }), /Use "inherit" only on a worker sub-bot/);
+
+  const topUpdated = await agents.tool(primary, source, 'agent_set_model', { agentId: topBot.agentId, mode: solAuto, reviewerModel: 'codex:gpt-5.6-terra:high', effortCap: 'medium' });
+  assert.deepEqual(topUpdated, { agentId: topBot.agentId, name: 'Top', mode: solAuto, reviewerModel: 'codex:gpt-5.6-terra:high', effortCap: 'medium', status: 'updated' });
+  assert.equal(agents.profile(topBot.agentId).mode, solAuto);
+  assert.equal(agents.profile(topBot.agentId).reviewerModel, 'codex:gpt-5.6-terra:high');
+  assert.equal(agents.profile(topBot.agentId).effortCap, 'medium');
+
+  await assert.rejects(agents.tool(primary, source, 'agent_set_model', { agentId: strongBot.agentId, mode: 'terra-light' }), /more access than this conversation/);
+  await assert.rejects(agents.tool(primary, source, 'agent_set_model', { agentId: remoteBot.agentId, mode: 'terra-light' }), /another workspace requires Full access/);
+  await assert.rejects(agents.tool(primary, source, 'agent_set_model', { agentId: subBot.id, mode: 'terra-light' }), /works for the bot that made it/);
 });

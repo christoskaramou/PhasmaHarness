@@ -739,12 +739,17 @@ function subBotCreator(id = selectedAgent) {
   const profile = state?.agents?.find(agent => agent.id === id);
   return isSubBot(profile) ? state.agents.find(agent => agent.id === profile.createdBy)?.name || 'the bot that made it' : null;
 }
+const TRANSIENT_NOTE = 'Transient · auto-deletes after returning its result';
 // Active delegated work uses the read-only execution view. Completed work also appears in the direct chat below.
 // Sub-bots always use the read-only execution view.
 function readOnlyNote() {
   const creator = subBotCreator();
-  if (creator)
-    return `Read only: ${creator} gives this bot its work.`;
+  if (creator) {
+    const profile = state?.agents?.find(agent => agent.id === selectedAgent);
+    return profile?.transient
+      ? `Read only: ${creator} gives this transient bot its work; it deletes itself after returning.`
+      : `Read only: ${creator} gives this bot its work.`;
+  }
   const background = fleetState?.executionStates?.[selectedAgent];
   const work = background?.sessions.find(chat => chat.id === background.conversationId);
   const job = work?.delegation;
@@ -1520,7 +1525,7 @@ const ROLE_ROWS = { advisor: { auto: 'Auto: bot’s model', setting: 'advisorMod
 const roleSteps = key => HarnessAgentState.ROLE_STEPS[ROLE_ROWS[key].setting];
 const roleStep = (key, id) => roleSteps(key).find(([value]) => value === id);
 const roleLabel = (key, id) => id === 'off' ? 'Off' : roleStep(key, id) ? `${ROLE_ROWS[key].auto} · ${roleStep(key, id)[1].toLowerCase()}`
-  : ROLE_ROWS[key].presets().find(p => p.id === id)?.label || id;
+  : ROLE_ROWS[key].presets().find(p => p.id === id)?.label || autoEffortLabel(id) || id;
 function modeHasSeparateEffort(mode, presets) {
   if (providersConnecting().active) return true;
   return HarnessAgentState.hasSeparateEffort(presets || [], mode);
@@ -2545,8 +2550,9 @@ function renderAgents() {
       node.classList.add('agent-nav-sub');
       node.style.setProperty('--depth', row.depth);
     }
+    if (row.transient) node.classList.add('agent-nav-transient');
     node.setAttribute('aria-pressed', String(row.id === selectedAgent && !current()?.group));
-    const spoken = `${row.name} · ${row.status}${row.subWorking ? ' · a bot under it is working' : ''}`;
+    const spoken = `${row.name}${row.transient ? ' · Transient' : ''} · ${row.status}${row.subWorking ? ' · a bot under it is working' : ''}`;
     node.setAttribute('aria-label', spoken);
     node.setAttribute('aria-haspopup', 'menu');
     const label = element('span', 'agent-nav-label');
@@ -2560,6 +2566,11 @@ function renderAgents() {
     }
     if (row.unread) { node.classList.add('agent-unread'); node.setAttribute('aria-label', `${spoken} · new reply`); }
     node.append(avatar(row), label);
+    if (row.transient) {
+      const tag = element('span', 'agent-transient', 'Transient');
+      tag.title = TRANSIENT_NOTE;
+      node.append(tag);
+    }
     if (row.subBots) {
       const count = element('span', 'agent-subbots', String(row.subBots));
       count.title = `${row.subBots} ${row.subBots === 1 ? 'bot' : 'bots'} under it`;
@@ -2572,7 +2583,7 @@ function renderAgents() {
     bell.innerHTML = BELL_ICON;
     bell.title = row.alerts.count ? `${row.alerts.count} new notification${row.alerts.count === 1 ? '' : 's'}` : 'Notifications';
     node.append(bell);
-    node.title = `${row.name} · ${row.status}\n${row.error || row.waiting || row.preview || row.workspace}`;
+    node.title = `${row.name}${row.transient ? ` · ${TRANSIENT_NOTE}` : ''} · ${row.status}\n${row.error || row.waiting || row.preview || row.workspace}`;
     return node;
   };
   $('#main-agent-list').replaceChildren(...sidebar.filter(row => row.id === 'main').map(nav));
@@ -2581,7 +2592,14 @@ function renderAgents() {
     ? 'Finished batch workers are in Overview.' : 'Create an agent for a new conversation.'));
   $('#agent-cards').replaceChildren(...rows.map(row => {
     const card = element('article', `agent-card${row.id === selectedAgent ? ' selected' : ''}`);
-    const heading = element('div', 'agent-card-heading'); heading.append(avatar(row), element('h3', '', row.name), badge(row));
+    const heading = element('div', 'agent-card-heading');
+    heading.append(avatar(row), element('h3', '', row.name));
+    if (row.transient) {
+      const tag = element('span', 'agent-badge transient', 'Transient');
+      tag.title = TRANSIENT_NOTE;
+      heading.append(tag);
+    }
+    heading.append(badge(row));
     const role = element('p', 'agent-role', row.instructions || 'General-purpose assistant for your workspace.'); role.title = row.instructions || '';
     const details = element('div', 'agent-details');
     const folder = element('span', '', row.workspace?.split(/[\\/]/).filter(Boolean).at(-1) || 'No workspace'); folder.title = row.workspace;
@@ -2978,7 +2996,11 @@ function render() {
   renderGroups();
   $('#route-preview').hidden = !!state.coordinator;
   const ready = state.connection === 'ready';
-  $('#session-title').textContent = session?.group ? session.title : state.agents?.find(a => a.id === selectedAgent)?.name || 'Assistant';
+  const selectedProfile = state.agents?.find(a => a.id === selectedAgent);
+  $('#session-title').textContent = session?.group ? session.title : selectedProfile?.name || 'Assistant';
+  const sessionTransient = $('#session-transient');
+  sessionTransient.hidden = !!session?.group || !selectedProfile?.transient;
+  sessionTransient.title = TRANSIENT_NOTE;
   const iconAgent = session?.group ? session.id : selectedAgent;
   const iconIsHub = !session?.group && selectedAgent === 'main';
   const sessionIconKey = `${iconAgent}\0${iconIsHub}`;
@@ -3858,7 +3880,7 @@ const WRITERS = { codex: 'Codex CLI', 'claude-cli': 'Claude CLI', 'cursor-cli': 
 function writer(item, session, routeIndex = null) {
   if (item.groupSpeaker) return item.groupSpeaker.name;
   if (item.type === 'plan') return 'Plan';
-  if (item.commandFailure) return 'Harness';
+  if (item.commandFailure || item.commandOutput) return 'Harness';
   if (item.tldr || item.advisor) return WRITERS[item.provider || 'codex'] || 'Codex CLI';
   if (item.routeLabel === 'Jev · quick answer') return 'Jev';
   const route = item.turnId ? (routeIndex ? routeIndex.routeByTurnId.get(item.turnId) : (session.routes || []).find(r => r.turnId === item.turnId)) : null;
@@ -4096,8 +4118,8 @@ function renderMessages(session, { scroll = true } = {}) {
     // bellOnly: a notification (e.g. the test pool's passed and skipped tests) listed in the bot's bell, not the chat.
     if (item.internal || item.agentReply || item.bellOnly || isMaintenance) continue;
     if (item.type === 'info' && state.settings.showInfo === false) continue;
-    // A /tldr summary and an advisor's advice show even with steps hidden.
-    if (hideSteps && !CHAT_ITEM_TYPES.has(item.type) && !item.tldr && !item.advisor && !item.commandFailure) continue;
+    // A /tldr summary, command output and an advisor's advice show even with steps hidden.
+    if (hideSteps && !CHAT_ITEM_TYPES.has(item.type) && !item.tldr && !item.advisor && !item.commandFailure && !item.commandOutput) continue;
     if (item.type === 'info' && item.kind === 'reasoning') {
       if (thinking && item.turnId) { thinking.updates.push(item); continue; }
       thinking = entry;
@@ -4174,15 +4196,15 @@ function renderMessages(session, { scroll = true } = {}) {
       }
       node.replaceChildren(details);
     } else if (item.type === 'agentResult') { entry.streamBody = null; entry.streamChromeKey = ''; renderAgentResult(item, node, session); }
-    // A /tldr summary reads like a normal answer: bubble, Copy, time and model label.
-    else if (item.type === 'notice' && !item.tldr && !item.advisor && !item.commandFailure) { entry.streamBody = null; entry.streamChromeKey = ''; renderNotice(item, node, session); }
+    // A /tldr summary or command output reads like a normal answer: bubble, Copy, time and model label.
+    else if (item.type === 'notice' && !item.tldr && !item.advisor && !item.commandFailure && !item.commandOutput) { entry.streamBody = null; entry.streamChromeKey = ''; renderNotice(item, node, session); }
     else if (item.type === 'agentArtifact' && item.localOnly) {
       entry.streamBody = null; entry.streamChromeKey = '';
       node.className = 'message';
       node.replaceChildren(element('div', 'message-label', 'Artifact available'), renderArtifacts([item.artifact], session.id, item.id));
     }
     else if (item.type === 'imageGeneration') { entry.streamBody = null; entry.streamChromeKey = ''; renderImageGeneration(item, node, session, who); }
-    else if (item.type === 'userMessage' || item.type === 'agentMessage' || item.type === 'plan' || item.tldr || item.advisor || item.commandFailure) {
+    else if (item.type === 'userMessage' || item.type === 'agentMessage' || item.type === 'plan' || item.tldr || item.advisor || item.commandFailure || item.commandOutput) {
       const user = item.type === 'userMessage';
       const className = `message ${user ? 'user' : item.phase === 'commentary' ? 'commentary' : 'assistant'}`;
       const routeLabel = selected?.label || item.routeLabel;
@@ -4799,6 +4821,74 @@ function goalEditor(goal) {
 let commandPanel = null, commandPicking = false;
 let usagePanelState = { requestId: 0, loading: false, filter: '', data: null, error: null };
 let usageWidgetState = { open: false, requestId: 0, loading: false, data: null, error: null };
+const dismissedSwapKeys = new Set();
+
+function currentBotProviderInfo() {
+  let mode = currentMode();
+  if (mode === 'auto' && state?.coordinator) mode = state.hubMode;
+  const auto = HarnessAgentState.parseAutoEffort(mode);
+  const preset = state?.presets?.find(p => auto
+    ? (p.provider || 'codex') === auto.provider && p.model === auto.model
+    : p.id === mode);
+  const choice = preset || auto || current()?.routes?.at(-1);
+  if (!choice?.model && !choice?.provider) return null;
+  const provider = choice.provider || 'codex';
+  return { provider, model: choice.model || '', label: choice.label || choice.model || providerTitle(provider) };
+}
+
+function stateUsageProviders() {
+  if (usageWidgetState.data?.providers?.length) return usageWidgetState.data.providers;
+  const ids = new Set((state?.presets || []).filter(p => p.available !== false).map(p => p.provider || 'codex'));
+  const labels = { primary: '5-hour', secondary: 'Weekly', five_hour: '5-hour', seven_day: 'Weekly' };
+  return Array.from(ids, id => {
+    const limits = Object.entries(state?.providerLimits || {})
+      .filter(([key, limit]) => (key === id || key.startsWith(id + ':')) && limit?.until > Date.now())
+      .map(([, limit]) => limit);
+    const windows = Object.entries(state?.providerQuotas?.[id] || {})
+      .filter(([, w]) => Number.isFinite(w?.usedPercent))
+      .map(([key, w]) => ({ ...w, label: w.label || labels[key] || key, remainingPercent: Math.max(0, 100 - w.usedPercent) }));
+    return { id, label: providerTitle(id), connected: true, windows, limits };
+  });
+}
+
+function currentSwapSuggestion(providers = null) {
+  if (!state || current()?.group || subBotCreator() || typeof HarnessAgentState?.providerSwapSuggestion !== 'function') return null;
+  const info = currentBotProviderInfo();
+  return info && HarnessAgentState.providerSwapSuggestion(providers || stateUsageProviders(), info.provider,
+    { currentModel: info.model, currentLabel: info.label });
+}
+
+function swapModelButton() {
+  return goalButton('usage-swap-action', 'Switch model', 'Switch model', () => {
+    if (subBotCreator()) return;
+    closeUsageWidget();
+    if ($('#command-dialog').open) $('#command-dialog').close();
+    openCommandPanel('model');
+  });
+}
+
+function renderUsageSwapNotice(data, suggestion = currentSwapSuggestion(data?.providers)) {
+  if (!suggestion) return null;
+  const notice = element('div', 'usage-swap-notice');
+  notice.setAttribute('role', 'status');
+  notice.append(element('span', '', suggestion.message), swapModelButton());
+  return notice;
+}
+
+function renderUsageSwapBanner() {
+  const banner = $('#usage-swap-banner'), suggestion = currentSwapSuggestion();
+  banner.hidden = !suggestion || dismissedSwapKeys.has(suggestion.key);
+  if (!banner.hidden && (banner.dataset.key !== suggestion.key || banner.firstChild?.textContent !== suggestion.message)) {
+    const dismiss = goalButton('usage-swap-dismiss', '×', 'Dismiss provider swap suggestion', () => {
+      dismissedSwapKeys.add(suggestion.key);
+      banner.hidden = true;
+      $('#prompt').focus();
+    });
+    banner.dataset.key = suggestion.key;
+    banner.replaceChildren(element('span', '', suggestion.message), swapModelButton(), dismiss);
+  }
+  return suggestion;
+}
 function openUsagePanel(filter = '') {
   const trimmed = String(filter || '').trim();
   commandPanel = { name: 'usage', agent: selectedAgent, session: selectedId, filter: trimmed };
@@ -4882,7 +4972,8 @@ function renderUsageWidget() {
   const toggle = $('#usage-widget-toggle'), widget = $('#usage-widget');
   if (!toggle || !widget) return;
   const hasLimit = Object.values(state?.providerLimits || {}).some(limit => limit?.until > Date.now());
-  toggle.classList.toggle('limited', hasLimit);
+  const suggestion = renderUsageSwapBanner();
+  toggle.classList.toggle('limited', hasLimit || !!suggestion);
   toggle.setAttribute('aria-expanded', String(usageWidgetState.open));
   toggle.setAttribute('aria-pressed', String(usageWidgetState.open));
   widget.hidden = !usageWidgetState.open;
@@ -4891,7 +4982,7 @@ function renderUsageWidget() {
   const { requestId, loading, data, error } = usageWidgetState;
   refresh.disabled = loading;
   errorNode.textContent = error || '';
-  const signature = JSON.stringify([requestId, loading, error, data]);
+  const signature = JSON.stringify([requestId, loading, error, data, suggestion?.message]);
   if (body.dataset.signature === signature) return;
   body.dataset.signature = signature;
   if (loading) status.replaceChildren(spinner(), element('span', '', 'Checking…'));
@@ -4904,7 +4995,11 @@ function renderUsageWidget() {
   } else if (data) {
     const providers = Array.isArray(data.providers) ? data.providers : [];
     if (!providers.length) nodes.push(element('p', 'muted', 'No providers are connected.'));
-    else for (const provider of providers) nodes.push(renderUsageProvider(provider));
+    else {
+      const notice = renderUsageSwapNotice(data, suggestion);
+      if (notice) nodes.push(notice);
+      for (const provider of providers) nodes.push(renderUsageProvider(provider));
+    }
   }
   body.replaceChildren(...nodes);
 }
@@ -5169,7 +5264,8 @@ function renderUsagePanel(content) {
   const sessionUsage = !filter ? current()?.usage || null : null;
   const { requestId, loading, data, error } = usagePanelState;
   $('#command-error').textContent = error || '';
-  const signature = JSON.stringify(['usage', filter, requestId, loading, error, data, sessionUsage?.total || null, !!sessionUsage?.cacheUnknown, !!sessionUsage?.incomplete]);
+  const suggestion = !filter && data?.providers?.length ? currentSwapSuggestion(data.providers) : null;
+  const signature = JSON.stringify(['usage', suggestion?.message, filter, requestId, loading, error, data, sessionUsage?.total || null, !!sessionUsage?.cacheUnknown, !!sessionUsage?.incomplete]);
   if (content.dataset.signature === signature) return;
   const refocusRefresh = content.contains(document.activeElement) && document.activeElement.classList.contains('usage-refresh');
   content.dataset.signature = signature;
@@ -5202,6 +5298,8 @@ function renderUsagePanel(content) {
     if (!providers.length) {
       nodes.push(element('p', 'muted', data.filter ? `No provider matched "${data.filter}".` : 'No providers are connected. Connect one in Settings → Providers.'));
     } else {
+      const notice = renderUsageSwapNotice(data, suggestion);
+      if (notice) nodes.push(notice);
       for (const provider of providers) nodes.push(renderUsageProvider(provider));
     }
   }
@@ -5318,7 +5416,7 @@ function hideSlashMenu() {
 function renderSlashMenu() {
   const prompt = $('#prompt'), menu = $('#slash-menu');
   const mention = groupMentionQuery();
-  const query = mention ?? prompt.value.trim().match(/^\/([a-z-]*)$/i)?.[1].toLowerCase();
+  const query = mention ?? prompt.value.trim().match(/^\/([a-z_-]*)$/i)?.[1].toLowerCase();
   if (query === undefined || slashDismissed || document.activeElement !== prompt || submitting || readingImages || changingPermissions || readOnlyNote()) { hideSlashMenu(); return; }
   const entries = mention !== undefined ? mentionMembers().filter(bot => bot.name.toLowerCase().startsWith(query)).map(({ id, name }) => ({ id, name }))
     : Object.keys(COMMANDS).filter(name => name.startsWith(query)).map(name => ({ id:name, name }));
@@ -5702,7 +5800,12 @@ function acceptSuggestion() {
 // unavailable. The saved choice shows, except while its own change is being saved.
 function fillModelEffort(select, effort, presets, saved, first) {
   const groups = presetGroups(presets);
-  const group = groups.find(g => g.variants.some(p => p.id === saved));
+  const parsedAuto = HarnessAgentState.parseAutoEffort(saved);
+  const group = groups.find(g => g.variants.some(p => p.id === saved))
+    || (parsedAuto ? groups.find(g => g.key === `${parsedAuto.provider}|${parsedAuto.model}`) : null);
+  const matchedId = group && !group.variants.some(p => p.id === saved)
+    ? (group.variants.find(p => p.preferred) || group.variants.find(p => p.effort === 'medium') || group.variants[0])?.id || saved
+    : saved;
   const options = [...first, ...groupedOptions(groups)];
   if (saved && !group && !first.some(option => option.value === saved)) {
     const missing = new Option(`${saved} · unavailable`, saved);
@@ -5712,7 +5815,7 @@ function fillModelEffort(select, effort, presets, saved, first) {
   fillPicker(select, options, group?.key || saved);
   if (!select.dataset.saving)
     select.value = group?.key || saved;
-  showDialogEfforts(select, effort, groups, saved);
+  showDialogEfforts(select, effort, groups, matchedId);
 }
 
 // The picked model at the effort beside it, or its lowest effort when it has no such level; any other choice as it is.

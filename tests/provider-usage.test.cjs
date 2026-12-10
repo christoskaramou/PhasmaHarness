@@ -20,6 +20,10 @@ const {
   normalizeClaudeUsage,
   normalizeAntigravityUsage,
   normalizeMuseUsage,
+  providerHeadroom,
+  modelUsageStatus,
+  buildAgentUsageReport,
+  providerSwapSuggestion,
 } = require('../src/provider-usage.cjs');
 
 function mockChild() {
@@ -845,4 +849,492 @@ test('a Claude answer without plan usage is read once more before the panel says
   const still = (await readProviderUsage(second.runner, { filter: 'claude' })).providers[0];
   assert.deepEqual([reads, still.status], [2, 'unavailable']);
   assert.match(still.note, /did not return its plan usage this time/);
+});
+
+test('providerHeadroom ignores expired windows, handles provider-wide vs model-scoped 0% windows, and checks active limits', () => {
+  const now = 1700000000000;
+  const past = now - 1000;
+  const future = now + 60_000;
+
+  assert.deepEqual(providerHeadroom(null, now), {
+    blocked: false,
+    minRemainingPercent: null,
+    limitingWindow: null,
+    weeklyWindow: null,
+    shortTermWindow: null,
+    effectiveScore: null,
+  });
+
+  // Expired 0% window is ignored; non-expired 70% window is used
+  const expiredIgnored = providerHeadroom({
+    id: 'codex',
+    windows: [
+      { label: '5-hour', usedPercent: 100, remainingPercent: 0, resetsAt: past, extraField: 'ignored' },
+      { label: 'Weekly', usedPercent: 30, remainingPercent: 70, resetsAt: future },
+    ],
+    limits: [{ family: null, reason: 'Expired limit', until: now, known: true }],
+  }, now);
+  assert.equal(expiredIgnored.blocked, false);
+  assert.equal(expiredIgnored.minRemainingPercent, 70);
+  assert.deepEqual(expiredIgnored.limitingWindow, { label: 'Weekly', usedPercent: 30, remainingPercent: 70, resetsAt: future });
+  assert.equal(expiredIgnored.weeklyWindow.remainingPercent, 70);
+  assert.equal(expiredIgnored.shortTermWindow, null);
+
+  // Claude: model-scoped 0% does NOT block provider; provider-wide 0% DOES block provider
+  const claudeScopedZero = providerHeadroom({
+    id: 'claude-cli',
+    windows: [
+      { label: '5-hour', usedPercent: 20, remainingPercent: 80, resetsAt: future },
+      { label: 'Opus weekly', usedPercent: 100, remainingPercent: 0, resetsAt: future, usedPercentOfWeekly: 50 },
+    ],
+    limits: [{ family: 'opus', reason: 'Opus limit', until: future, known: true }],
+  }, now);
+  assert.equal(claudeScopedZero.blocked, false);
+  assert.equal(claudeScopedZero.minRemainingPercent, 0);
+  assert.deepEqual(claudeScopedZero.limitingWindow, { label: 'Opus weekly', usedPercent: 100, remainingPercent: 0, resetsAt: future });
+
+  const claudeWideZero = providerHeadroom({
+    id: 'claude-cli',
+    windows: [
+      { label: '5-hour', usedPercent: 100, remainingPercent: 0, resetsAt: future },
+      { label: 'Sonnet weekly', usedPercent: 10, remainingPercent: 90, resetsAt: future },
+    ],
+  }, now);
+  assert.equal(claudeWideZero.blocked, true);
+  assert.equal(claudeWideZero.minRemainingPercent, 0);
+
+  // Codex: bucket-prefixed 0% does NOT block provider; unprefixed 0% DOES block provider
+  assert.equal(providerHeadroom({
+    id: 'codex',
+    windows: [
+      { label: '5-hour', usedPercent: 15, remainingPercent: 85, resetsAt: future },
+      { label: 'GPT-5.3-Codex-Spark · 5-hour', usedPercent: 100, remainingPercent: 0, resetsAt: future },
+    ],
+  }, now).blocked, false);
+
+  assert.equal(providerHeadroom({
+    id: 'codex',
+    windows: [
+      { label: 'Weekly', usedPercent: 100, remainingPercent: 0, resetsAt: future },
+      { label: 'GPT-5.3-Codex-Spark · 5-hour', usedPercent: 10, remainingPercent: 90, resetsAt: future },
+    ],
+  }, now).blocked, true);
+
+  // Antigravity: one group at 0% does NOT block provider when another group has headroom; all groups at 0% DOES block
+  assert.equal(providerHeadroom({
+    id: 'native:antigravity',
+    windows: [
+      { label: 'Gemini Pro · 5-hour', usedPercent: 100, remainingPercent: 0, resetsAt: future },
+      { label: 'Claude / GPT · 5-hour', usedPercent: 25, remainingPercent: 75, resetsAt: future },
+    ],
+  }, now).blocked, false);
+
+  assert.equal(providerHeadroom({
+    id: 'native:antigravity',
+    windows: [
+      { label: 'Gemini Pro · 5-hour', usedPercent: 100, remainingPercent: 0, resetsAt: future },
+      { label: 'Claude / GPT · 5-hour', usedPercent: 100, remainingPercent: 0, resetsAt: future },
+    ],
+  }, now).blocked, true);
+
+  // Provider-wide active limit without family blocks provider even with 100% windows
+  assert.equal(providerHeadroom({
+    id: 'cursor-cli',
+    windows: [],
+    limits: [{ family: null, reason: 'Upgrade', until: future, known: false }],
+  }, now).blocked, true);
+});
+
+test('modelUsageStatus matches windows per provider and falls back conservatively when needed', () => {
+  const now = 1700000000000;
+  const future = now + 60_000;
+  const past = now - 5_000;
+
+  // Claude: standard + Opus/Sonnet/Fable scoped + unknown scope fallback + expired window ignored
+  const claudeEntry = {
+    id: 'claude-cli',
+    status: 'ok',
+    windows: [
+      { label: '5-hour', usedPercent: 20, remainingPercent: 80, resetsAt: future },
+      { label: 'Weekly', usedPercent: 40, remainingPercent: 60, resetsAt: future },
+      { label: 'CLI/SDK weekly', usedPercent: 10, remainingPercent: 90, resetsAt: future },
+      { label: 'Opus weekly', usedPercent: 95, remainingPercent: 5, resetsAt: future },
+      { label: 'Sonnet weekly', usedPercent: 15, remainingPercent: 85, resetsAt: future },
+      { label: 'Fable weekly', usedPercent: 100, remainingPercent: 0, resetsAt: future },
+      { label: 'Expired weekly', usedPercent: 100, remainingPercent: 0, resetsAt: past },
+    ],
+  };
+
+  const opusStatus = modelUsageStatus(claudeEntry, 'claude-opus-4-6', 'Claude Opus 4.6 · medium', null, now);
+  assert.equal(opusStatus.blocked, false);
+  assert.equal(opusStatus.remainingPercent, 5);
+  assert.equal(opusStatus.weeklyRemainingPercent, 5);
+  assert.equal(opusStatus.limitingWindow.label, 'Opus weekly');
+
+  const sonnetStatus = modelUsageStatus(claudeEntry, 'claude-sonnet-4-6', 'Claude Sonnet 4.6 · medium', null, now);
+  assert.equal(sonnetStatus.blocked, false);
+  assert.equal(sonnetStatus.remainingPercent, 60);
+  assert.equal(sonnetStatus.weeklyRemainingPercent, 60);
+  assert.equal(sonnetStatus.limitingWindow.label, 'Weekly');
+
+  const fableStatus = modelUsageStatus(claudeEntry, 'claude-fable-1', 'Claude Fable', null, now);
+  assert.equal(fableStatus.blocked, true);
+  assert.equal(fableStatus.remainingPercent, 0);
+  assert.equal(fableStatus.limitingWindow.label, 'Fable weekly');
+
+  // Unknown scope name conservatively applies to all Claude models
+  const claudeUnknownScope = {
+    id: 'claude-cli',
+    status: 'ok',
+    windows: [
+      { label: '5-hour', usedPercent: 10, remainingPercent: 90, resetsAt: future },
+      { label: 'Multi Surface / Beta weekly', usedPercent: 88, remainingPercent: 12, resetsAt: future },
+    ],
+  };
+  const haikuUnknown = modelUsageStatus(claudeUnknownScope, 'claude-haiku-4-5', 'Claude Haiku 4.5', null, now);
+  assert.equal(haikuUnknown.remainingPercent, 12);
+  assert.equal(haikuUnknown.weeklyRemainingPercent, 12);
+  assert.equal(haikuUnknown.limitingWindow.label, 'Multi Surface / Beta weekly');
+
+  // Codex: primary/secondary + bucket-prefixed spark window
+  const codexEntry = {
+    id: 'codex',
+    status: 'ok',
+    windows: [
+      { label: '5-hour', usedPercent: 25, remainingPercent: 75, resetsAt: future },
+      { label: 'Weekly', usedPercent: 35, remainingPercent: 65, resetsAt: future },
+      { label: 'GPT-5.3-Codex-Spark · 5-hour', usedPercent: 90, remainingPercent: 10, resetsAt: future },
+    ],
+  };
+  const gpt54 = modelUsageStatus(codexEntry, 'gpt-5.4', 'gpt-5.4 · medium', null, now);
+  assert.equal(gpt54.remainingPercent, 65);
+  assert.equal(gpt54.weeklyRemainingPercent, 65);
+  assert.equal(gpt54.limitingWindow.label, 'Weekly');
+
+  const spark = modelUsageStatus(codexEntry, 'gpt-5.3-codex-spark', 'gpt-5.3-codex-spark · medium', null, now);
+  assert.equal(spark.remainingPercent, 10);
+  assert.equal(spark.weeklyRemainingPercent, 65);
+  assert.equal(spark.limitingWindow.label, 'GPT-5.3-Codex-Spark · 5-hour');
+
+  // Antigravity: group matching (Gemini Pro vs Claude / GPT) + conservative fallback when no group matches
+  const agyEntry = {
+    id: 'native:antigravity',
+    status: 'ok',
+    windows: [
+      { label: 'Gemini Pro · 5-hour', usedPercent: 80, remainingPercent: 20, resetsAt: future },
+      { label: 'Gemini Pro · Weekly', usedPercent: 50, remainingPercent: 50, resetsAt: future },
+      { label: 'Claude / GPT · 5-hour', usedPercent: 10, remainingPercent: 90, resetsAt: future },
+      { label: 'Claude / GPT · Weekly', usedPercent: 5, remainingPercent: 95, resetsAt: future },
+    ],
+  };
+  const agyGeminiPro = modelUsageStatus(agyEntry, 'gemini-3-pro', 'Gemini 3 Pro', null, now);
+  assert.equal(agyGeminiPro.remainingPercent, 20);
+  assert.equal(agyGeminiPro.weeklyRemainingPercent, 50);
+  assert.equal(agyGeminiPro.limitingWindow.label, 'Gemini Pro · 5-hour');
+
+  const agyClaude = modelUsageStatus(agyEntry, 'claude-opus-4-6-thinking', 'Claude Opus 4.6 (Thinking)', null, now);
+  assert.equal(agyClaude.remainingPercent, 90);
+  assert.equal(agyClaude.weeklyRemainingPercent, 95);
+
+  const agyGpt = modelUsageStatus(agyEntry, 'gpt-oss-120b-medium', 'GPT-OSS 120B (Medium)', null, now);
+  assert.equal(agyGpt.remainingPercent, 90);
+  assert.equal(agyGpt.weeklyRemainingPercent, 95);
+
+  // Unmatched Antigravity model falls back conservatively to all non-expired Antigravity windows
+  const agyNeon = modelUsageStatus(agyEntry, 'gemini-4-neon-high', 'Gemini 4 Neon (High)', null, now);
+  assert.equal(agyNeon.remainingPercent, 20);
+  assert.equal(agyNeon.limitingWindow.label, 'Gemini Pro · 5-hour');
+
+  // Muse: all non-expired windows apply
+  const museEntry = {
+    id: 'native:muse',
+    status: 'ok',
+    windows: [
+      { label: '5-hour', usedPercent: 30, remainingPercent: 70, resetsAt: future },
+      { label: 'Weekly', usedPercent: 45, remainingPercent: 55, resetsAt: future },
+    ],
+  };
+  const museStatus = modelUsageStatus(museEntry, 'muse-1', 'Muse 1', null, now);
+  assert.equal(museStatus.usageStatus, 'ok');
+  assert.equal(museStatus.blocked, false);
+  assert.equal(museStatus.remainingPercent, 55);
+  assert.equal(museStatus.weeklyRemainingPercent, 55);
+  assert.deepEqual(museStatus.limitingWindow, { label: 'Weekly', usedPercent: 45, remainingPercent: 55, resetsAt: future });
+  assert.equal(museStatus.weeklyWindow.remainingPercent, 55);
+  assert.equal(museStatus.shortTermWindow.remainingPercent, 70);
+  assert.equal(museStatus.limit, null);
+
+  // Unmetered / Cursor with active limit (expired limit is ignored, active limit blocks)
+  const cursorEntry = { id: 'cursor-cli', status: 'unavailable', windows: [] };
+  assert.deepEqual(modelUsageStatus(cursorEntry, 'composer-1.5', 'Composer 1.5', { reason: 'Old', until: past, known: true }, now), {
+    usageStatus: 'unavailable',
+    blocked: false,
+    remainingPercent: null,
+    weeklyRemainingPercent: null,
+    weeklyWindow: null,
+    shortTermWindow: null,
+    effectiveScore: null,
+    limitingWindow: null,
+    limit: null,
+  });
+
+  const cursorLimited = modelUsageStatus(cursorEntry, 'composer-1.5', 'Composer 1.5', { reason: 'Upgrade plan', until: future, known: false }, now);
+  assert.deepEqual(cursorLimited, {
+    usageStatus: 'unavailable',
+    blocked: true,
+    remainingPercent: null,
+    weeklyRemainingPercent: null,
+    weeklyWindow: null,
+    shortTermWindow: null,
+    effectiveScore: 0,
+    limitingWindow: null,
+    limit: { reason: 'Upgrade plan', until: future, known: false },
+  });
+});
+
+test('buildAgentUsageReport ranks models by headroom, handles tie-breaks, currentAgent, and filter scoping', () => {
+  const now = 1700000000000;
+  const resetEarly = now + 10_000;
+  const resetMid = now + 30_000;
+  const resetLate = now + 60_000;
+
+  const limits = new ProviderLimits({}, () => now);
+  limits.mark('claude-cli', { until: resetMid, reason: 'Opus weekly limit', family: 'opus' });
+
+  const catalog = [
+    { id: 'codex:gpt-5.4:low', provider: 'codex', model: 'gpt-5.4', effort: 'low', label: 'gpt-5.4 · low', worker: true },
+    { id: 'codex:gpt-5.4:medium', provider: 'codex', model: 'gpt-5.4', effort: 'medium', label: 'gpt-5.4 · medium', worker: true },
+    { id: 'codex:gpt-5.3-codex-spark:medium', provider: 'codex', model: 'gpt-5.3-codex-spark', effort: 'medium', label: 'gpt-5.3-codex-spark · medium', worker: true },
+    { id: 'claude-cli:claude-sonnet-4-6:medium', provider: 'claude-cli', model: 'claude-sonnet-4-6', effort: 'medium', label: 'Claude Sonnet 4.6 · medium', worker: true },
+    { id: 'claude-cli:claude-opus-4-6:high', provider: 'claude-cli', model: 'claude-opus-4-6', effort: 'high', label: 'Claude Opus 4.6 · high', worker: true, preferred: true },
+    { id: 'native:antigravity:gemini-3-pro', provider: 'native:antigravity', model: 'gemini-3-pro', effort: null, label: 'Gemini 3 Pro', worker: true },
+    { id: 'native:antigravity:gpt-oss-120b', provider: 'native:antigravity', model: 'gpt-oss-120b', effort: null, label: 'GPT-OSS 120B', worker: true },
+    { id: 'cursor-cli:composer-1.5:medium', provider: 'cursor-cli', model: 'composer-1.5', effort: 'medium', label: 'Composer 1.5 · medium', worker: true },
+  ];
+
+  const primary = {
+    data: { hubMode: 'codex:gpt-5.4:medium' },
+    limits,
+    catalog: () => catalog,
+    available: () => true,
+    resolveWorker: id => catalog.find(p => p.id === id) || null,
+  };
+  const agents = {
+    primary,
+    agentName: id => (id === 'bot-1' ? 'Researcher' : 'Hub'),
+    botSetting: (id, key) => (id === 'bot-1' && key === 'workerModel' ? 'chat' : 'off'),
+  };
+  const controller = {
+    agentId: 'bot-1',
+    data: { settings: { mode: 'autoeffort:codex:gpt-5.4' } },
+  };
+
+  const usageData = {
+    checkedAt: now,
+    filter: null,
+    providers: [
+      {
+        id: 'codex',
+        status: 'ok',
+        windows: [
+          { label: '5-hour', usedPercent: 30, remainingPercent: 70, resetsAt: resetLate },
+          { label: 'Weekly', usedPercent: 20, remainingPercent: 80, resetsAt: resetLate },
+          { label: 'GPT-5.3-Codex-Spark · 5-hour', usedPercent: 100, remainingPercent: 0, resetsAt: resetEarly },
+        ],
+        limits: [],
+      },
+      {
+        id: 'claude-cli',
+        status: 'ok',
+        windows: [
+          { label: '5-hour', usedPercent: 30, remainingPercent: 70, resetsAt: resetLate },
+          { label: 'Weekly', usedPercent: 50, remainingPercent: 50, resetsAt: resetLate },
+          { label: 'Sonnet weekly', usedPercent: 30, remainingPercent: 70, resetsAt: resetLate },
+        ],
+        limits: [{ family: 'opus', reason: 'Opus weekly limit', until: resetMid, known: true }],
+      },
+      {
+        id: 'native:antigravity',
+        status: 'ok',
+        windows: [
+          { label: 'Gemini Pro · 5-hour', usedPercent: 100, remainingPercent: 0, resetsAt: resetLate },
+          { label: 'Claude / GPT · 5-hour', usedPercent: 10, remainingPercent: 90, resetsAt: resetLate },
+        ],
+        limits: [],
+      },
+      {
+        id: 'cursor-cli',
+        status: 'unavailable',
+        windows: [],
+        limits: [],
+      },
+    ],
+  };
+
+  const report = buildAgentUsageReport(agents, controller, usageData);
+  assert.ok(!('swapSuggestion' in report));
+  const suggested = buildAgentUsageReport(agents, controller, {
+    ...usageData, providers: usageData.providers.map(p => p.id === 'codex' ? { ...p, limits: [{}] } : p),
+  }).swapSuggestion;
+  assert.equal(suggested.currentProvider, 'codex');
+  assert.equal(suggested.reached, true);
+  assert.equal(report.checkedAt, now);
+  assert.equal(report.filter, null);
+  assert.deepEqual(report.currentAgent, {
+    agentId: 'bot-1',
+    name: 'Researcher',
+    mode: 'autoeffort:codex:gpt-5.4',
+    provider: 'codex',
+    model: 'gpt-5.4',
+    workerModel: 'chat',
+    advisorModel: 'off',
+    reviewerModel: 'off',
+    secondaryModel: 'off',
+    router: 'off',
+    effortCap: 'off',
+  });
+  assert.equal(report.providers.every(p => p.headroom && typeof p.headroom.blocked === 'boolean'), true);
+
+  // Expected order:
+  // Tier 0 (remainingPercent desc, weeklyRemainingPercent desc):
+  //   1. native:antigravity gpt-oss-120b (90%)
+  //   2. codex gpt-5.4 (70%, weekly 80%)
+  //   3. claude-cli claude-sonnet-4-6 (50% because Weekly is 50%, weekly 50%)
+  // Tier 1 (unmetered):
+  //   4. cursor-cli composer-1.5 (remainingPercent null)
+  // Tier 2 (blocked, earliest reset first):
+  //   5. codex gpt-5.3-codex-spark (resetEarly = +10s)
+  //   6. claude-cli claude-opus-4-6 (resetMid = +30s)
+  //   7. native:antigravity gemini-3-pro (resetLate = +60s)
+  assert.deepEqual(report.models.map(m => `${m.provider}:${m.model}`), [
+    'native:antigravity:gpt-oss-120b',
+    'codex:gpt-5.4',
+    'claude-cli:claude-sonnet-4-6',
+    'cursor-cli:composer-1.5',
+    'codex:gpt-5.3-codex-spark',
+    'claude-cli:claude-opus-4-6',
+    'native:antigravity:gemini-3-pro',
+  ]);
+
+  const currentEntry = report.models.find(m => m.provider === 'codex' && m.model === 'gpt-5.4');
+  assert.equal(currentEntry.current, true);
+  assert.equal(currentEntry.mode, 'autoeffort:codex:gpt-5.4');
+  assert.deepEqual(currentEntry.efforts, ['auto', 'low', 'medium']);
+  assert.equal(report.models.filter(m => m.current).length, 1);
+
+  // Weekly tie-break when two models share the exact same remainingPercent
+  const tieReport = buildAgentUsageReport(agents, { agentId: 'main', data: { settings: { mode: 'auto' } } }, {
+    checkedAt: now,
+    filter: null,
+    providers: [
+      { id: 'codex', status: 'ok', windows: [{ label: '5-hour', usedPercent: 30, remainingPercent: 70, resetsAt: resetLate }, { label: 'Weekly', usedPercent: 10, remainingPercent: 90, resetsAt: resetLate }] },
+      { id: 'claude-cli', status: 'ok', windows: [{ label: '5-hour', usedPercent: 30, remainingPercent: 70, resetsAt: resetLate }, { label: 'Weekly', usedPercent: 25, remainingPercent: 75, resetsAt: resetLate }] },
+    ],
+  });
+  assert.equal(tieReport.currentAgent.agentId, 'main');
+  assert.equal(tieReport.currentAgent.name, 'Hub');
+  assert.equal(tieReport.currentAgent.provider, 'codex');
+  assert.equal(tieReport.currentAgent.model, 'gpt-5.4');
+  const codexIdx = tieReport.models.findIndex(m => m.provider === 'codex' && m.model === 'gpt-5.4');
+  const sonnetIdx = tieReport.models.findIndex(m => m.provider === 'claude-cli' && m.model === 'claude-sonnet-4-6');
+  assert.ok(codexIdx < sonnetIdx, 'higher weeklyRemainingPercent wins tie-break');
+
+  // Filter scoping restricts models to providers present in usageData.providers
+  const filteredReport = buildAgentUsageReport(agents, controller, {
+    checkedAt: now,
+    filter: 'codex',
+    providers: [usageData.providers[0]],
+  });
+  assert.equal(filteredReport.filter, 'codex');
+  assert.deepEqual(filteredReport.models.map(m => m.provider), ['codex', 'codex']);
+
+  // Within identical provider quota headroom, stronger / higher-ranked models rank ahead of cheap/lightweight ones.
+  const sameQuotaCatalog = [
+    { id: 'claude-cli:claude-haiku-4-5:medium', provider: 'claude-cli', model: 'claude-haiku-4-5', effort: 'medium', label: 'Claude Haiku 4.5', rank: 35, worker: true },
+    { id: 'claude-cli:claude-opus-4-6:high', provider: 'claude-cli', model: 'claude-opus-4-6', effort: 'high', label: 'Claude Opus 4.6', rank: 35, worker: true, description: 'Flagship reasoning' },
+    { id: 'codex:gpt-5.6-terra:low', provider: 'codex', model: 'gpt-5.6-terra', effort: 'low', label: 'gpt-5.6-terra · low', rank: 20, worker: true },
+    { id: 'codex:gpt-6-astra:xhigh', provider: 'codex', model: 'gpt-6-astra', effort: 'xhigh', label: 'gpt-6-astra · xhigh', rank: 50, worker: true },
+  ];
+  const sameQuotaReport = buildAgentUsageReport(
+    { ...agents, primary: { ...primary, catalog: () => sameQuotaCatalog, limits: new ProviderLimits({}, () => now) } },
+    controller,
+    {
+      checkedAt: now,
+      filter: null,
+      providers: [
+        { id: 'codex', status: 'ok', windows: [{ label: '5-hour', usedPercent: 20, remainingPercent: 80, resetsAt: resetLate }] },
+        { id: 'claude-cli', status: 'ok', windows: [{ label: '5-hour', usedPercent: 20, remainingPercent: 80, resetsAt: resetLate }] },
+      ],
+    },
+  );
+  assert.deepEqual(sameQuotaReport.models.map(m => m.model), [
+    'gpt-6-astra',
+    'claude-opus-4-6',
+    'claude-haiku-4-5',
+    'gpt-5.6-terra',
+  ], 'higher-ranked and flagship models rank ahead of lightweight/cheap models within equal quota');
+  assert.equal(sameQuotaReport.models.find(m => m.model === 'claude-opus-4-6').description, 'Flagship reasoning');
+});
+
+
+const swapWindow = (label, usedPercent, resetsAt) => ({ label, usedPercent, resetsAt });
+const swap = (windows, alternatives, options = {}, current = {}) => {
+  const cur = { id: 'codex', label: 'Codex CLI / ChatGPT', windows, ...current };
+  return providerSwapSuggestion([cur, ...alternatives], cur.id, { now: 0, ...options });
+};
+const claudeRoom = { id: 'claude-cli', label: 'Claude CLI', windows: [swapWindow('Weekly', 30), swapWindow('Opus weekly', 100)] };
+
+test('swap suggestion reports the urgent applicable window and time left, without switching', () => {
+  const short = swap([swapWindow('5h', 85, 80 * 60000)], [claudeRoom]);
+  assert.deepEqual(short, {
+    key: 'codex:5h:4800000', currentProvider: 'codex', currentLabel: 'Codex CLI / ChatGPT',
+    windowKind: '5-hour', windowLabel: '5h', usedPercent: 85, remainingPercent: 15, reached: false, resetsAt: 4800000,
+    bestAlternative: { id: 'claude-cli', label: 'Claude CLI', shortLabel: 'Claude', remainingPercent: 70, weeklyRemainingPercent: 70 },
+    alternatives: [short.bestAlternative],
+    message: 'Codex is near its 5-hour limit (85% used, resets in 1h 20m). Claude has more room (70% left) if you want to switch.',
+  });
+  const weekly = swap([swapWindow('7-day', 86, 52 * 3600000), swapWindow('5-hour', 99)], [claudeRoom]);
+  assert.match(weekly.message, /weekly limit \(86% used, resets in 2d 4h\)/);
+  assert.match(swap([swapWindow('Weekly', 99), swapWindow('5-hour', 100, 4)], [claudeRoom]).message,
+    /reached its 5-hour limit \(resets in <1m\)/);
+  assert.match(swap([], [claudeRoom], {}, { limits: [{ until: 900000 }] }).message, /reached its usage limit \(resets in 15m\)/);
+});
+
+test('swap stays quiet without a current issue or an eligible alternative with substantially more room', () => {
+  assert.equal(providerSwapSuggestion(null, 'codex'), null);
+  const weekly = [swapWindow('Weekly', 85)];
+  assert.equal(swap(weekly, []), null);
+  assert.equal(swap([swapWindow('Weekly', 84.9), swapWindow('Session', 100, 0), swapWindow('Other', NaN)], [claudeRoom], {}, { limits: [{ until: 0 }] }), null);
+  assert.equal(swap(weekly, [
+    { id: 'near', windows: weekly }, { id: 'full', windows: [swapWindow('Weekly', 100)] },
+    { id: 'too-close', windows: [swapWindow('Weekly', 71)] }, { id: 'blocked', limits: [{}] },
+    { id: 'offline', status: 'disconnected' }, { id: 'error', status: 'error' },
+  ]), null);
+  assert.equal(swap(weekly, [claudeRoom], { nearLimitPercent: 90 }), null);
+});
+
+test('swap ranks verified alternatives by weekly then limiting room and falls back to unmetered connections', () => {
+  const api = { id: 'api', label: 'Custom API', status: 'unavailable', limits: [{ until: -1 }] };
+  const moreWeekly = { id: 'cursor', label: 'Cursor CLI', windows: [swapWindow('Session', 65), swapWindow('Weekly', 10)] };
+  const ranked = swap([swapWindow('Session', 90)], [api, claudeRoom, moreWeekly]);
+  assert.deepEqual(ranked.alternatives.map(p => p.id), ['cursor', 'claude-cli', 'api']);
+  assert.equal(ranked.bestAlternative.remainingPercent, 35);
+  const fallback = swap([swapWindow('Weekly', 100)], [api]);
+  assert.equal(fallback.bestAlternative.remainingPercent, null);
+  assert.match(fallback.message, /Custom API is available if you want to switch\./);
+});
+
+test('swap scopes family limits and metered windows to the active model', () => {
+  const api = [{ id: 'api' }];
+  const claude = { id: 'claude-cli', label: 'Claude CLI', limits: [{ family: 'opus' }] };
+  const windows = [swapWindow('Opus weekly', 95), swapWindow('Sonnet weekly', 12)];
+  assert.equal(swap(windows, api, { currentLabel: 'Claude Sonnet' }, claude), null);
+  assert.match(swap(windows, api, { currentModel: 'claude-opus-4' }, claude).message, /reached its Opus limit/);
+  assert.match(swap(windows, api, { currentModel: 'claude-opus-4' }, { ...claude, limits: [] }).message, /Opus weekly limit/);
+  assert.equal(swap([swapWindow('GPT-5 Spark \u00b7 Weekly', 91)], api, { currentModel: 'gpt-5' }), null);
+  assert.equal(swap([swapWindow('GPT-5 Spark \u00b7 Weekly', 91)], api, { currentModel: 'gpt-5-spark' }).usedPercent, 91);
+  const groups = [swapWindow('Gemini Flash models \u00b7 Weekly', 98), swapWindow('Claude / GPT models quota \u00b7 Weekly', 20)];
+  const ag = { id: 'native:antigravity' };
+  assert.equal(swap(groups, api, { currentLabel: 'GPT Pro' }, ag), null);
+  assert.equal(swap(groups, api, { currentLabel: 'Unknown' }, ag).usedPercent, 98);
 });

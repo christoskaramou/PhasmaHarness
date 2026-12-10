@@ -43,6 +43,25 @@ const TOOLS = [
     'add text; optional paths (relative to the workspace, at most 20) limit it. The report returns to you as a new turn, so finish your ' +
     'turn after calling it. Only when the user\'s Reviewer setting for this bot is on.',
     inputSchema: { type: 'object', properties: { paths: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 500 } } }, additionalProperties: false } },
+  { name: 'provider_usage',
+    description: 'Inspect live provider token/quota limits, active rate-limit blocks, and available models ranked weekly-first then 5-hour (factoring in both remaining quota and time left until reset; strongest models first within equal headroom) across connected providers so Hub and top-level main bots can equalize usage and avoid hitting provider limits. Always pick the best model for the task on a provider with more usage left rather than downgrading to cheap/weak models. Optional filter narrows to one provider name or id (e.g. codex, claude, antigravity, muse, openrouter, deepseek). Not available to sub-bots.',
+    inputSchema: { type: 'object', properties: {
+      filter: { type: 'string', minLength: 1, maxLength: 120, description: 'Optional provider name or id filter; omit to inspect all connected providers.' },
+    }, additionalProperties: false } },
+  { name: 'agent_set_model',
+    description: 'Switch a bot’s model/provider or manage its model/role options (workerModel, advisorModel, reviewerModel, secondaryModel, router, effortCap, and dreamModel on Hub) — for example to equalize usage by picking the best model for main/workers/reviewer/advisor on providers with more quota left from provider_usage or agent_models (do not downgrade task roles to cheap/weak models), and low-to-medium models with low-to-medium effort for secondaryModel. To preserve native sessions and prompt caching, prefer equalizing role options (workerModel primarily, plus reviewerModel, advisorModel, secondaryModel) and switch your own main mode only when its provider is blocked/critically low (≤10%) or requested by the user. Hub and top-level main bots only; not available to sub-bots. Omit agentId (or pass your own id) to update your own mode (applies from the next message) and/or your own role/model options (apply immediately). Pass agentId of one of your own sub-bots to change that sub-bot’s mode/effort (worker sub-bots keep that pinned model until reset with mode: "inherit"), or on Hub pass a top-level bot id to update its mode and role/model options. Never changes permissions or workspace.',
+    inputSchema: { type: 'object', properties: {
+      agentId: { type: 'string', minLength: 1, maxLength: 120, description: 'Optional target bot id. Omit for yourself, or pass one of your own sub-bots (or a top-level bot when called by Hub).' },
+      mode: { type: 'string', minLength: 1, maxLength: 200, description: 'Model mode from provider_usage or agent_models (e.g. autoeffort:<provider>:<model> or a model id), or "inherit" on a worker sub-bot to follow workerModel again.' },
+      effort: { type: 'string', minLength: 1, maxLength: 40, description: 'Optional supported effort for mode, or "auto".' },
+      workerModel: { type: 'string', minLength: 1, maxLength: 200, description: 'Optional: update Workers model ("off", "inherit" for non-Hub bots, Auto step "chat"/"chat:-2"/"chat:min"/"chat:0", or a mode/model from provider_usage or agent_models).' },
+      advisorModel: { type: 'string', minLength: 1, maxLength: 200, description: 'Optional: update Advisor model ("off", "inherit" for non-Hub bots, Auto step "chat"/"chat:2"/"chat:max"/"chat:0", or an available model/mode).' },
+      reviewerModel: { type: 'string', minLength: 1, maxLength: 200, description: 'Optional: update Reviewer model ("off", "inherit" for non-Hub bots, or an available model/mode; no Auto step).' },
+      secondaryModel: { type: 'string', minLength: 1, maxLength: 200, description: 'Optional: update Secondary model ("off", "inherit" for non-Hub bots, or an available model/mode).' },
+      router: { type: 'string', enum: ['inherit', 'off', 'jev', 'secondary'], description: 'Optional: update router ("inherit" for non-Hub bots, "off", "jev", or "secondary").' },
+      effortCap: { type: 'string', enum: ['inherit', 'low', 'medium', 'high', 'xhigh', 'max'], description: 'Optional: update effort cap ("inherit" for non-Hub bots, or "low".."max").' },
+      dreamModel: { type: 'string', minLength: 1, maxLength: 200, description: 'Optional, Hub only: update Dream model ("hub" or an available model/mode).' },
+    }, additionalProperties: false } },
   ...require('./image-tools.cjs').TOOLS,
 ];
 module.exports = { TOOLS };
