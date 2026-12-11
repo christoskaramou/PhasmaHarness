@@ -18,7 +18,8 @@ const contextSize = value => {
   return match ? Math.round(Number(match[1]) * (match[2].toLowerCase() === 'm' ? 1000000 : 1000)) : null;
 };
 
-function launchCursor(args, cwd) {
+// The Cursor CLI as [file, leading arguments].
+function cursorExecutable() {
   if (process.platform === 'win32') {
     const script = path.join(process.env.LOCALAPPDATA || path.join(require('node:os').homedir(), 'AppData', 'Local'), 'cursor-agent', 'cursor-agent.ps1');
     if (!fs.existsSync(script)) throw Object.assign(new Error('Cursor CLI is not installed. Install it from Settings → Providers.'), { code: 'ENOENT' });
@@ -26,10 +27,15 @@ function launchCursor(args, cwd) {
     const version = fs.readdirSync(path.join(root, 'versions')).filter(v => /^\d{4}\.\d{2}\.\d{2}(?:-\d{2}-\d{2}-\d{2})?-[a-f0-9]+$/.test(v)).sort().at(-1);
     if (!version) throw new Error('Cursor CLI installation is incomplete. Run its installer again.');
     const directory = path.join(root, 'versions', version);
-    return spawnOwned(spawn, path.join(directory, 'node.exe'), [path.join(directory, 'index.js'), ...args], { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    return [path.join(directory, 'node.exe'), [path.join(directory, 'index.js')]];
   }
   const local = path.join(require('node:os').homedir(), '.local', 'bin', 'cursor-agent');
-  return spawnOwned(spawn, fs.existsSync(local) ? local : 'cursor-agent', args, { cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+  return [fs.existsSync(local) ? local : 'cursor-agent', []];
+}
+
+function launchCursor(args, cwd) {
+  const [file, leading] = cursorExecutable();
+  return spawnOwned(spawn, file, [...leading, ...args], { cwd, windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
 }
 
 // An ACP edit result carries the whole file before and after (190 KB per edit seen); keep the changed lines with three
@@ -158,12 +164,17 @@ class CursorCLI {
   async readUsage() {
     return parseAbout(await this.command(['about'], 10000));
   }
-  async login() {
+  // `terminal` (src/providers/terminal.cjs) shows the sign-in in a window the user can type into; else it runs hidden.
+  async login(terminal) {
     if (this.loginPending) throw new Error('Cursor login is already running.');
     this.loginPending = true;
     // Warm processes belong to the account that started them.
     this.closeWarm();
-    try { await this.command(['login'], 300000); return await this.refresh(); }
+    try {
+      const [file, leading] = terminal ? cursorExecutable() : [];
+      if (!terminal || !await terminal('Cursor sign-in', file, [...leading, 'login'], { timeoutMs: 600000 })) await this.command(['login'], 300000);
+      return await this.refresh();
+    }
     finally { this.loginPending = false; }
   }
   async logout() {

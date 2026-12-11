@@ -419,11 +419,13 @@ class ClaudeCLI {
       child.stdin.end();
     });
   }
-  async login(open) {
+  // `terminal` (src/providers/terminal.cjs) shows the sign-in in a window, so its code can be pasted; else it runs hidden.
+  async login(open, terminal) {
     if (this.loginPending) throw new Error('Claude sign-in is already running.');
     this.loginPending = true;
     let buffer = '', opened = false;
     try {
+      if (terminal && await terminal('Claude sign-in', executable(), ['auth', 'login'], { timeoutMs: 600000 })) return await this.refresh();
       await this.command(['auth', 'login'], chunk => {
         buffer = (buffer + chunk).slice(-16000);
         const match = buffer.slice(0, buffer.lastIndexOf('\n') + 1).match(/https:\/\/[^\s\u001b]+/g)?.find(value => {

@@ -603,7 +603,12 @@ class AntigravityCLI {
   readUsage() { return this.readCommand('/usage', 'usage'); }
   readCredits() { return this.readCommand('/credits', 'credits'); }
 
-  async login() { throw new Error('Run agy in your terminal to complete its native sign-in, then reconnect in Harness.'); }
+  // `agy login` (checked on 1.5.29, 2026-12-11) runs in a visible terminal (src/providers/terminal.cjs).
+  async login(open, terminal) {
+    const executable = terminal && this.find();
+    if (terminal && await terminal('Antigravity sign-in', executable.command, [...executable.args, 'login'], { timeoutMs: 600000 })) return this.refresh();
+    throw new Error('Run agy in your terminal to complete its native sign-in, then reconnect in Harness.');
+  }
   close() {
     const warmStops = [];
     for (const [id, entry] of [...WARM]) {

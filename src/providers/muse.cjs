@@ -604,10 +604,12 @@ class MuseCLI {
   }
 
   // `muse login` prints a code to approve in the browser; its window is hidden, so open the Meta link it prints.
-  async login(open = () => {}) {
+  // `terminal` (src/providers/terminal.cjs) shows the sign-in in a window instead, so the code is readable there.
+  async login(open = () => {}, terminal) {
     // Signing in again cannot fix an unsupported protocol, so the Meta page stays closed.
     if (/Unsupported Muse/.test(this.status.error || '')) throw new Error(this.status.error);
     const executable = this.find();
+    if (terminal && await terminal('Muse sign-in', executable.command, [...executable.args, 'login'], { timeoutMs: 600000 })) return this.refresh();
     const child = spawnOwned(this.launch, executable.command, [...executable.args, 'login'],
       { cwd: os.tmpdir(), windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], env: process.env });
     let output = '';

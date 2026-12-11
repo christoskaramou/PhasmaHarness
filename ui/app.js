@@ -6515,11 +6515,7 @@ function renderProviders() {
     detail: state.account ? (chatgptDetail(state.account) || 'connected')
       : state.codex?.installed === false ? 'not installed' : state.codex?.installed && !state.codex.connected ? 'Codex not running · restart the app'
         : state.codex?.signedIn ? KEPT_SIGNED_IN : 'not connected',
-    connect: async () => {
-      const result = await api.connectChatGPT();
-      if (!result?.started) return result; // The existing Codex login was reused.
-      $('#provider-status').textContent = 'Complete sign-in in your browser.'; return state;
-    },
+    connect: () => api.connectChatGPT(),
     disconnect: () => api.logoutChatGPT(),
   });
   addAccount({

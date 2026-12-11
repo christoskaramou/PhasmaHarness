@@ -35,22 +35,19 @@ module.exports = {
     }
   },
 
-  async loginChatGPT(open) {
-    if (this.chatgptLoginPending) throw new Error('Complete the ChatGPT sign-in already open in your browser.');
+  async loginChatGPT(terminal) {
+    if (this.chatgptLoginPending) throw new Error('Complete the ChatGPT sign-in that is already open.');
     this.chatgptLoginPending = true;
     this.changed();
     try {
-      await this.ensureCodexClient();
-      const login = await this.client.call('account/login/start', { type: 'chatgpt' });
-      const url = new URL(login.authUrl);
-      if (url.protocol !== 'https:') throw new Error('Unexpected login URL.');
-      await open(url.href);
-      return { started: true };
-    } catch (error) {
+      // `codex login` works without the app-server; a server that failed to start is started again once signed in.
+      await this.client.login(terminal);
+      await (this.codex.connected ? this.refreshAccount() : this.connectCodex());
+    } finally {
       this.chatgptLoginPending = false;
       this.changed();
-      throw error;
     }
+    return this.snapshot();
   },
 
   // A saved provider choice always wins; only the plug (setProviderEnabled) changes it.

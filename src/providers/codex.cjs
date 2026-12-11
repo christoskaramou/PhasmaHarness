@@ -8,16 +8,26 @@ const fs = require('node:fs');
 const path = require('node:path');
 const os = require('node:os');
 
+// npm's shim needs `node` on PATH, which a desktop-launched app may lack; Electron runs the script as node instead.
+function posixCodex(filename) {
+  const real = fs.realpathSync(filename);
+  return real.endsWith('.js') ? { command: process.execPath, args: [real] } : { command: filename, args: [] };
+}
+
+// Every npm copy found. A stale root-owned copy in /usr/local must not hide a newer user-level one (0.118.0 rejected
+// --stdio while 0.177.1 sat in ~/.local, 2026-12-11); discoverCodex picks the newest.
 function npmCodex() {
   const roots = [
     path.join(process.env.APPDATA || '', 'npm/node_modules/@openai/codex'),
     path.join(os.homedir(), '.npm-global/lib/node_modules/@openai/codex'),
+    path.join(os.homedir(), '.local/lib/node_modules/@openai/codex'),
     '/usr/local/lib/node_modules/@openai/codex',
   ];
+  const copies = [];
   for (const root of roots) {
     const script = path.join(root, 'bin/codex.js');
     if (!fs.existsSync(script)) continue;
-    if (process.platform !== 'win32') return { command: process.execPath, args: [script] };
+    if (process.platform !== 'win32') { copies.push(posixCodex(script)); continue; }
     // The npm wrapper spawns its native child without windowsHide.
     const target = { x64: 'x86_64', arm64: 'aarch64' }[process.arch];
     if (!target) continue;
@@ -27,9 +37,9 @@ function npmCodex() {
       vendor = path.join(path.dirname(manifest), 'vendor');
     } catch {}
     const command = path.join(vendor, `${target}-pc-windows-msvc`, 'bin/codex.exe');
-    if (fs.existsSync(command)) return { command, args: [] };
+    if (fs.existsSync(command)) return [{ command, args: [] }];
   }
-  return null;
+  return copies;
 }
 
 function installedCodexExes() {
@@ -100,24 +110,19 @@ async function findCodex() {
   try { return await finding; } finally { finding = null; }
 }
 async function discoverCodex() {
-  const candidates = [];
-  const npm = npmCodex();
-  if (npm) candidates.push(npm);
+  const candidates = npmCodex();
   for (const command of installedCodexExes()) candidates.push({ command, args: [] });
-  if (!candidates.length) {
+  // POSIX always adds PATH copies (nvm, a custom npm prefix), so the newest install wins over a fixed-root one.
+  if (!candidates.length || process.platform !== 'win32') {
     for (const directory of (process.env.PATH || '').split(path.delimiter)) {
       const filename = path.join(directory, process.platform === 'win32' ? 'codex.exe' : 'codex');
-      if (fs.existsSync(filename)) candidates.push({ command: filename, args: [] });
+      if (fs.existsSync(filename)) candidates.push(process.platform === 'win32' ? { command: filename, args: [] } : posixCodex(filename));
     }
   }
   if (!candidates.length && process.platform !== 'win32') {
     const shell = await execFileAsync('bash', ['-lc', 'command -v codex'], { encoding: 'utf8', timeout: 15000 }).catch(() => null);
     const filename = shell?.stdout.trim();
-    if (filename && fs.existsSync(filename)) {
-      // npm's shim needs `node` on PATH, which a desktop-launched app may lack; Electron runs the script as node instead.
-      const real = fs.realpathSync(filename);
-      candidates.push(real.endsWith('.js') ? { command: process.execPath, args: [real] } : { command: filename, args: [] });
-    }
+    if (filename && fs.existsSync(filename)) candidates.push(posixCodex(filename));
   }
   if (!candidates.length) throw Object.assign(new Error('Codex CLI is not installed. Install it from Settings → Providers.'), { code: 'ENOENT' });
   let best = candidates[0];
@@ -213,6 +218,18 @@ class CodexClient extends EventEmitter {
       capabilities: { experimentalApi: true },
     });
     this.write({ method: 'initialized', params: {} });
+  }
+
+  // The Codex CLI's own sign-in, as Claude, Cursor and Muse run theirs: `codex login` opens the browser and saves the
+  // login in ~/.codex itself; a running app-server reads it on the next account/read (checked on 0.177.1, 2026-12-11).
+  // `terminal` (src/providers/terminal.cjs) shows it in a window, so a code can be pasted; without one it runs hidden.
+  async login(terminal) {
+    const executable = await findCodex();
+    if (terminal && await terminal('Codex sign-in', executable.command, [...(executable.args || []), 'login'], { env: { ELECTRON_RUN_AS_NODE: '1' }, timeoutMs: 600000 }))
+      return;
+    await execFileAsync(executable.command, [...executable.args, 'login'], {
+      windowsHide: true, timeout: 300000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    }).catch(error => { throw new Error(error.killed ? 'Codex sign-in timed out.' : 'Codex sign-in did not complete. Run codex login in your terminal, then reconnect.'); });
   }
 
   write(message) {

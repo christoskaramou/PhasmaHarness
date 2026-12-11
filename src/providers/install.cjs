@@ -6,16 +6,20 @@ const path = require('node:path');
 const npmLatest = pkg => ({ url: `https://registry.npmjs.org/${pkg}/latest`, field: 'version' });
 const ANTIGRAVITY_PLATFORM = `${process.platform === 'win32' ? 'windows' : process.platform}_${process.arch === 'x64' ? 'amd64' : process.arch}`;
 
+// A system npm's global prefix (/usr/local, /usr) is root-owned, so `npm install --global` fails there with EACCES
+// (exit 243, 2026-12-11). Such an install goes to ~/.local instead; a writable prefix (nvm, a user prefix) is kept.
+const npmPosix = pkg => `p="$(npm prefix -g)"; mkdir -p "$p/lib" 2>/dev/null; [ -w "$p/lib" ] || export npm_config_prefix="$HOME/.local"; npm install --global ${pkg}@latest`;
+
 // Official vendor installers; each installs the newest release. `update` is used when an installer skips a CLI that is already
 // installed, `latest` is where that installer reads the newest version, and `cli` prints the installed one with --version.
 const INSTALLERS = {
-  codex: { label: 'Codex CLI', win32: 'npm install --global @openai/codex@latest', posix: 'npm install --global @openai/codex@latest',
+  codex: { label: 'Codex CLI', win32: 'npm install --global @openai/codex@latest', posix: npmPosix('@openai/codex'),
     cli: 'codex', latest: npmLatest('@openai/codex') },
   'claude-cli': { label: 'Claude Code CLI', win32: 'irm https://claude.ai/install.ps1 | iex', posix: 'curl -fsSL https://claude.ai/install.sh | bash',
     cli: 'claude', latest: { url: 'https://downloads.claude.ai/claude-code-releases/latest' } },
   'cursor-cli': { label: 'Cursor CLI', win32: "irm 'https://cursor.com/install?win32=true' | iex", posix: 'curl -fsS https://cursor.com/install | bash',
     cli: 'cursor-agent', latest: { url: process.platform === 'win32' ? 'https://cursor.com/install?win32=true' : 'https://cursor.com/install', pattern: /\d{4}\.\d{2}\.\d{2}-[a-f0-9]+/ } },
-  'native:deepseek': { label: 'DeepSeek Harness CLI', win32: 'npm install --global @deepseek-ai/dsh@latest', posix: 'npm install --global @deepseek-ai/dsh@latest',
+  'native:deepseek': { label: 'DeepSeek Harness CLI', win32: 'npm install --global @deepseek-ai/dsh@latest', posix: npmPosix('@deepseek-ai/dsh'),
     cli: 'dsh', latest: npmLatest('@deepseek-ai/dsh') },
   'native:muse': { label: 'Muse Code CLI', win32: 'irm https://dev.meta.ai/install.ps1 | iex', posix: 'curl -fsSL https://dev.meta.ai/install.sh | sh',
     // The installer only replaces Muse's launcher; a synchronous launcher check downloads the new release.
@@ -133,13 +137,16 @@ function run(label, file, args, { spawnProcess = spawn, timeoutMs = TIMEOUT_MS }
   });
 }
 
-function install(id, options = {}) {
+async function install(id, options = {}) {
   const { label, command } = installer(id, options.update);
   // pipefail/Stop: a failed download must fail the install instead of piping nothing into a successful shell.
   // Login shell on Linux so nvm/npm-global PATH setup applies when the app was launched from a desktop entry.
   const [file, args] = process.platform === 'win32'
     ? ['powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', `$ErrorActionPreference = 'Stop'; ${command}`]]
     : ['bash', ['-lc', `set -o pipefail; ${command}`]];
+  // A visible terminal (src/providers/terminal.cjs) lets the user answer the installer; without one it runs hidden.
+  if (options.terminal && await options.terminal(`${label} ${options.update ? 'update' : 'install'}`, file, args, { timeoutMs: options.timeoutMs || TIMEOUT_MS }))
+    return;
   return run(label, file, args, options);
 }
 
@@ -156,7 +163,7 @@ function inTurn(id, command, work) {
   if (running.has(id))
     throw new Error('This CLI is already installing.');
 
-  const npm = command.startsWith('npm ');
+  const npm = /(^|; )npm install /.test(command);
   const job = (npm ? npmTurn : Promise.resolve()).then(work).finally(() => running.delete(id));
   running.set(id, job);
   if (npm)

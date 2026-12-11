@@ -438,6 +438,15 @@ test('provider installer runs the official command and reports failures', async 
   if (process.platform === 'win32') assert.deepEqual([file, args.at(-1)], ['powershell.exe', "$ErrorActionPreference = 'Stop'; irm https://claude.ai/install.ps1 | iex"]);
   else assert.deepEqual([file, args], ['bash', ['-lc', 'set -o pipefail; curl -fsSL https://claude.ai/install.sh | bash']]);
   await assert.rejects(install('codex', { spawnProcess: fakeSpawn(1) }), /Codex CLI install failed \(exit 1\)\. permission denied/);
+
+  // A visible terminal runs the same command; with none on this desktop the hidden run takes over.
+  const shown = [], before = runs.length;
+  await install('claude-cli', { update: true, spawnProcess: fakeSpawn(0), terminal: async (title, ...command) => { shown.push([title, ...command.slice(0, 2)]); return true; } });
+  assert.deepEqual(shown, [['Claude Code CLI update', file, args]]);
+  assert.equal(runs.length, before, 'nothing ran hidden');
+  await install('claude-cli', { spawnProcess: fakeSpawn(0), terminal: async () => false });
+  assert.equal(runs.length, before + 1, 'no terminal: the hidden run');
+  await assert.rejects(install('claude-cli', { spawnProcess: fakeSpawn(0), terminal: async () => { throw new Error('Claude Code CLI install failed (exit 2).'); } }), /exit 2/);
 });
 
 test('PowerShell 7 module paths are dropped, so Windows PowerShell installers keep their built-in cmdlets', () => {
@@ -466,8 +475,10 @@ test('PowerShell 7 module paths are dropped, so Windows PowerShell installers ke
 
 test('CLIs install the newest release, and Update is offered only for an older installed version', async () => {
   const { updates, newer, versionIn } = require('../src/providers/install.cjs');
-  assert.equal(installer('codex').command, 'npm install --global @openai/codex@latest');
-  assert.equal(installer('codex', true).command, 'npm install --global @openai/codex@latest', 'npm CLIs update with their installer');
+  const npmCodex = process.platform === 'win32' ? 'npm install --global @openai/codex@latest'
+    : 'p="$(npm prefix -g)"; mkdir -p "$p/lib" 2>/dev/null; [ -w "$p/lib" ] || export npm_config_prefix="$HOME/.local"; npm install --global @openai/codex@latest';
+  assert.equal(installer('codex').command, npmCodex, 'a root-owned npm prefix falls back to ~/.local on POSIX');
+  assert.equal(installer('codex', true).command, npmCodex, 'npm CLIs update with their installer');
   assert.equal(installer('native:antigravity', true).command, 'agy update', 'agy installer skips an installed agy');
   assert.match(installer('native:muse', true).command, /MUSE_SYNC_UPDATE/);
 

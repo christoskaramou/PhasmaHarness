@@ -41,6 +41,8 @@ process.env.PATH = path.join(__dirname, '..', 'tools', 'bin') + path.delimiter +
 require('./process-tree.cjs').cleanPowerShellModulePath();
 // The worker job helper starts now, so the first workers' children already join their jobs (process-tree.cjs, jobs).
 require('./process-tree.cjs').startJobs();
+// Sign-in, install and update commands open in a terminal window the user can type into.
+const runInTerminal = (...args) => require('./providers/terminal.cjs').runInTerminal(...args);
 // The installed app's shortcuts carry the appId (electron-builder), and Windows shows a shortcut's icon on the taskbar for
 // windows with the same ID. Only the installed app uses it; a source-folder run keeps its own window icon.
 if (process.platform === 'win32' && app.isPackaged) app.setAppUserModelId('com.phasma.harness');
@@ -301,7 +303,7 @@ async function start() {
     if (action === 'cursorLogin') {
       // Use the existing Cursor CLI login when there is one; sign in only when it is signed out.
       controller.setProviderEnabled('cursor-cli', true);
-      if (!(await controller.cursor.refresh()).loggedIn) await controller.cursor.login();
+      if (!(await controller.cursor.refresh()).loggedIn) await controller.cursor.login(runInTerminal);
     } else if (action === 'cursorLogout') {
       controller.setProviderEnabled('cursor-cli', false);
     } else await controller.cursor.refresh();
@@ -311,7 +313,7 @@ async function start() {
     if (controller.busy) throw new Error('Wait for the current turn to finish before signing in.');
     // Use the existing Claude Code login when there is one; sign in only when it is signed out.
     let status = await controller.claude.refresh();
-    if (!status.loggedIn) status = await controller.claude.login(url => shell.openExternal(url));
+    if (!status.loggedIn) status = await controller.claude.login(url => shell.openExternal(url), runInTerminal);
     if (status.loggedIn) controller.setProviderEnabled('claude-cli', true);
     if (status.loggedIn) await agents.refreshClaudeQuota(true);
     controller.migrateLegacyRouter();
@@ -338,7 +340,7 @@ async function start() {
     if (action === 'disconnect') controller.setProviderEnabled(id, false);
     else {
       let status = await backend.refresh();
-      if (action === 'connect' && !status.loggedIn) status = await backend.login(url => shell.openExternal(url));
+      if (action === 'connect' && !status.loggedIn) status = await backend.login(url => shell.openExternal(url), runInTerminal);
       if (action === 'connect' && !status.loggedIn) throw new Error(status.error || 'Complete the native CLI sign-in before connecting.');
       if (action === 'connect' && status.loggedIn) controller.setProviderEnabled(id, true);
     }
@@ -351,7 +353,7 @@ async function start() {
     controller.setProviderEnabled('codex', true);
     await controller.refreshAccount(); controller.save();
     if (controller.account) return controller.snapshot();
-    return controller.loginChatGPT(url => shell.openExternal(url));
+    return controller.loginChatGPT(runInTerminal);
   });
   handle('logoutChatGPT', async () => {
     // Stops using ChatGPT in the Harness only; the Codex CLI and other Codex apps stay signed in.
@@ -385,7 +387,7 @@ async function start() {
       }
 
       try {
-        await install(id, { update: !!update });
+        await install(id, { update: !!update, terminal: runInTerminal });
       } finally {
         await Promise.all(codexContexts.map(context => context.connectCodex()));
       }

@@ -225,31 +225,30 @@ test('provider connecting status survives overlapping requests and clears on rej
   assert.deepEqual(controller.snapshot().connectingProviders, []);
 });
 
-test('provider connecting status covers browser sign-in through success, failure and disconnect', async t => {
+test('Codex sign-in runs codex login, shows connecting meanwhile, and restarts a dead app-server', async t => {
   const { controller, fake } = await setup(t);
-  const call = fake.call.bind(fake);
-  fake.call = (method, params) => method === 'account/login/start' ? Promise.resolve({ authUrl: 'https://auth.openai.com/login' }) : call(method, params);
-  let opened;
-  assert.deepEqual(await controller.loginChatGPT(url => { opened = url; }), { started: true });
-  assert.equal(opened, 'https://auth.openai.com/login');
+  let finish;
+  fake.login = () => new Promise((resolve, reject) => { finish = { resolve, reject }; });
+  const login = controller.loginChatGPT();
   assert.deepEqual(controller.snapshot().connectingProviders, ['codex']);
-  await assert.rejects(controller.loginChatGPT(() => {}), /already open/);
-  let finishRefresh;
-  controller.refreshAccount = () => new Promise(resolve => { finishRefresh = resolve; });
-  controller.notification({ method: 'account/login/completed', params: { success: true } });
-  assert.equal(controller.snapshot().chatgptLoginPending, true);
-  finishRefresh(); await flush();
+  await assert.rejects(controller.loginChatGPT(), /already open/);
+  const reads = () => fake.calls.filter(call => call.method === 'account/read').length;
+  const before = reads();
+  finish.resolve();
+  assert.equal((await login).chatgptLoginPending, false);
+  assert.equal(reads(), before + 1, 'the account is read again once codex login ends');
   assert.deepEqual(controller.snapshot().connectingProviders, []);
-  await controller.loginChatGPT(() => {});
-  controller.notification({ method: 'account/login/completed', params: { success: false, error: 'Sign-in cancelled' } });
-  await flush();
+
+  const failed = controller.loginChatGPT();
+  finish.reject(new Error('Codex sign-in did not complete.'));
+  await assert.rejects(failed, /did not complete/);
   assert.deepEqual(controller.snapshot().connectingProviders, []);
-  assert.equal(controller.error, 'Sign-in cancelled');
-  await assert.rejects(controller.loginChatGPT(() => { throw new Error('Cannot open browser'); }), /Cannot open browser/);
-  assert.deepEqual(controller.snapshot().connectingProviders, []);
-  await controller.loginChatGPT(() => {});
-  fake.emit('disconnected', 'connection lost');
-  assert.deepEqual(controller.snapshot().connectingProviders, []);
+
+  // An app-server that never started (a stale CLI, say) does not block signing in; it is started afterwards.
+  controller.codex = { installed: true, connected: false };
+  fake.login = async () => {};
+  await controller.loginChatGPT();
+  assert.equal(controller.codex.connected, true);
 });
 
 for (const stopped of [false, true]) test(`Claude ${stopped ? 'Stop' : 'completion'} publishes the idle state after saving`, async t => {
