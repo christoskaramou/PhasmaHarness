@@ -530,3 +530,86 @@ test('Antigravity turns have no 30-minute default timeout when timeoutMs is omit
   const res = await pending;
   assert.equal(res.result, 'long turn ok');
 });
+
+test('Antigravity recovers after a failed warm-eviction cleanup once the process exits, and joins in-flight dropWarm cleanup', async t => {
+  const tree = require('../src/process-tree.cjs'), modulePath = require.resolve('../src/providers/antigravity.cjs'), realStopTree = tree.stopTree;
+  let stopCalls = 0, mode = 'fail', gate = null;
+  tree.stopTree = async child => {
+    stopCalls++;
+    if (mode === 'fail') return [4242];
+    if (mode === 'wait') {
+      await gate.promise;
+      return realStopTree(child);
+    }
+    return realStopTree(child);
+  };
+  delete require.cache[modulePath];
+  const { AntigravityCLI } = require(modulePath);
+  tree.stopTree = realStopTree; delete require.cache[modulePath];
+
+  const cwd = workspace(t), f = await antigravityFixture(t);
+  const backend = new AntigravityCLI(f.backend.launch, f.backend.find);
+  t.after(() => { mode = 'ok'; gate?.resolve(); return backend.close().catch(() => {}); });
+
+  // 1. Park a warm host, then trigger background dropWarm via unsolicited stdout while stopTree fails confirmation.
+  const first = await backend.run(turn(cwd));
+  assert.equal(backend.warmCount(), 1);
+  f.children[0].child.stdout.write('noise\n');
+  await new Promise(r => setImmediate(r));
+  assert.equal(backend.warmCount(), 0);
+  assert.equal(backend.hosts.size, 1, 'failed background dropWarm leaves the host pending');
+
+  // While the process is still reported alive, run() still refuses.
+  await assert.rejects(backend.run({ ...turn(cwd), resume: first.session_id }), /pending cleanup/);
+  assert.equal(backend.hosts.size, 1);
+
+  // Once the surviving process is gone, the next run() retries closeHost, clears hosts, and succeeds.
+  mode = 'ok';
+  const second = await backend.run({ ...turn(cwd), resume: first.session_id });
+  assert.equal(second.result, 'Hello world');
+  assert.equal(backend.warmCount(), 1);
+  assert.equal(backend.hosts.size, 0);
+
+  // 2. While a background dropWarm cleanup is in flight, run() joins it (deduplicated) and respects AbortSignal.
+  mode = 'wait';
+  let releaseGate;
+  gate = { promise: new Promise(resolve => { releaseGate = resolve; }), resolve: () => releaseGate() };
+  stopCalls = 0;
+  f.children[1].child.stdout.write('noise\n');
+  await new Promise(r => setImmediate(r));
+  assert.equal(backend.hosts.size, 1);
+  assert.equal(stopCalls, 1);
+
+  const ac = new AbortController();
+  const abortedRun = backend.run({ ...turn(cwd), resume: second.session_id, signal: ac.signal });
+  await new Promise(r => setImmediate(r));
+  ac.abort();
+  await assert.rejects(abortedRun, { name: 'AbortError' });
+  assert.equal(stopCalls, 1, 'joining an in-flight closeHost must not start a duplicate stopTree');
+
+  const waitingRun = backend.run({ ...turn(cwd), resume: second.session_id });
+  await new Promise(r => setImmediate(r));
+  assert.equal(stopCalls, 1, 'second waiter still joins the single in-flight closeHost');
+  releaseGate();
+  const third = await waitingRun;
+  assert.equal(third.result, 'Hello world');
+  assert.equal(backend.hosts.size, 0);
+
+  // 3. refresh() also recovers from a pending host once cleanup confirms, without touching a genuinely active host.
+  mode = 'fail';
+  f.children[2].child.stdout.write('noise\n');
+  await new Promise(r => setImmediate(r));
+  assert.equal(backend.hosts.size, 1);
+  await assert.rejects(backend.refresh(), /Stop the current Antigravity process/);
+  mode = 'ok';
+  assert.equal((await backend.refresh()).loggedIn, true);
+  assert.equal(backend.hosts.size, 0);
+
+  // A genuinely active (non-closing, non-pending) host must NOT be stopped by reclaimPendingHosts.
+  stopCalls = 0;
+  const activeHost = { child: { exitCode: null, killed: false } };
+  backend.hosts.add(activeHost);
+  await assert.rejects(backend.run(turn(cwd)), /pending cleanup/);
+  assert.equal(stopCalls, 0, 'reclaimPendingHosts never stops an active host');
+  backend.hosts.delete(activeHost);
+});

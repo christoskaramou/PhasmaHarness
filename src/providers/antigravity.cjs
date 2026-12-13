@@ -196,13 +196,45 @@ class AntigravityCLI {
   }
 
   async closeHost(host) {
+    if (!host) return;
+    if (host.closing) return host.closing;
+    host.cleanupPending = true;
     this.hosts.add(host);
-    const survivors = await stopTree(host.child), agent = host.agent;
-    if (!survivors.length) this.hosts.delete(host);
-    // agy reads its agent file at startup, so the generated file goes even when the process tree outlives the stop.
-    host.agent = null;
-    agent?.remove();
-    if (survivors.length) throw new Error('Antigravity cleanup is not confirmed. Resolve its running process before retrying.');
+    host.closing = (async () => {
+      const survivors = await stopTree(host.child), agent = host.agent;
+      if (!survivors.length) {
+        host.cleanupPending = false;
+        this.hosts.delete(host);
+      }
+      // agy reads its agent file at startup, so the generated file goes even when the process tree outlives the stop.
+      host.agent = null;
+      agent?.remove();
+      if (survivors.length) throw new Error('Antigravity cleanup is not confirmed. Resolve its running process before retrying.');
+    })().finally(() => { host.closing = null; });
+    return host.closing;
+  }
+
+  // Joins any background dropWarm() cleanup already in flight and retries hosts left pending from an earlier unconfirmed
+  // stop, without touching genuinely active hosts (such as a concurrent metadata() call).
+  async reclaimPendingHosts(signal) {
+    const attempted = new Set();
+    for (;;) {
+      if (signal?.aborted) throw Object.assign(new Error('Antigravity stopped.'), { name: 'AbortError' });
+      const pending = [...this.hosts].filter(host => (host.closing || host.cleanupPending) && !attempted.has(host));
+      if (!pending.length) return;
+      for (const host of pending) attempted.add(host);
+      const wait = Promise.allSettled(pending.map(host => this.closeHost(host)));
+      if (!signal) {
+        await wait;
+        continue;
+      }
+      let onAbort;
+      await Promise.race([wait, new Promise(resolve => {
+        onAbort = resolve;
+        signal.addEventListener('abort', resolve, { once: true });
+      })]);
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 
   park(sessionId, entry) {
@@ -251,6 +283,7 @@ class AntigravityCLI {
   }
 
   async refresh() {
+    await this.reclaimPendingHosts();
     if (this.hosts.size) throw new Error('Stop the current Antigravity process before refreshing.');
     try {
       const check = JSON.parse((await this.metadata(['-p', '/usage', '--output-format', 'json'])).output);
@@ -277,8 +310,14 @@ class AntigravityCLI {
   }
 
   async run(options) {
-    // A second call waits for the first; a stop whose cleanup was never confirmed still refuses (see the finally below).
+    // A second call waits for the first; a stop whose cleanup is still unconfirmed refuses after re-checking pending hosts.
     const release = await takeTurn(this, options.signal, LABEL);
+    try {
+      await this.reclaimPendingHosts(options.signal);
+    } catch (error) {
+      release();
+      throw error;
+    }
     if (this.hosts.size) { release(); throw preflight('Antigravity already has an active process or pending cleanup.'); }
     // A Hub/routing reply (schema) or cancelled-result acknowledgement (noTools) is tool-free (a tool step below rejects it),
     // so only tool-using worker turns need Full access.
