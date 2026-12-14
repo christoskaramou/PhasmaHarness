@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, net, clipboard, Tray, Menu, nativeTheme, nativeImage } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, shell, safeStorage, net, clipboard, Tray, Menu, Notification, nativeTheme, nativeImage } = require('electron');
 // The tray's Bots menu marks a working bot with this 16 px green dot (#22c55e), drawn as BGRA pixels with soft edges.
 function greenDot(size = 16, radius = 4.5) {
   const pixels = Buffer.alloc(size * size * 4);
@@ -23,7 +23,7 @@ const ownsRunner = app.requestSingleInstanceLock({ quitForInstall: quitForInstal
 // app's folder (sharing it printed "Unable to move the cache: Access is denied" during Windows setup).
 if (quitForInstall) app.setPath('userData', path.join(app.getPath('userData'), 'quit-for-install'));
 if (!ownsRunner || quitForInstall) { app.quit(); return; }
-const { createRunner, RunnerWindow } = require('./runner.cjs');
+const { createRunner, RunnerWindow, userBotActivity, pendingApprovals } = require('./runner.cjs');
 const { configureWindowZoom } = require('./window-zoom.cjs');
 const { configureTextContextMenu } = require('./text-context-menu.cjs');
 const { confirmations } = require('./confirmations.cjs');
@@ -44,8 +44,22 @@ require('./process-tree.cjs').startJobs();
 // Sign-in, install and update commands open in a terminal window the user can type into.
 const runInTerminal = (...args) => require('./providers/terminal.cjs').runInTerminal(...args);
 // The installed app's shortcuts carry the appId (electron-builder), and Windows shows a shortcut's icon on the taskbar for
-// windows with the same ID. Only the installed app uses it; a source-folder run keeps its own window icon.
+// windows with the same ID. A source-folder run leaves the process AUMID unset and sets its own window app details so
+// Electron's auto-created Start Menu\Programs\Electron.lnk (from desktop notifications) cannot replace its taskbar icon.
 if (process.platform === 'win32' && app.isPackaged) app.setAppUserModelId('com.phasma.harness');
+function applyWindowsTaskbarIcon(target) {
+  if (process.platform !== 'win32' || app.isPackaged || typeof target?.setAppDetails !== 'function') return;
+  const appRoot = path.join(__dirname, '..');
+  const launcher = path.join(appRoot, 'Launch Phasma Harness.vbs');
+  const wscript = path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'wscript.exe');
+  target.setAppDetails({
+    appId: 'com.phasma.harness.source',
+    appIconPath: path.join(appRoot, 'ui', 'icon.ico'),
+    appIconIndex: 0,
+    relaunchCommand: fs.existsSync(launcher) ? `"${wscript}" "${launcher}"` : `"${process.execPath}" "${appRoot}"`,
+    relaunchDisplayName: 'Phasma Harness',
+  });
+}
 let window, controller, agents, runner, desktop, quitting = false, closing = null, closed = false, installQuitRequested = false;
 let browserAccess, browserSettings, browserStarting, browserError = null;
 const browserRequest = new AsyncLocalStorage();
@@ -90,7 +104,9 @@ app.on('child-process-gone', (_event, details) => log.error('Child process gone'
       const previous = window;
       quitting = true;
       window = new BrowserWindow({ width: 640, height: 480, title: 'Phasma Harness', backgroundColor: windowBackground(), show: false, autoHideMenuBar: true,
+        ...(process.platform === 'win32' ? { icon: path.join(__dirname, '..', 'ui', 'icon.ico') } : {}),
         webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
+      applyWindowsTaskbarIcon(window);
       if (previous && !previous.isDestroyed()) previous.destroy();
       await window.loadFile(path.join(__dirname, '..', 'ui', 'startup-error.html'), { query: { message: error.message } });
       window.on('closed', () => app.quit());
@@ -133,6 +149,7 @@ async function start() {
     autoHideMenuBar: true,
     webPreferences: { preload: path.join(__dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true },
   });
+  applyWindowsTaskbarIcon(window);
   configureWindowZoom(window.webContents, path.join(app.getPath('userData'), 'zoom.json'),
     error => log.warn('Could not save window zoom', { message: error.message }));
   configureTextContextMenu(window);
@@ -167,13 +184,15 @@ async function start() {
   voice.on('event', event => {
     if (!window.isDestroyed()) window.webContents.send('voice', event);
   });
-  desktop = new RunnerWindow({ app, window, Tray, Menu, icon: path.join(__dirname, '..', 'ui', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
+  desktop = new RunnerWindow({ app, window, Tray, Menu, Notification, icon: path.join(__dirname, '..', 'ui', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
     settingsFile: path.join(app.getPath('userData'), 'runner-window.json'),
     isQuitting: () => quitting || !!closing, quit: () => app.quit(),
     status: () => agents.allControllers().some(worker => worker.requests.size) ? 'Needs attention'
       : agents.busy ? 'Work in progress' : 'Ready',
     bots: () => [...agents.controllers].map(([id, worker]) => ({ id, name: agents.agentName(id),
       working: !!(worker.busy || agents.executions.get(id)?.busy) })),
+    botActivity: () => userBotActivity(agents),
+    pendingApprovals: () => pendingApprovals(agents),
     workingIcon: greenDot(),
     openSettings: () => { if (!window.isDestroyed()) window.webContents.send('tray', { action: 'settings' }); },
     openBot: id => { if (!window.isDestroyed()) window.webContents.send('tray', { action: 'bot', id }); },
@@ -225,6 +244,7 @@ async function start() {
   handle('runnerInfo', () => desktop.info());
   handle('runnerOnExit', value => desktop.setOnExit(value));
   handle('runnerAutostart', enabled => desktop.setAutostart(enabled));
+  handle('runnerNotifications', enabled => desktop.setNotifications(enabled));
   handle('quitRunner', () => { setImmediate(() => app.quit()); });
   // restartRunner (/restart) is in runner-commands.cjs.
   handle('setAppearance', mode => {
@@ -233,8 +253,18 @@ async function start() {
     updateWindowAppearance();
   });
   const localConfirmation = confirmations(window);
-  const confirmation = { ask: (options, signal) => browserRequest.getStore()?.ask(options) || localConfirmation.ask(options, signal),
-    answer: (...args) => localConfirmation.answer(...args) };
+  const confirmation = {
+    ask: (options, signal) => {
+      const remote = browserRequest.getStore();
+      if (remote) return remote.ask(options);
+      desktop?.notifyApproval({
+        title: options?.title || 'Approval needed',
+        body: options?.message || 'Phasma Harness is waiting for your confirmation.',
+      });
+      return localConfirmation.ask(options, signal);
+    },
+    answer: (...args) => localConfirmation.answer(...args),
+  };
   registerRunnerCommands(handle, { runner, ask: options => confirmation.ask(options),
     openFolder: folder => shell.openPath(folder), stopDownloads: () => browserAccess?.stopDownloads(),
     normalizeImage: (url, signal) => runner.documents.image(url, signal),
@@ -499,6 +529,7 @@ async function start() {
       }
       if (name === 'onExit') return desktop.onExit;
       if (name === 'startAtSignIn') return desktop.info().autostart.enabled;
+      if (name === 'desktopNotifications') return desktop.notifications;
       if (name === 'browserAccess') {
         const { running, port, origin } = browserInfo();
         return { enabled: running, port, origin };
@@ -506,7 +537,7 @@ async function start() {
       if (name === 'about') return { version: app.getVersion(), packaged: app.isPackaged };
     },
     write: async (name, value) => {
-      const methods = { appearance: 'setAppearance', onExit: 'runnerOnExit', startAtSignIn: 'runnerAutostart' };
+      const methods = { appearance: 'setAppearance', onExit: 'runnerOnExit', startAtSignIn: 'runnerAutostart', desktopNotifications: 'runnerNotifications' };
       if (Object.hasOwn(methods, name)) {
         await commands.get(methods[name])(value);
         if (name === 'appearance' && !window.isDestroyed()) window.webContents.send('appearance', value);

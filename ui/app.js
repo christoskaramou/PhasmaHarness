@@ -5907,15 +5907,20 @@ $('#settings').onclick = async () => {
 
 async function loadRunnerSettings() {
   const control = $('#settings-runner-start');
+  const notifyControl = $('#settings-runner-notifications');
   $('#runner-exit-row').hidden = !!api.remote;
+  $('#runner-notifications-row').hidden = $('#runner-notifications-detail').hidden = !!api.remote;
   $('#settings-runner-exit').disabled = true;
   control.disabled = true;
+  notifyControl.disabled = true;
   try {
     const info = await api.runnerInfo();
     $('#settings-runner-exit').value = info.onExit || 'tray';
     $('#settings-runner-exit').disabled = !!api.remote;
     control.value = info.autostart.enabled ? 'on' : 'off';
     control.disabled = api.remote || !info.autostart.supported;
+    notifyControl.value = info.notifications?.enabled ? 'on' : 'off';
+    notifyControl.disabled = !!api.remote;
   } catch (error) { notify(error); }
 }
 
@@ -5975,6 +5980,19 @@ $('#settings-runner-start').onchange = async event => {
     control.value = saved.enabled ? 'on' : 'off';
     if (saved.needsApproval)
       $('#settings-save-status').textContent = 'Approve the login item in system settings.';
+    else
+      showSaved($('#settings-dialog'));
+  } catch (error) { notify(error); await loadRunnerSettings(); }
+  finally { control.disabled = false; }
+};
+$('#settings-runner-notifications').onchange = async event => {
+  const control = event.target;
+  control.disabled = true;
+  try {
+    const saved = await api.runnerNotifications(control.value === 'on');
+    control.value = saved.enabled ? 'on' : 'off';
+    if (saved.enabled && !saved.supported)
+      $('#settings-save-status').textContent = 'OS notifications are unavailable here; taskbar flashing on approvals is on.';
     else
       showSaved($('#settings-dialog'));
   } catch (error) { notify(error); await loadRunnerSettings(); }

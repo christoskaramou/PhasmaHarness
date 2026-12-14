@@ -216,22 +216,133 @@ function autostart(app, enabled, platform = process.platform) {
     ...(saved.status === 'requires-approval' ? { needsApproval: true } : {}) };
 }
 
+function sessionStopped(session) {
+  return Boolean(session.archived || (session.queuePaused && !session.queuePauseBudgetId &&
+    (session.status === 'interrupted' || (session.status !== 'failed' && !session.error))));
+}
+
+function sessionOutcome(session) {
+  if (session.queuePauseBudgetId) return { kind: 'budget', body: 'Paused at its time budget.' };
+  if (session.status === 'failed' || session.error) {
+    const detail = typeof session.error === 'string' && session.error.trim()
+      ? session.error.trim().replace(/\s+/g, ' ').slice(0, 140)
+      : 'Stopped with an error.';
+    return { kind: 'failed', body: detail };
+  }
+  if (session.job?.status === 'needs-input') return { kind: 'needs-input', body: 'Waiting for your answer.' };
+  return { kind: 'done', body: 'Finished its reply.' };
+}
+
+function doneTitle(name, kind) {
+  if (kind === 'needs-input') return `${name} needs input`;
+  if (kind === 'budget') return `${name} paused`;
+  if (kind === 'failed') return `${name} stopped`;
+  return `${name} is done`;
+}
+
+// Per-bot foreground activity for user-facing bots (Hub and top-level bots, never sub-bots or batch workers), so the
+// taskbar flashes once when a bot actually finishes rather than on internal sub-bot turns, between queued steps or on Stop.
+function userBotActivity(agents) {
+  const waitingSessions = new Set();
+  for (const controller of agents.allControllers()) {
+    for (const session of controller.data?.sessions || []) {
+      if (session.delegation && !session.delegation.delivered) {
+        const target = session.delegation.owner || session.delegation.source;
+        if (target) waitingSessions.add(target);
+      }
+      for (const job of session.delegationQueue || []) {
+        if (job && !job.delivered) {
+          const target = job.owner || job.source;
+          if (target) waitingSessions.add(target);
+        }
+      }
+    }
+  }
+  const result = [];
+  for (const [id, worker] of agents.controllers) {
+    if (agents.isMainBot && !agents.isMainBot(worker)) continue;
+    const sessions = worker.data?.sessions || [];
+    const activeSessions = [];
+    const liveSessions = new Set();
+    const stoppedSessions = new Set();
+    const sessionOutcomes = new Map();
+    for (const session of sessions) {
+      liveSessions.add(session.id);
+      if (sessionStopped(session)) stoppedSessions.add(session.id);
+      else sessionOutcomes.set(session.id, sessionOutcome(session));
+      const runnableQueue = !session.queuePaused && (
+        (session.queue || []).some(message => !message.error && (
+          message.agentReply
+            ? (!agents.canStartReply || agents.canStartReply(worker, session, message))
+            : (!message.waitingAnswer && !(message.step && session.job?.status === 'needs-input'))
+        )) ||
+        (session.items || []).some(item => item.pendingReply && !item.pendingReply.error &&
+          (!agents.canStartReply || agents.canStartReply(worker, session, item.pendingReply)))
+      );
+      if (worker.busy === session.id || agents.groupRuns?.has(session.id) || session.queueSending ||
+          waitingSessions.has(session.id) || runnableQueue) {
+        activeSessions.push(session.id);
+      }
+    }
+    if (worker.busy && !activeSessions.includes(worker.busy)) {
+      activeSessions.push(worker.busy);
+      liveSessions.add(worker.busy);
+    }
+    const name = typeof agents.agentName === 'function' ? agents.agentName(id) : id;
+    result.push({ id, name, activeSessions, liveSessions, stoppedSessions, sessionOutcomes });
+  }
+  return result;
+}
+
+// Mid-turn approval requests across every controller (including sub-bots and background executions).
+function pendingApprovals(agents) {
+  const result = [];
+  for (const controller of agents.allControllers()) {
+    if (!controller.requests?.size) continue;
+    const botId = controller.agentId || 'main';
+    const botName = typeof agents.agentName === 'function' ? agents.agentName(botId) : botId;
+    const scope = controller.executionContext ? 'exec' : 'fg';
+    for (const [reqId, request] of controller.requests) {
+      const reason = typeof request?.params?.reason === 'string' && request.params.reason.trim()
+        ? request.params.reason.trim().replace(/\s+/g, ' ').slice(0, 140)
+        : 'Waiting for your confirmation to continue.';
+      result.push({
+        key: `${botId}:${scope}:${reqId}`,
+        botId,
+        botName,
+        title: `${botName} needs approval`,
+        body: reason,
+      });
+    }
+  }
+  return result;
+}
+
 class RunnerWindow {
-  constructor({ app, window, Tray, Menu, icon, isQuitting, quit, status = () => 'Ready', onError = () => {}, settingsFile,
-    bots = () => [], workingIcon = null, openSettings = () => {}, openBot = () => {} }) {
-    Object.assign(this, { app, window, Menu, isQuitting, quit, status, onError, bots, workingIcon, openSettings, openBot });
+  constructor({ app, window, Tray, Menu, Notification = null, icon, isQuitting, quit, status = () => 'Ready', onError = () => {}, settingsFile,
+    bots = () => [], botActivity = null, pendingApprovals = null, workingIcon = null, openSettings = () => {}, openBot = () => {} }) {
+    Object.assign(this, { app, window, Menu, Notification, icon, isQuitting, quit, status, onError, bots, botActivity, pendingApprovals, workingIcon, openSettings, openBot });
     this.settingsFile = settingsFile;
     this.onExit = 'tray';
+    this.notifications = false;
+    this.activeBots = new Map();
+    this.flashing = false;
+    this.seenApprovals = new Set();
+    this.approvalsInitialized = false;
+    this.activeNotifications = new Set();
     if (settingsFile) {
       try {
         const saved = JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
         if (['close', 'tray'].includes(saved.onExit)) this.onExit = saved.onExit;
+        if (typeof saved.notifications === 'boolean') this.notifications = saved.notifications;
       } catch (error) {
         if (error.code !== 'ENOENT') onError(error);
       }
     }
     this.tray = new Tray(icon);
     this.tray.on('click', () => this.show());
+    window.on('focus', () => { this.clearFlash(); this.clearNotifications(); });
+    window.on('hide', () => this.clearFlash());
     window.on('close', event => {
       if (isQuitting()) return;
       event.preventDefault();
@@ -242,6 +353,123 @@ class RunnerWindow {
     this.refresh();
   }
 
+  saveSettings() {
+    if (!this.settingsFile) return;
+    fs.writeFileSync(this.settingsFile + '.tmp', JSON.stringify({ onExit: this.onExit, notifications: this.notifications }));
+    fs.renameSync(this.settingsFile + '.tmp', this.settingsFile);
+  }
+
+  notificationsSupported() {
+    return Boolean(this.Notification && (typeof this.Notification.isSupported !== 'function' || this.Notification.isSupported()));
+  }
+
+  flash() {
+    if (this.isQuitting() || this.window.isDestroyed()) return false;
+    if (this.window.isFocused?.()) return false;
+    if (typeof this.window.isVisible === 'function' && !this.window.isVisible() && !this.window.isMinimized?.()) return false;
+    if (typeof this.window.flashFrame !== 'function') return false;
+    this.flashing = true;
+    this.window.flashFrame(true);
+    return true;
+  }
+
+  clearFlash() {
+    if (!this.flashing) return;
+    this.flashing = false;
+    if (!this.window.isDestroyed() && typeof this.window.flashFrame === 'function') this.window.flashFrame(false);
+  }
+
+  notifyDesktop({ title, body, botId = null } = {}) {
+    if (!this.notifications || this.isQuitting() || this.window.isDestroyed()) return false;
+    if (this.window.isFocused?.()) return false;
+    if (!this.notificationsSupported()) return false;
+    try {
+      const note = new this.Notification({
+        title: String(title || 'Phasma Harness').slice(0, 120),
+        body: String(body || '').replace(/\s+/g, ' ').trim().slice(0, 200),
+        ...(this.icon ? { icon: this.icon } : {}),
+      });
+      this.activeNotifications.add(note);
+      note.once?.('close', () => this.activeNotifications.delete(note));
+      note.on?.('click', () => {
+        this.activeNotifications.delete(note);
+        this.show();
+        if (botId) this.openBot(botId);
+      });
+      note.show();
+      return true;
+    } catch (error) {
+      this.onError(error);
+      return false;
+    }
+  }
+
+  clearNotifications() {
+    for (const note of [...this.activeNotifications]) {
+      this.activeNotifications.delete(note);
+      try { note.close?.(); } catch { /* OS may already have dismissed it */ }
+    }
+  }
+
+  notifyApproval({ title = 'Approval needed', body = 'Waiting for your confirmation.', botId = null } = {}) {
+    if (!this.notifications) return false;
+    const flashed = this.flash();
+    const notified = this.notifyDesktop({ title, body, botId });
+    return flashed || notified;
+  }
+
+  trackDone(bots) {
+    const entries = this.botActivity
+      ? this.botActivity()
+      : bots.map(bot => ({ id: bot.id, name: bot.name || bot.id, activeSessions: bot.working ? [bot.id] : [], liveSessions: new Set([bot.id]), stoppedSessions: new Set(), sessionOutcomes: new Map() }));
+    const present = new Set();
+    const finished = [];
+    for (const entry of entries) {
+      present.add(entry.id);
+      const active = entry.activeSessions || [];
+      if (active.length) {
+        const tracked = this.activeBots.get(entry.id) || new Set();
+        for (const sessionId of active) tracked.add(sessionId);
+        this.activeBots.set(entry.id, tracked);
+      } else if (this.activeBots.has(entry.id)) {
+        const previous = this.activeBots.get(entry.id);
+        this.activeBots.delete(entry.id);
+        for (const sessionId of previous) {
+          if (entry.liveSessions.has(sessionId) && !entry.stoppedSessions.has(sessionId)) {
+            const outcome = entry.sessionOutcomes?.get(sessionId) || { kind: 'done', body: 'Finished its reply.' };
+            finished.push({ id: entry.id, name: entry.name || entry.id, outcome });
+            break;
+          }
+        }
+      }
+    }
+    for (const id of [...this.activeBots.keys()]) if (!present.has(id)) this.activeBots.delete(id);
+    if (finished.length) {
+      this.flash();
+      if (this.notifications) {
+        for (const bot of finished) {
+          this.notifyDesktop({ title: doneTitle(bot.name, bot.outcome.kind), body: bot.outcome.body, botId: bot.id });
+        }
+      }
+    }
+  }
+
+  trackApprovals() {
+    if (!this.pendingApprovals) return;
+    const current = this.pendingApprovals();
+    const live = new Set();
+    const fresh = [];
+    for (const item of current) {
+      live.add(item.key);
+      if (!this.seenApprovals.has(item.key)) fresh.push(item);
+    }
+    this.seenApprovals = live;
+    if (this.approvalsInitialized && fresh.length) {
+      for (const item of fresh) this.notifyApproval(item);
+    }
+    this.approvalsInitialized = true;
+  }
+
   show() {
     if (this.isQuitting() || this.window.isDestroyed()) return;
     if (this.rendererGone) { this.rendererGone = false; this.window.reload(); }
@@ -250,16 +478,31 @@ class RunnerWindow {
     this.window.focus();
   }
 
-  info() { return { running: true, background: true, onExit: this.onExit, status: this.status(), autostart: autostart(this.app) }; }
+  info() {
+    return {
+      running: true, background: true, onExit: this.onExit, status: this.status(),
+      autostart: autostart(this.app),
+      notifications: { supported: this.notificationsSupported(), enabled: this.notifications },
+    };
+  }
 
   setOnExit(value) {
     if (!['close', 'tray'].includes(value)) throw new Error('Choose Close App or Stay on Tray.');
-    if (this.settingsFile) {
-      fs.writeFileSync(this.settingsFile + '.tmp', JSON.stringify({ onExit: value }));
-      fs.renameSync(this.settingsFile + '.tmp', this.settingsFile);
-    }
+    const previous = this.onExit;
     this.onExit = value;
+    try { this.saveSettings(); }
+    catch (error) { this.onExit = previous; throw error; }
     return value;
+  }
+
+  setNotifications(enabled) {
+    if (typeof enabled !== 'boolean') throw new Error('Choose whether desktop notifications are on or off.');
+    const previous = this.notifications;
+    this.notifications = enabled;
+    try { this.saveSettings(); }
+    catch (error) { this.notifications = previous; throw error; }
+    if (!enabled) this.clearNotifications();
+    return { supported: this.notificationsSupported(), enabled: this.notifications };
   }
 
   setAutostart(enabled) {
@@ -269,6 +512,8 @@ class RunnerWindow {
   // Bots lists every bot; a working one gets a green dot beside its name. Start at sign-in lives in Settings.
   refresh(force = false) {
     const status = this.status(), bots = this.bots();
+    this.trackDone(bots);
+    this.trackApprovals();
     const key = JSON.stringify([status, bots]);
     if (!force && key === this.menuKey) return;
     this.menuKey = key;
@@ -285,7 +530,7 @@ class RunnerWindow {
     ]));
   }
 
-  dispose() { this.tray.destroy(); }
+  dispose() { this.clearFlash(); this.clearNotifications(); this.tray.destroy(); }
 }
 
-module.exports = { createRunner, hasPendingWork, updateBlockedReason, RunnerWindow, autostart, loginOptions, backupStores };
+module.exports = { createRunner, hasPendingWork, updateBlockedReason, RunnerWindow, userBotActivity, pendingApprovals, autostart, loginOptions, backupStores };

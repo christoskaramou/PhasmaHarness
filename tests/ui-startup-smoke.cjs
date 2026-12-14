@@ -83,11 +83,12 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('providerKey', (_event, id, key) => { if (key) providerKeys.set(id, key); else providerKeys.delete(id); return controller.snapshot(); });
   ipcMain.handle('appInfo', () => ({ version: '0.1.0', packaged: true }));
-  let runnerStart = false, runnerExit = 'tray';
+  let runnerStart = false, runnerExit = 'tray', runnerNotify = false;
   ipcMain.handle('runnerInfo', () => ({ status: 'Ready', running: true, background: true, onExit: runnerExit,
-    autostart: { supported: true, enabled: runnerStart } }));
+    autostart: { supported: true, enabled: runnerStart }, notifications: { supported: true, enabled: runnerNotify } }));
   ipcMain.handle('runnerOnExit', (_event, value) => (runnerExit = value));
   ipcMain.handle('runnerAutostart', (_event, enabled) => ({ supported: true, enabled: (runnerStart = enabled) }));
+  ipcMain.handle('runnerNotifications', (_event, enabled) => ({ supported: true, enabled: (runnerNotify = enabled) }));
   let browserAccess = { running: false, port: 8788, origin: null, connectionURL: null };
   ipcMain.handle('remoteInfo', () => browserAccess);
   ipcMain.handle('remoteStart', (_event, value) => (browserAccess = { running: true, ...value, origin: value.origin || 'http://127.0.0.1:8788', connectionURL: 'fixture-private-link' }));
@@ -1478,6 +1479,15 @@ app.whenReady().then(async () => {
     })()`);
     assert.equal(runnerExit, choice);
     assert.equal(await window.webContents.executeJavaScript("document.querySelector('#settings-runner-exit').value"), choice);
+  }
+  for (const choice of ['on', 'off']) {
+    await window.webContents.executeJavaScript(`(async () => {
+      const select = document.querySelector('#settings-runner-notifications');
+      select.value = '${choice}';
+      await select.onchange({ target: select });
+    })()`);
+    assert.equal(runnerNotify, choice === 'on');
+    assert.equal(await window.webContents.executeJavaScript("document.querySelector('#settings-runner-notifications').value"), choice);
   }
   // Incomplete checks survive tab changes and block Close, the X and Escape until fixed or removed.
   await window.webContents.executeJavaScript(`document.querySelector('#tab-checks').click(); document.querySelector('#checks-add').click();

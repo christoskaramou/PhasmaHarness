@@ -5,28 +5,50 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { RunnerWindow, autostart, loginOptions, hasPendingWork, backupStores } = require('../src/runner.cjs');
+const { RunnerWindow, userBotActivity, pendingApprovals, autostart, loginOptions, hasPendingWork, backupStores } = require('../src/runner.cjs');
 
-function fixture(settingsFile) {
+function fixture(settingsFile, { botActivity = null, approvals = null, focused = false, visible = true, minimized = false, notifySupported = true } = {}) {
   let quitting = false, status = 'Ready', startup = false;
+  let winFocused = focused, winVisible = visible, winMinimized = minimized;
   const calls = [];
+  const notifications = [];
   const app = { isPackaged: false, getAppPath: () => 'C:\\Work space\\Harness',
     getLoginItemSettings: options => { calls.push(['login-read', options]); return { openAtLogin: startup }; },
     setLoginItemSettings: options => { startup = options.openAtLogin; calls.push(['login-write', options]); } };
   const window = new EventEmitter();
   window.webContents = new EventEmitter();
-  Object.assign(window, { isDestroyed: () => false, isMinimized: () => false,
-    hide: () => calls.push('hide'), show: () => calls.push('show'), focus: () => calls.push('focus'), reload: () => calls.push('reload') });
+  Object.assign(window, { isDestroyed: () => false, isMinimized: () => winMinimized,
+    isFocused: () => winFocused, isVisible: () => winVisible,
+    flashFrame: flag => calls.push(['flash', flag]),
+    hide: () => { winVisible = false; calls.push('hide'); window.emit('hide'); },
+    show: () => { winVisible = true; calls.push('show'); },
+    focus: () => { winFocused = true; calls.push('focus'); window.emit('focus'); },
+    reload: () => calls.push('reload') });
   class Tray extends EventEmitter {
     setToolTip(value) { calls.push(['tooltip', value]); }
     setContextMenu(menu) { this.menu = menu; }
     destroy() { calls.push('tray-destroyed'); }
   }
+  class FakeNotification extends EventEmitter {
+    static isSupported() { return notifySupported; }
+    constructor(options) {
+      super();
+      this.options = options;
+      this.shown = false;
+      this.closed = false;
+      notifications.push(this);
+    }
+    show() { this.shown = true; calls.push(['notify', this.options.title, this.options.body]); }
+    close() { this.closed = true; this.emit('close'); }
+  }
   let bots = [{ id: 'main', name: 'Assistant', working: false }];
-  const desktop = new RunnerWindow({ app, window, Tray, Menu: { buildFromTemplate: value => value }, icon: 'fixture',
+  const desktop = new RunnerWindow({ app, window, Tray, Menu: { buildFromTemplate: value => value }, Notification: FakeNotification, icon: 'fixture',
     settingsFile, isQuitting: () => quitting, quit: () => { quitting = true; calls.push('quit'); }, status: () => status,
-    bots: () => bots, workingIcon: 'green-dot', openSettings: () => calls.push('settings'), openBot: id => calls.push(['bot', id]) });
-  return { desktop, app, window, calls, setStatus: value => { status = value; }, setBots: value => { bots = value; } };
+    bots: () => bots, botActivity, pendingApprovals: approvals, workingIcon: 'green-dot', openSettings: () => calls.push('settings'), openBot: id => calls.push(['bot', id]) });
+  return { desktop, app, window, calls, notifications, setStatus: value => { status = value; }, setBots: value => { bots = value; },
+    setFocused: value => { winFocused = value; if (value) window.emit('focus'); },
+    setVisible: value => { winVisible = value; if (!value) window.emit('hide'); },
+    setMinimized: value => { winMinimized = value; } };
 }
 
 test('closing a window detaches the view and reopening preserves the same runner and approval waits', () => {
@@ -369,4 +391,252 @@ test('paused reports, interrupted assignments and cancelled drafts survive updat
   worker.cleanupPending.clear();
   jobs[0].job.state = 'queued';
   assert.equal(hasPendingWork(agents), true, 'accepted queued jobs still block');
+});
+
+test('taskbar icon flashes when a bot finishes while unfocused or minimized and clears on focus', () => {
+  const { desktop, calls, setBots, setFocused, setVisible, setMinimized } = fixture(undefined, { focused: false, visible: true });
+  const flashes = () => calls.filter(call => Array.isArray(call) && call[0] === 'flash').map(call => call[1]);
+  assert.deepEqual(flashes(), [], 'startup never flashes');
+
+  // Unfocused visible window: working -> done flashes, and focusing clears it.
+  setBots([{ id: 'main', name: 'Assistant', working: true }, { id: 'b1', name: 'Builder', working: false }]);
+  desktop.refresh();
+  assert.deepEqual(flashes(), []);
+  setBots([{ id: 'main', name: 'Assistant', working: false }, { id: 'b1', name: 'Builder', working: false }]);
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true]);
+  setFocused(true);
+  assert.deepEqual(flashes(), [true, false]);
+
+  // Focused window: does not flash.
+  setBots([{ id: 'main', name: 'Assistant', working: true }]);
+  desktop.refresh();
+  setBots([{ id: 'main', name: 'Assistant', working: false }]);
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true, false]);
+
+  // Minimized window: flashes when done; a second bot finishing re-triggers flash.
+  setFocused(false);
+  setMinimized(true);
+  setBots([{ id: 'main', name: 'Assistant', working: true }, { id: 'b1', name: 'Builder', working: true }]);
+  desktop.refresh();
+  setBots([{ id: 'main', name: 'Assistant', working: false }, { id: 'b1', name: 'Builder', working: true }]);
+  desktop.refresh();
+  setBots([{ id: 'main', name: 'Assistant', working: false }, { id: 'b1', name: 'Builder', working: false }]);
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true, false, true, true]);
+  setMinimized(false);
+  setVisible(false);
+  assert.deepEqual(flashes(), [true, false, true, true, false], 'hiding to tray clears any active flash');
+
+  // Hidden to tray: no taskbar button to flash.
+  setBots([{ id: 'main', name: 'Assistant', working: true }]);
+  desktop.refresh();
+  setBots([{ id: 'main', name: 'Assistant', working: false }]);
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true, false, true, true, false]);
+});
+
+test('taskbar flash tracks user-facing bot completion across sub-bots, /review, queues, stops and failures', () => {
+  const mainSession = { id: 's-main', status: 'completed', error: null, queuePaused: false, queue: [], items: [] };
+  const botSession = { id: 's-bot', status: 'completed', error: null, queuePaused: false, queue: [], items: [] };
+  const workerSession = { id: 's-worker', status: 'completed', error: null, queuePaused: false, queue: [], items: [], delegation: null };
+  const main = { agentId: 'main', busy: null, data: { sessions: [mainSession] } };
+  const bot = { agentId: 'b1', busy: null, data: { sessions: [botSession] } };
+  const sub = { agentId: 'w1', busy: null, data: { sessions: [workerSession] } };
+  const agents = {
+    controllers: new Map([['main', main], ['b1', bot], ['w1', sub]]),
+    groupRuns: new Map(),
+    allControllers: () => [main, bot, sub],
+    isMainBot: controller => controller !== sub,
+    canStartReply: () => true,
+  };
+  const { desktop, calls, setBots, setFocused } = fixture(undefined, { focused: false, visible: true, botActivity: () => userBotActivity(agents) });
+  const flashes = () => calls.filter(call => Array.isArray(call) && call[0] === 'flash').map(call => call[1]);
+
+  // Delegation to sub-bot: parent dispatches, waits for sub-bot, processes queued reply, then finishes once.
+  bot.busy = 's-bot';
+  desktop.refresh();
+  workerSession.delegation = { id: 'j1', source: 's-bot', delivered: false };
+  sub.busy = 's-worker';
+  bot.busy = null; // parent ends dispatch turn while waiting on sub-bot
+  desktop.refresh();
+  assert.deepEqual(flashes(), [], 'dispatching to a sub-bot does not flash prematurely');
+  botSession.queue.push({ id: 'r1', agentReply: true });
+  sub.busy = null;
+  workerSession.delegation.delivered = true;
+  desktop.refresh();
+  assert.deepEqual(flashes(), [], 'sub-bot finishing while reply is queued for parent does not flash');
+  botSession.queue.length = 0;
+  bot.busy = 's-bot';
+  desktop.refresh();
+  bot.busy = null;
+  botSession.status = 'completed';
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true], 'parent finishing final reply flashes once');
+  setFocused(true);
+  setFocused(false);
+
+  // /review: parent is never busy itself, only waits on reviewer; delivery flashes even if tray menu key did not change.
+  setBots([{ id: 'main', name: 'Assistant', working: false }, { id: 'b1', name: 'Builder', working: false }]);
+  workerSession.delegation = { id: 'j2', source: 's-bot', delivered: false, review: 'user' };
+  desktop.refresh();
+  workerSession.delegation.delivered = true;
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true, false, true], 'delivered /review flashes even without parent busy or tray key change');
+  setFocused(true);
+  setFocused(false);
+
+  // Queued turns: stays active between steps, but flashes when a step waits on [task: needs-input].
+  bot.busy = 's-bot';
+  botSession.queue.push({ id: 'q1', step: true });
+  desktop.refresh();
+  bot.busy = null;
+  botSession.job = { status: 'done' };
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true, false, true, false], 'runnable queued step suppresses premature flash');
+  botSession.job = { status: 'needs-input' };
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true, false, true, false, true], 'waiting for user answer on [task: needs-input] flashes');
+  botSession.queue.length = 0;
+  botSession.job = null;
+  setFocused(true);
+  setFocused(false);
+
+  // User Stop does not flash; failed turn and budget-paused turn do flash.
+  main.busy = 's-main';
+  desktop.refresh();
+  main.busy = null;
+  mainSession.status = 'interrupted';
+  mainSession.queuePaused = true;
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true, false, true, false, true, false], 'user-stopped turn does not flash');
+
+  mainSession.status = 'running';
+  mainSession.queuePaused = false;
+  main.busy = 's-main';
+  desktop.refresh();
+  main.busy = null;
+  mainSession.status = 'failed';
+  mainSession.error = 'Usage limit reached.';
+  mainSession.queuePaused = true;
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true, false, true, false, true, false, true], 'failed or limit-paused turn flashes');
+  setFocused(true);
+  setFocused(false);
+
+  mainSession.status = 'running';
+  mainSession.error = null;
+  mainSession.queuePaused = false;
+  main.busy = 's-main';
+  desktop.refresh();
+  main.busy = null;
+  mainSession.status = 'interrupted';
+  mainSession.queuePaused = true;
+  mainSession.queuePauseBudgetId = 'budget-1';
+  desktop.refresh();
+  assert.deepEqual(flashes(), [true, false, true, false, true, false, true, false, true], 'budget-paused turn flashes');
+});
+
+test('desktop notifications setting persists alongside On Exit and gates OS toasts and approval flashing', () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-notify-'));
+  try {
+    const file = path.join(directory, 'runner-window.json');
+    const first = fixture(file);
+    assert.deepEqual(first.desktop.info().notifications, { supported: true, enabled: false });
+    first.desktop.setOnExit('close');
+    first.desktop.setNotifications(true);
+    assert.throws(() => first.desktop.setNotifications('yes'), /desktop notifications/);
+    const restored = fixture(file);
+    assert.equal(restored.desktop.info().onExit, 'close', 'saving notifications keeps On Exit');
+    assert.deepEqual(restored.desktop.info().notifications, { supported: true, enabled: true });
+    restored.desktop.setOnExit('tray');
+    assert.equal(fixture(file).desktop.info().notifications.enabled, true, 'saving On Exit keeps notifications');
+
+    // Off by default: bot completion flashes only (no toast), mid-turn approvals neither flash nor toast.
+    const mainSession = { id: 's-main', status: 'completed', error: null, queuePaused: false, queue: [], items: [] };
+    const subSession = { id: 's-sub', status: 'running', error: null, queuePaused: false, queue: [], items: [] };
+    const main = { agentId: 'main', busy: null, requests: new Map(), data: { sessions: [mainSession] } };
+    const sub = { agentId: 'b1', busy: null, requests: new Map(), executionContext: true, data: { sessions: [subSession] } };
+    const agents = {
+      controllers: new Map([['main', main], ['b1', { agentId: 'b1', busy: null, requests: new Map(), data: { sessions: [] } }]]),
+      groupRuns: new Map(),
+      allControllers: () => [main, sub],
+      isMainBot: controller => controller === main,
+      agentName: id => (id === 'main' ? 'Hub' : 'Builder'),
+      canStartReply: () => true,
+    };
+    const host = fixture(undefined, {
+      focused: false, visible: true,
+      botActivity: () => userBotActivity(agents),
+      approvals: () => pendingApprovals(agents),
+    });
+    const flashes = () => host.calls.filter(call => Array.isArray(call) && call[0] === 'flash').map(call => call[1]);
+    main.busy = 's-main';
+    host.desktop.refresh();
+    main.requests.set('req-off', { id: 'req-off', params: { reason: 'Run npm test?' } });
+    host.desktop.refresh();
+    host.desktop.notifyApproval({ title: 'Allow folder?', body: 'Hub asks for another folder.' });
+    assert.deepEqual(flashes(), [], 'mid-turn approvals do not flash while toggle is off');
+    assert.equal(host.notifications.length, 0, 'no OS notifications while toggle is off');
+    main.requests.clear();
+    main.busy = null;
+    host.desktop.refresh();
+    assert.deepEqual(flashes(), [true], 'bot completion still flashes while toggle is off');
+    assert.equal(host.notifications.length, 0);
+    host.setFocused(true);
+    host.setFocused(false);
+
+    // Toggle ON: completion and mid-turn approvals both notify; clicking opens the bot; focus dismisses open toasts.
+    host.desktop.setNotifications(true);
+    main.busy = 's-main';
+    host.desktop.refresh();
+    sub.requests.set('req-1', { id: 'req-1', params: { reason: 'Run git status?' } });
+    host.desktop.refresh();
+    host.desktop.refresh(); // repeated refresh while still pending must not duplicate
+    assert.equal(host.notifications.length, 1);
+    assert.equal(host.notifications[0].options.title, 'Builder needs approval');
+    assert.equal(host.notifications[0].options.body, 'Run git status?');
+    assert.equal(host.notifications[0].options.icon, 'fixture');
+    assert.equal(flashes().at(-1), true, 'mid-turn approval flashes when toggle is on');
+    host.notifications[0].emit('click');
+    assert.deepEqual(host.calls.slice(-4), ['show', 'focus', ['flash', false], ['bot', 'b1']]);
+
+    // Focused window suppresses both flash and OS notification.
+    sub.requests.set('req-2', { id: 'req-2', params: { reason: 'Run checks?' } });
+    host.desktop.refresh();
+    assert.equal(host.notifications.length, 1, 'focused window does not pop OS notifications');
+
+    // Hidden to tray: skips flashFrame but still sends OS notification when bot finishes, and clicking restores Harness.
+    host.setFocused(false);
+    host.setVisible(false);
+    const flashCountBeforeTray = flashes().length;
+    sub.requests.clear();
+    main.busy = null;
+    mainSession.status = 'completed';
+    host.desktop.refresh();
+    assert.equal(flashes().length, flashCountBeforeTray, 'hidden-to-tray window does not call flashFrame');
+    assert.equal(host.notifications.length, 2, 'hidden-to-tray window still sends OS notification');
+    assert.equal(host.notifications[1].options.title, 'Hub is done');
+    assert.equal(host.notifications[1].options.body, 'Finished its reply.');
+    host.setVisible(true);
+    host.setFocused(true);
+    assert.equal(host.notifications[1].closed, true, 'focusing Harness closes open OS notifications');
+
+    // Confirmation dialog (confirmation.ask) while unfocused flashes and notifies when toggle is on.
+    host.setFocused(false);
+    host.desktop.notifyApproval({ title: 'Allow settings change?', body: 'Hub wants to change mode.' });
+    assert.equal(host.notifications.length, 3);
+    assert.equal(host.notifications[2].options.title, 'Allow settings change?');
+    assert.equal(flashes().at(-1), true);
+
+    // Unsupported OS notifications (e.g. minimal Linux without daemon) still flash on approvals cleanly.
+    const noDaemon = fixture(undefined, { focused: false, visible: true, notifySupported: false });
+    assert.deepEqual(noDaemon.desktop.setNotifications(true), { supported: false, enabled: true });
+    assert.equal(noDaemon.desktop.notifyApproval({ title: 'Approval', body: 'Check' }), true);
+    assert.equal(noDaemon.notifications.length, 0);
+    assert.deepEqual(noDaemon.calls.filter(c => Array.isArray(c) && c[0] === 'flash'), [['flash', true]]);
+  } finally {
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

@@ -16,7 +16,7 @@ const LOCAL = { workspace: 'Absolute folder path', access: ['read-only', 'worksp
 // A bot's own Router, Secondary model and Effort cap are on its profile; Hub's are its settings.
 const BOT_OWN = new Set(['router', 'secondaryModel', 'effortCap']);
 const SPECIAL = {
-  appearance: ['system', 'dark', 'light'], onExit: ['close', 'tray'], startAtSignIn: 'boolean',
+  appearance: ['system', 'dark', 'light'], onExit: ['close', 'tray'], startAtSignIn: 'boolean', desktopNotifications: 'boolean',
   browserAccess: '{ enabled: boolean, port: integer, origin: HTTPS address or null }',
   providerConnection: '{ id: provider ID, enabled: boolean }',
   providers: 'Provider action: { action: provider, provider: { id, name, baseUrl, enabled } } or { action: removeProvider, id }',
@@ -72,7 +72,7 @@ class SettingsTools {
       } else value = this.host.read?.(name) ?? (name === 'about' ? { version: require('../package.json').version, packaged: false } : null);
       settings[name] = { value, ...(name === 'router' && value === 'jev' ? { providerModel: primary.smartRouter.jev?.model || null } : {}), format: available[name], writable: !!this.host.ask && name !== 'about' && !MANUAL.has(name) &&
         !(followsCreator && (BOT_OWN.has(name) || name === 'mode')) &&
-        (!['appearance', 'onExit', 'startAtSignIn', 'browserAccess', 'providerKey', 'jevKey'].includes(name) || !!this.host.write),
+        (!['appearance', 'onExit', 'startAtSignIn', 'desktopNotifications', 'browserAccess', 'providerKey', 'jevKey'].includes(name) || !!this.host.write),
         confirmationRequired: name !== 'about' && !MANUAL.has(name) };
     }
     return { agentId: target.agentId, settings, routerChoices: primary.routerChoices(), changes: this.snapshot(),
