@@ -120,8 +120,9 @@ app.on('child-process-gone', (_event, details) => log.error('Child process gone'
 // this one, inside the runner's job, and it died with the old app (2026-11-24: closed but did not start again).
 async function restart() {
   const args = process.argv.slice(1).filter(value => value !== '--background');
-  if (runner?.containment?.relaunch) await runner.containment.relaunch(process.execPath, args, process.cwd());
-  else app.relaunch({ args });
+  if (runner?.containment?.relaunch) {
+    await runner.containment.relaunch(process.execPath, args, process.cwd(), path.join(app.getPath('userData'), 'logs', 'stderr.log'));
+  } else app.relaunch({ args });
   quitting = true;
   setImmediate(() => app.quit());
 }
@@ -484,8 +485,13 @@ async function start() {
       version(() => controller.claude.command(['--version'], undefined, 5000)),
       version(() => controller.cursor.command(['--version'], 5000)),
     ]);
+    let stderrLines = [];
+    try {
+      stderrLines = fs.readFileSync(path.join(log.directory, 'stderr.log'), 'utf8')
+        .split(/\r?\n/).filter(Boolean).slice(-50);
+    } catch { /* stderr.log may not exist yet */ }
     return buildDiagnostics({
-      controller, logLines: log.tail(150), cli: { codex: controller.client.version || '?', claude, cursor },
+      controller, logLines: log.tail(150), stderrLines, cli: { codex: controller.client.version || '?', claude, cursor },
       app: { version: app.getVersion(), electron: process.versions.electron, node: process.versions.node, platform: process.platform, arch: process.arch,
         osRelease: os.release(), packaged: app.isPackaged, dataLocation: app.getPath('userData') },
     });

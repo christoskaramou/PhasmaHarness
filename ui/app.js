@@ -4338,7 +4338,14 @@ function renderMessages(session, { scroll = true } = {}) {
       const opened = node.querySelector('details')?.open || false;
       const details = element('details', 'activity'); details.open = opened;
       let title = item.type, detail = '', readDetail = null;
-      if (item.type === 'commandExecution') { title = `${item.status === 'inProgress' ? 'Running' : item.exitCode ? 'Failed' : 'Ran'} · ${item.command}`; detail = item.aggregatedOutput || 'Waiting for output…'; }
+      if (item.type === 'commandExecution') {
+        title = `${item.status === 'inProgress' ? 'Running' : item.exitCode ? 'Failed' : 'Ran'} · ${item.command}`;
+        if (item.status === 'inProgress' || item.aggregatedOutput !== undefined) {
+          detail = item.aggregatedOutput || (item.status === 'inProgress' ? 'Waiting for output…' : 'No output.');
+        } else {
+          readDetail = () => api.stepDetail(session.id, item.id).then(step => step?.aggregatedOutput || 'No output.');
+        }
+      }
       if (item.type === 'fileChange') { title = `${item.status === 'inProgress' ? 'Editing' : 'Changed'} ${item.changes.length} file${item.changes.length === 1 ? '' : 's'}`; detail = item.changes.map(c => c.path + '\n' + (c.diff || '')).join('\n\n'); }
       if (item.type === 'mcpToolCall') {
         title = `${item.server} · ${item.tool} · ${item.status}`;

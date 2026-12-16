@@ -5,7 +5,7 @@ param([switch]$CheckOnly)
 $ErrorActionPreference = 'Stop'
 try {
     $folder = Split-Path -LiteralPath $PSScriptRoot
-    foreach ($file in @('package.json', 'package-lock.json', 'src\main.cjs', 'src\install-preflight.ps1', 'src\worker-instructions.cjs', 'src\workspace\project-instructions.cjs', 'skills\workflow\SKILL.md', 'skills\caveman\SKILL.md', 'skills\ponytail\SKILL.md', 'skills\i-have-adhd\SKILL.md', 'skills\large-responses\SKILL.md', 'skills\large-responses\scripts\output.cjs', 'skills\rtk\SKILL.md', 'tools\fetch.cjs', 'tools\manifest.json', 'src\routing\benchmarks.cjs', 'benchmarks\snapshot.json', 'benchmarks\sources.json', 'benchmarks\REFRESH.md', 'Launch Phasma Harness.vbs')) {
+    foreach ($file in @('package.json', 'package-lock.json', 'src\main.cjs', 'src\install-preflight.ps1', 'src\launch-win.ps1', 'src\worker-instructions.cjs', 'src\workspace\project-instructions.cjs', 'skills\workflow\SKILL.md', 'skills\caveman\SKILL.md', 'skills\ponytail\SKILL.md', 'skills\i-have-adhd\SKILL.md', 'skills\large-responses\SKILL.md', 'skills\large-responses\scripts\output.cjs', 'skills\rtk\SKILL.md', 'tools\fetch.cjs', 'tools\manifest.json', 'src\routing\benchmarks.cjs', 'benchmarks\snapshot.json', 'benchmarks\sources.json', 'benchmarks\REFRESH.md', 'Launch Phasma Harness.vbs')) {
         if (-not (Test-Path -LiteralPath (Join-Path $folder $file))) {
             throw "Missing $file. Extract the entire app ZIP first, then run this installer inside that folder."
         }

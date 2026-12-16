@@ -594,3 +594,234 @@ test('the browser view keeps its session through a network blip and shows runner
   assert.match(busy.notice.textContent, /connection is busy\. Reconnecting/);
   assert.equal(busy.timers.length, 1);
 });
+
+test('streaming SSE honors backpressure across multi-part payloads, coalesces pending states, skips mid-frame heartbeats, and aborts cleanly on disconnect', async () => {
+  const { EventEmitter } = require('node:events');
+  const { EVENT_PART } = require('../src/remote.cjs');
+  const key = randomBytes(32).toString('base64url');
+  // Place an emoji high surrogate right on a 64 KB write boundary and right on the EVENT_PART cut.
+  const firstText = 'a'.repeat(65535 - 9) + '😀' + 'b'.repeat(EVENT_PART - 65535 - 3) + '😀' + 'c'.repeat(200000);
+  const initialState = { text: firstText };
+  const remote = new RemoteRunner({ key, invoke: async () => null, snapshot: () => initialState });
+
+  const timers = [];
+  const originalSetInterval = global.setInterval;
+  const originalClearInterval = global.clearInterval;
+  global.setInterval = fn => {
+    const handle = { fn, cleared: false, unref() {} };
+    timers.push(handle);
+    return handle;
+  };
+  global.clearInterval = handle => { if (handle) handle.cleared = true; };
+
+  try {
+    const writes = [];
+    let writeCount = 0;
+    const res = Object.assign(new EventEmitter(), {
+      acceptsGzip: false,
+      destroyed: false,
+      writeHead() {},
+      setTimeout() {},
+      write(chunk) {
+        writes.push(chunk);
+        writeCount++;
+        return writeCount % 3 !== 0;
+      },
+      end() { this.ended = true; },
+      destroy() { this.destroyed = true; },
+    });
+    const session = { id: randomUUID(), expires: Date.now() + 60000 };
+    const viewId = randomUUID();
+    const clientKey = session.id + '/' + viewId;
+
+    remote.events({}, res, session, viewId);
+    const client = remote.clients.get(clientKey);
+    assert.ok(client, 'client registered before streaming finishes');
+    assert.equal(client.blocked, true, 'pauses on backpressure');
+    assert.ok(client.streaming, 'generator remains suspended mid-stream');
+    const pausedWrites = writes.length;
+    assert.ok(pausedWrites > 0 && pausedWrites < 10, 'only a few chunks written before pausing');
+
+    // Heartbeat must not interleave mid-frame while streaming/blocked.
+    timers.at(-1).fn();
+    assert.equal(writes.length, pausedWrites, 'no heartbeat written mid-frame');
+
+    // Coalesce pending states and replaceable updates while mid-stream; non-replaceable confirmation fails cleanly.
+    remote.broadcast('state', { version: 'dropped' });
+    remote.broadcast('state', { version: 'newest' });
+    remote.broadcast('update', { step: 1 });
+    remote.broadcast('update', { step: 2 });
+    assert.equal(await remote.ask(clientKey, { title: 'Blocked confirm' }), false);
+    assert.ok(remote.clients.has(clientKey), 'blocked confirmation rejects cleanly without disconnecting');
+
+    // Resume via drain until initial multi-part state, newest pending state, and newest update complete.
+    let drains = 0;
+    while (client.blocked || client.streaming) {
+      timers.at(-1).fn(); // Still skipped whenever blocked/streaming.
+      drains++;
+      assert.ok(drains < 500, 'bounded drain steps');
+      res.emit('drain');
+    }
+    assert.ok(drains > 5, 'required multiple drain cycles for multi-part payload');
+    assert.ok(writes.every(chunk => chunk.length <= 64 * 1024 + 64), 'every write stays bounded near 64 KB');
+    assert.ok(writes.every(chunk => {
+      const code = chunk.charCodeAt(chunk.length - 1);
+      return !(code >= 0xd800 && code <= 0xdbff);
+    }), 'no write chunk ends on a high surrogate');
+
+    // Parse streamed frames just like ui/remote-api.js.
+    const wire = writes.join('');
+    assert.equal(wire.includes(': heartbeat'), false, 'no heartbeat interleaved while streaming');
+    const rawFrames = wire.split('\n\n').filter(Boolean);
+    const events = [];
+    let parts = [];
+    for (const frame of rawFrames) {
+      const type = /^event: (.+)$/m.exec(frame)[1];
+      const data = frame.slice(frame.indexOf('data: ') + 6);
+      assert.ok(data.length > 0 && data.length <= EVENT_PART);
+      if (type === 'part') { parts.push(data); continue; }
+      events.push({ type, value: JSON.parse(parts.join('') + data), partCount: parts.length });
+      parts = [];
+    }
+    assert.equal(events.length, 3);
+    assert.ok(events[0].partCount >= 1, 'large state split into part frames');
+    assert.equal(events[0].type, 'state');
+    assert.equal(events[0].value.text, firstText);
+    assert.equal(events[1].type, 'state');
+    assert.equal(events[1].value.version, 'newest');
+    assert.equal(events[2].type, 'update');
+    assert.deepEqual(events[2].value, { step: 2 });
+
+    // Once idle, heartbeat writes normally.
+    timers.at(-1).fn();
+    assert.equal(writes.at(-1), ': heartbeat\n\n');
+    remote.disconnect(clientKey, client);
+
+    // Mid-stream disconnect with gzip (out !== res) destroys streams and halts all further writes.
+    const gzWrites = [];
+    let gzDestroyed = false, gzEnded = false, resDestroyed = false;
+    const gzOut = Object.assign(new EventEmitter(), {
+      write(chunk) { gzWrites.push(chunk); return false; },
+      end() { gzEnded = true; },
+      destroy() { gzDestroyed = true; },
+    });
+    const gzRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      destroy() { resDestroyed = true; this.destroyed = true; },
+    });
+    const gzKey = randomUUID() + '/' + randomUUID();
+    const gzTimer = { fn() {}, cleared: false, unref() {} };
+    const gzClient = {
+      key: gzKey, res: gzRes, out: gzOut, expires: Date.now() + 60000,
+      blocked: false, streaming: null, pumping: false,
+      latest: new Map([['update', { dropped: true }]]),
+      stream: { push: value => value }, pendingState: null, timer: gzTimer,
+    };
+    gzOut.on('drain', () => {
+      if (remote.clients.get(gzKey) !== gzClient) return;
+      gzClient.blocked = false;
+      remote.pump(gzClient);
+    });
+    remote.clients.set(gzKey, gzClient);
+    remote.sendState(gzClient, initialState);
+    assert.equal(gzWrites.length, 1);
+    assert.equal(gzClient.blocked, true);
+    assert.ok(gzClient.streaming);
+    remote.disconnect(gzKey, gzClient);
+    assert.equal(gzClient.streaming, null);
+    assert.equal(gzClient.pendingState, null);
+    assert.equal(gzClient.latest.size, 0);
+    assert.equal(gzTimer.cleared, true);
+    assert.equal(gzDestroyed, true, 'blocked gzip stream is destroyed instead of flushed');
+    assert.equal(resDestroyed, true, 'underlying response is destroyed');
+    assert.equal(gzEnded, false);
+    gzOut.emit('drain');
+    assert.equal(gzWrites.length, 1, 'no further writes after disconnect');
+  } finally {
+    global.setInterval = originalSetInterval;
+    global.clearInterval = originalClearInterval;
+  }
+});
+
+test('streaming JSON serializer matches JSON.stringify semantics without stringifying the root object whole', () => {
+  const key = randomBytes(32).toString('base64url');
+  const remote = new RemoteRunner({ key, invoke: async () => null, snapshot: () => ({}) });
+  const shared = { reuse: 'ok' };
+  // eslint-disable-next-line no-sparse-arrays
+  const sparse = [1, , 3];
+  const fnWithToJson = () => {};
+  fnWithToJson.toJSON = () => 'callable-json';
+  const payload = {
+    undef: undefined,
+    fn: () => 'ignored',
+    sym: Symbol('ignored'),
+    [Symbol('hidden')]: 'secret',
+    kept: 'quote " slash \\ newline \n tab \t nul \u0000 lone \uD800 \uDFFF emoji 😀Ω',
+    longStr: 'x'.repeat(65535) + '😀' + 'y'.repeat(1000),
+    nums: [0, -0, 42, -3.5, NaN, Infinity, -Infinity],
+    bools: [true, false, null],
+    boxed: { n: new Number(7), nan: new Number(NaN), s: new String('boxed'), b: new Boolean(false) },
+    arr: [1, undefined, () => {}, Symbol('s'), { toJSON(k) { return `arr-${k}`; } }, { toJSON() { return undefined; } }],
+    sparse,
+    date: new Date('2026-12-16T08:00:00.000Z'),
+    buf: Buffer.from([1, 2, 3]),
+    custom: { toJSON(k) { return { via: k, nested: [1, 2] }; } },
+    omittedToJson: { toJSON() { return undefined; } },
+    fnToJson: fnWithToJson,
+    dag: [shared, shared],
+    empty: { obj: {}, arr: [], allOmitted: { a: undefined, b: () => {} } },
+  };
+  const expected = JSON.stringify(payload);
+
+  const originalStringify = JSON.stringify;
+  const stringifyArgs = [];
+  JSON.stringify = (value, ...rest) => {
+    stringifyArgs.push(value);
+    return originalStringify(value, ...rest);
+  };
+  let sse;
+  try {
+    sse = remote.event('state', payload);
+  } finally {
+    JSON.stringify = originalStringify;
+  }
+
+  assert.equal(stringifyArgs.includes(payload), false, 'root object is never passed to JSON.stringify');
+  assert.equal(stringifyArgs.includes(payload.arr), false, 'nested arrays are streamed, not stringified whole');
+  assert.equal(stringifyArgs.includes(payload.empty), false, 'nested plain objects are streamed, not stringified whole');
+  assert.equal(sse, `event: state\ndata: ${expected}\n\n`);
+
+  const circular = {};
+  circular.self = circular;
+  assert.throws(() => remote.event('state', circular), TypeError);
+});
+
+test('the browser view shows a large-history loading notice during multi-MB part streams and clears it on state', async () => {
+  const bigPart = '{"text":"' + 'a'.repeat(2 * 1024 * 1024);
+  const endPart = '"}';
+  const enc = new TextEncoder();
+  const firstChunk = enc.encode(`event: part\ndata: ${bigPart}\n\n`);
+  const secondChunk = enc.encode(`event: state\ndata: ${endPart}\n\n`);
+  let releaseSecond;
+  const secondReady = new Promise(resolve => { releaseSecond = resolve; });
+  let step = 0;
+  const view = browserView([
+    () => ({ ok: true, status: 200, json: async () => ({}) }),
+    () => ({ ok: true, status: 200, body: { getReader: () => ({ read: async () => {
+      if (step === 0) { step++; return { done: false, value: firstChunk }; }
+      if (step === 1) { step++; await secondReady; return { done: false, value: secondChunk }; }
+      return new Promise(() => {});
+    } }) } }),
+  ]);
+  const states = [];
+  view.window.router.onState(state => states.push(state));
+  await view.settle();
+  assert.equal(view.notice.hidden, false, 'notice is visible while streaming > 2 MB');
+  assert.match(view.notice.textContent, /Large history \(\d+\.\d MB\) — loading…/);
+  releaseSecond();
+  await view.settle();
+  assert.equal(view.notice.hidden, true, 'notice clears once state finishes');
+  assert.equal(view.notice.textContent, '');
+  assert.equal(states.length, 1);
+  assert.equal(states[0].text.length, 2 * 1024 * 1024);
+});

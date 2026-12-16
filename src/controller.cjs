@@ -27,7 +27,8 @@ const { parseAutoEffort, BOT_SETTINGS, autoStep } = require('../ui/agent-state.j
 const { MODEL: JEV_MODEL } = require('./providers/jev.cjs');
 const { TOOL: CONTEXT_TOOL } = require('./workspace/context-search.cjs');
 const { INSTRUCTIONS: HELPER_INSTRUCTIONS, TOOLS: HELPER_TOOLS, ToolHelpers } = require('./tools/tool-helpers.cjs');
-const { RouterBridge } = require('./tools/router-bridge.cjs');
+const { RouterBridge, SHARED_TOOLS } = require('./tools/router-bridge.cjs');
+const { INSTRUCTIONS: DESKTOP_INSTRUCTIONS } = require('./tools/desktop-launcher.cjs');
 const roles = require('./agent-roles.cjs');
 const { FINAL, canProposeWiki, hasProjectWiki, restartReason, shouldTrack, summaryLine } = require('./tasks.cjs');
 const { WORKER_INSTRUCTIONS, workerInstructions, DEFAULT_SKILLS } = require('./worker-instructions.cjs');
@@ -49,8 +50,8 @@ const { normalizedUsage } = require('./job-budgets.cjs');
 // what it worked on (the bell's and the card's title). A step's input and output stay here until its card is opened
 // (stepDetail): on the user's 16 bots they were 35 MB of the 45 MB of chat items in every full state (2026-11-10), which
 // put the state over browser access's 32 MB limit.
-// ponytail: tool steps only (Claude, Cursor and API tools); Codex command output and file diffs still travel whole
-// (0.3 MB in those stores). Give them the same summary if they grow.
+// ponytail: tool steps and completed command output stay on the runner (stepDetail); file diffs still travel whole.
+// Give file diffs the same summary if they grow.
 // Every bot's snapshot runs on each window update, so a step's subject is worked out once per input object (a later
 // input is a new object); working it out each time took 4 ms of an update on those stores.
 const STEP_SUBJECTS = ['description', 'command', 'file_path', 'path', 'pattern', 'url', 'query', 'prompt'];
@@ -61,6 +62,14 @@ function stateItem(item) {
     return display;
   }
   if (item.type === 'imageGeneration') return { ...withoutImages(item), hasImage: !!generatedImageUrl(item.result) };
+  if (item.type === 'commandExecution') {
+    if (item.status === 'inProgress') {
+      const { commandActions, ...display } = item;
+      return display;
+    }
+    const { commandActions, aggregatedOutput, ...display } = item;
+    return display;
+  }
   if (item.type !== 'mcpToolCall') return withoutImages(item);
   const input = item.arguments && typeof item.arguments === 'object' ? item.arguments : null;
   let subject = input ? stepSubjects.get(input) : '';
@@ -497,14 +506,18 @@ class Controller extends EventEmitter {
       chatgptLoginPending: this.chatgptLoginPending,
       ...visibleData, settings: { ...this.data.settings, ...effectiveRoles, mode: plan ? 'auto' : this.data.settings.mode }, planRouting: plan, connection: this.connection, error: this.error, account: this.account, busy: this.busy,
       // directContext (history quoted to Codex) is never shown and was 14-18% of a busy chat's state, resent on every
-      // streamed update (2026-11-12).
+      // streamed update (2026-11-12). Archived chats stay intact on disk and in controller.data.sessions, but are never
+      // displayed in chat view; omitting their items/routes from UI snapshots keeps desktop and phone payloads small
+      // without trimming any saved history.
       sessions: this.data.sessions.map(session => {
         const items = session.items || [];
         const bg = this.background.get(session.id);
+        const archived = !!session.archived && this.busy !== session.id;
         return {
           ...this.stateSessionShell(session, items.length),
+          ...(archived ? { routes: [] } : {}),
           background: bg ? withoutImages(bg) : undefined,
-          items: this.stateItems(session, items),
+          items: archived ? [] : this.stateItems(session, items),
         };
       }),
       routing: this.routing, routingProvider: this.routingProvider, routerModel: this.routingProvider === 'jev' ? this.smartRouter.jev?.model || JEV_MODEL : this.secondaryPick()?.model || null,
@@ -708,10 +721,13 @@ class Controller extends EventEmitter {
     return part.url;
   }
 
-  // A tool step's input and output, which the state leaves out (stateItem); inline images stay out, as in the state.
+  // A tool step's input and output, or a command's output, which the state leaves out (stateItem); inline images stay out, as in the state.
   stepDetail(id, itemId) {
-    const item = typeof itemId === 'string' ? this.session(id).items.find(entry => entry.id === itemId && entry.type === 'mcpToolCall') : null;
+    const item = typeof itemId === 'string'
+      ? this.session(id).items.find(entry => entry.id === itemId && (entry.type === 'mcpToolCall' || entry.type === 'commandExecution'))
+      : null;
     if (!item) throw new Error('This step is no longer available.');
+    if (item.type === 'commandExecution') return { aggregatedOutput: item.aggregatedOutput || '' };
     return withoutImages({ arguments: item.arguments, result: item.result });
   }
 
@@ -982,7 +998,7 @@ class Controller extends EventEmitter {
         ...(session.featurePolicy === 'tracked' ? { 'features.goals': false } : {}),
         ...(this.agents || session.featurePolicy === 'tracked' ? { 'features.multi_agent': false } : {}),
       },
-      developerInstructions: workerInstructions + (this.connectors ? CONNECTOR_INSTRUCTIONS : '') + (contextEnabled ? CONTEXT_INSTRUCTIONS : '') + (helpersEnabled ? HELPER_INSTRUCTIONS +
+      developerInstructions: workerInstructions + (this.connectors ? CONNECTOR_INSTRUCTIONS : '') + (agentHelpers ? DESKTOP_INSTRUCTIONS : '') + (contextEnabled ? CONTEXT_INSTRUCTIONS : '') + (helpersEnabled ? HELPER_INSTRUCTIONS +
         ` Jev tool recommendations are ${this.data.settings.toolSelection === 'jev' ? 'enabled' : 'disabled (discovery uses local ranking)'}. Large-response capture is ${this.data.settings.largeResponses ? 'enabled' : 'disabled'}.` : ''),
     };
     if (session.threadId) {
@@ -1277,7 +1293,9 @@ class Controller extends EventEmitter {
       // A /goal goes only with the user's own turns: bot replies, mail, results and routines could be steered off course or loop.
       + (session.goal && !agentReply && !routineRun && !agentMail && !agentResult ? `<pinned-goal>\n${session.goal}\n</pinned-goal>\nStanding context the user pinned with /goal: work toward it, but the current message takes priority. Do not restate the goal.\n\n` : '')
       // A supervisor's reminder to use its workers, with the user's own turns too (agent-roles.cjs supervisorTurnNote).
-      + (this.agents && !visualize && !agentReply && !routineRun && !agentMail && !agentResult ? roles.supervisorTurnNote(this.agents, this) : '');
+      + (this.agents && !visualize && !agentReply && !routineRun && !agentMail && !agentResult ? roles.supervisorTurnNote(this.agents, this) : '')
+      // Live status for this bot, its sub-bots and owned jobs (only on status requests or while owned jobs are active).
+      + (!visualize && !agentReply && !routineRun && !agentMail && !agentResult ? this.statusContextNote(session, text) : '');
     session.pendingMessage = {
       ...(contextText || effortNote ? { contextText: effortNote + contextText } : {}),
       id: clientId, clientId, type: 'userMessage', pending: true, createdAt: Date.now(),
@@ -1407,6 +1425,30 @@ class Controller extends EventEmitter {
       if (error.turnFailed) throw error;
       await this.failSend(session, null, clientId, error, (session.tasks || []).find(item => item.messageId === clientId && !FINAL.has(item.state)));
     }
+  }
+
+  liveStatusSummary(session) {
+    if (!this.agents || typeof this.agents.statusSummary !== 'function') {
+      return { available: false, reason: 'Agent registry unavailable.', activeOwnedCount: 0, ownedJobs: [], subBots: [], recentResults: [] };
+    }
+    try {
+      const summary = this.agents.statusSummary(this, session);
+      if (!summary || summary.available === false) {
+        return { available: false, reason: summary?.reason || 'Live worker status is unavailable.', activeOwnedCount: 0, ownedJobs: [], subBots: [], recentResults: [] };
+      }
+      return summary;
+    } catch (error) {
+      return { available: false, reason: String(error?.message || 'Live worker status could not be read.').slice(0, 160), activeOwnedCount: 0, ownedJobs: [], subBots: [], recentResults: [] };
+    }
+  }
+
+  statusContextNote(session, text) {
+    if (!this.isStatusRequest(text)) return '';
+    const summary = this.liveStatusSummary(session);
+    if (this.agents && typeof this.agents.formatStatusContext === 'function') {
+      return this.agents.formatStatusContext(summary, { full: true });
+    }
+    return `[Harness live status: unavailable (${summary.reason || 'Agent registry unavailable.'}). Do not report confirmed idle; state that live worker/job status is unavailable.]\n\n`;
   }
 
   async submitWorker(session, selected, text, images, clientId, task, started, overrideModel = false) {
@@ -1719,8 +1761,8 @@ class Controller extends EventEmitter {
         if (contextEnabled) session.contextTool = true;
       }
       const helpers = (helpersEnabled || this.connectors) && this.bridge.base ? this.bridge.childConfig(session.id) : null;
-      // Native CLIs get the connector note inside the helper server's instructions; API workers do not read those.
-      const fullInstructions = this.workerInstructions(session, selected.provider) + (this.connectors && (api || !helpers) ? CONNECTOR_INSTRUCTIONS : '');
+      // Native CLIs get the connector and desktop-launcher notes inside the helper server's instructions; API workers do not read those.
+      const fullInstructions = this.workerInstructions(session, selected.provider) + (this.connectors && (api || !helpers) ? CONNECTOR_INSTRUCTIONS : '') + (api ? DESKTOP_INSTRUCTIONS : '');
       instructionHash = createHash('sha256').update(JSON.stringify([fullInstructions, helpers?.instructions, session.workspace, session.access])).digest('hex');
       // These CLIs keep instructions as conversation messages. Claude/API instead need their stable system prefix on each request.
       const keptInstructions = !api && backend !== 'claude' && session[sessionKey] && session[backend + 'InstructionHash'] === instructionHash;
@@ -1735,7 +1777,7 @@ class Controller extends EventEmitter {
         const boundedHistory = handoff(history, Math.max(0, maxMessageBytes - overhead), numbered, { trim: true });
         prompt = this.withTaskLessons(task, (cold?.text || '') + boundedHistory + contextText, text);
       }
-      const bridge = api ? { tools: [...AGENT_TOOLS, ...CONNECTOR_TOOLS, HELPER_TOOLS.find(tool => tool.name === 'router_read_output'), ...(contextEnabled ? [CONTEXT_TOOL] : [])],
+      const bridge = api ? { tools: [...SHARED_TOOLS, ...(contextEnabled ? [CONTEXT_TOOL] : [])],
         call: (name, args, signal) => this.bridgeTool(session.id, name, args, signal) } : undefined;
       const result = await runtime.run({
         provider: selected.provider, bridge,

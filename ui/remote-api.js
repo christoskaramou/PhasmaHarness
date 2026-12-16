@@ -74,7 +74,13 @@
       const reader = response.body.getReader(), decoder = new TextDecoder();
       // parts: a long state arrives as `part` events joined before the event that closes it (RemoteRunner.event).
       // from: where the search for the next event end resumes, so a long event is not rescanned on every chunk.
-      let buffer = '', from = 0, parts = [];
+      let buffer = '', from = 0, parts = [], pendingChars = 0, loadingNotice = false;
+      const showLargeLoad = () => {
+        const total = pendingChars + buffer.length;
+        if (total < 2 * 1024 * 1024) return;
+        loadingNotice = true;
+        status(`Large history (${(total / (1024 * 1024)).toFixed(1)} MB) — loading…`);
+      };
       for (;;) {
         const next = await reader.read();
         if (next.done) break;
@@ -91,13 +97,15 @@
           const type = /^event: (.+)$/m.exec(event)?.[1];
           const data = event.split('\n').find(line => line.startsWith('data: '))?.slice(6);
           if (!data) continue;
-          if (type === 'part') { parts.push(data); continue; }
+          if (type === 'part') { parts.push(data); pendingChars += data.length; showLargeLoad(); continue; }
           const value = JSON.parse(parts.join('') + data);
-          parts = [];
+          parts = []; pendingChars = 0;
+          if (loadingNotice) { loadingNotice = false; status(''); }
           for (const callback of listeners.get(type) || []) {
             try { callback(value); } catch (error) { console.error(error); }
           }
         }
+        if (parts.length || buffer.length >= 2 * 1024 * 1024) showLargeLoad();
         from = Math.max(0, buffer.length - 1);
       }
     } catch { /* Reconnect snapshots replace missing intermediate updates. */ }

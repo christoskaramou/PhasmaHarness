@@ -8,7 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 
 const { launchDesktopApp, cleanEnvironment, launchedPids, TOOL } = require('../src/tools/desktop-launcher.cjs');
-const { MCP_TOOLS, claudeAllowedHelpers } = require('../src/tools/router-bridge.cjs');
+const { RouterBridge, MCP_TOOLS, SHARED_TOOLS, claudeAllowedHelpers } = require('../src/tools/router-bridge.cjs');
 const helperMethods = require('../src/controller/helpers.cjs');
 
 function makeTempDir(t) {
@@ -17,11 +17,18 @@ function makeTempDir(t) {
   return dir;
 }
 
-test('launch_desktop_app is exposed over MCP and restricted to Full access in claudeAllowedHelpers', () => {
+test('launch_desktop_app is exposed over MCP, unfiltered in Codex codexConfig, and restricted to Full access in claudeAllowedHelpers', async t => {
   assert.ok(MCP_TOOLS.some(tool => tool.name === TOOL.name));
+  assert.ok(SHARED_TOOLS.some(tool => tool.name === TOOL.name));
   assert.equal(claudeAllowedHelpers('read-only').includes('mcp__phasma_harness__launch_desktop_app'), false);
   assert.equal(claudeAllowedHelpers('workspace-write').includes('mcp__phasma_harness__launch_desktop_app'), false);
   assert.equal(claudeAllowedHelpers('danger-full-access').includes('mcp__phasma_harness__launch_desktop_app'), true);
+  const bridge = new RouterBridge(async () => ({}));
+  await bridge.start();
+  t.after(() => bridge.close());
+  const codexServer = bridge.childConfig('s1').codexConfig['mcp_servers.phasma_harness'];
+  assert.ok(codexServer.enabled_tools.includes(TOOL.name));
+  assert.equal(codexServer.tools[TOOL.name].approval_mode, 'approve');
 });
 
 test('cleanEnvironment strips ELECTRON_RUN_AS_NODE and bridge credentials while keeping normal env', () => {
@@ -111,13 +118,19 @@ test('launchDesktopApp rejects invalid paths, directories, unknown fields, and n
   await assert.rejects(launchDesktopApp({ executable: exe, args: [123] }, { workspace: dir }), /Invalid args/);
   await assert.rejects(launchDesktopApp({ executable: exe, pid: 1 }, { workspace: dir }), /not both/);
 
-  for (const [access, cancelled] of [['read-only', false], ['workspace-write', false], ['danger-full-access', true]]) {
+  for (const [provider, access, cancelled] of [
+    ['native:antigravity', 'read-only', false],
+    ['native:antigravity', 'workspace-write', false],
+    ['native:antigravity', 'danger-full-access', true],
+    ['codex', 'read-only', false],
+    ['codex', 'workspace-write', false],
+  ]) {
     const controller = {
       busy: 's1',
       stopping: new Set(),
       activeTurns: new Map([['s1', 't1']]),
       cliAbort: null,
-      session: () => ({ id: 's1', workspace: dir, access, agentReplyCancelledActive: cancelled, activeProvider: 'native:antigravity' }),
+      session: () => ({ id: 's1', workspace: dir, access, agentReplyCancelledActive: cancelled, activeProvider: provider }),
       assignmentCurrent: () => true,
       workspace: w => w,
     };
@@ -126,4 +139,18 @@ test('launchDesktopApp rejects invalid paths, directories, unknown fields, and n
       /requires Full access/,
     );
   }
+  // Full-access Codex reaches launchDesktopApp directly through bridgeTool (not rejected by the !isCLI guard).
+  const codexFull = {
+    busy: 's1',
+    stopping: new Set(),
+    activeTurns: new Map([['s1', 't1']]),
+    cliAbort: null,
+    session: () => ({ id: 's1', workspace: dir, access: 'danger-full-access', agentReplyCancelledActive: false, activeProvider: 'codex' }),
+    assignmentCurrent: () => true,
+    workspace: w => w,
+  };
+  await assert.rejects(
+    helperMethods.bridgeTool.call(codexFull, 's1', 'launch_desktop_app', { pid: 999999 }, null),
+    /was not started by launch_desktop_app/,
+  );
 });

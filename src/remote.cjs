@@ -13,6 +13,7 @@ const gzip = promisify(zlib.gzip);
 const MAX_BODY = 16 * 1024 * 1024;
 const MAX_EVENT = 32 * 1024 * 1024;
 const EVENT_PART = 4 * 1024 * 1024;
+const WRITE_CHUNK = 64 * 1024;
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 const CLIENT_ID = /^[a-f0-9-]{36}$/;
 const REMOTE_METHODS = new Set([
@@ -98,6 +99,208 @@ async function bodyJSON(req, limit = MAX_BODY) {
   }
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')); }
   catch { throw failure(400, 'Invalid JSON request.'); }
+}
+
+function unwrapJson(value, key) {
+  if (value !== null && (typeof value === 'object' || typeof value === 'function' || typeof value === 'bigint') &&
+      typeof value.toJSON === 'function')
+    return value.toJSON(key);
+  return value;
+}
+
+// Incremental JSON serializer so large fleet states never allocate one monolithic JSON.stringify string.
+function* jsonChunks(root, chunkSize = WRITE_CHUNK) {
+  const seen = new Set();
+  const stack = [];
+  let buf = '';
+  let hasValue = true;
+  let value = unwrapJson(root, '');
+  if (value === undefined || typeof value === 'function' || typeof value === 'symbol') return;
+
+  try {
+    for (;;) {
+      if (hasValue) {
+        hasValue = false;
+        if (value === null || typeof value !== 'object') {
+          if (typeof value === 'string' && value.length > chunkSize) {
+            buf += '"';
+            if (buf.length >= chunkSize) { yield buf; buf = ''; }
+            let at = 0;
+            while (at < value.length) {
+              let end = Math.min(at + chunkSize, value.length);
+              if (end < value.length) {
+                const code = value.charCodeAt(end - 1);
+                if (code >= 0xd800 && code <= 0xdbff) end = end - 1 > at ? end - 1 : end + 1;
+              }
+              buf += JSON.stringify(value.slice(at, end)).slice(1, -1);
+              if (buf.length >= chunkSize) { yield buf; buf = ''; }
+              at = end;
+            }
+            buf += '"';
+          } else {
+            buf += JSON.stringify(value);
+          }
+          if (buf.length >= chunkSize) { yield buf; buf = ''; }
+        } else if (value instanceof Number || value instanceof String || value instanceof Boolean) {
+          const prim = value instanceof String ? value.valueOf() : value;
+          if (typeof prim === 'string' && prim.length > chunkSize) {
+            value = prim;
+            hasValue = true;
+            continue;
+          }
+          buf += JSON.stringify(value);
+          if (buf.length >= chunkSize) { yield buf; buf = ''; }
+        } else {
+          if (seen.has(value)) throw new TypeError('Converting circular structure to JSON');
+          seen.add(value);
+          if (Array.isArray(value)) {
+            buf += '[';
+            stack.push({ array: true, value, index: 0 });
+          } else {
+            buf += '{';
+            stack.push({ array: false, value, keys: Object.keys(value), index: 0, first: true });
+          }
+          if (buf.length >= chunkSize) { yield buf; buf = ''; }
+        }
+        continue;
+      }
+
+      if (!stack.length) break;
+      const frame = stack[stack.length - 1];
+      if (frame.array) {
+        if (frame.index >= frame.value.length) {
+          stack.pop();
+          seen.delete(frame.value);
+          buf += ']';
+          if (buf.length >= chunkSize) { yield buf; buf = ''; }
+          continue;
+        }
+        if (frame.index > 0) buf += ',';
+        const index = frame.index++;
+        const elem = unwrapJson(frame.value[index], String(index));
+        if (elem === undefined || typeof elem === 'function' || typeof elem === 'symbol') {
+          buf += 'null';
+          if (buf.length >= chunkSize) { yield buf; buf = ''; }
+          continue;
+        }
+        value = elem;
+        hasValue = true;
+      } else {
+        while (frame.index < frame.keys.length) {
+          const key = frame.keys[frame.index++];
+          const entry = unwrapJson(frame.value[key], key);
+          if (entry === undefined || typeof entry === 'function' || typeof entry === 'symbol') continue;
+          buf += (frame.first ? '' : ',') + JSON.stringify(key) + ':';
+          frame.first = false;
+          if (buf.length >= chunkSize) { yield buf; buf = ''; }
+          value = entry;
+          hasValue = true;
+          break;
+        }
+        if (!hasValue) {
+          stack.pop();
+          seen.delete(frame.value);
+          buf += '}';
+          if (buf.length >= chunkSize) { yield buf; buf = ''; }
+        }
+      }
+    }
+    if (buf) yield buf;
+  } finally {
+    seen.clear();
+  }
+}
+
+// Streams SSE frames matching ui/remote-api.js: `part` frames of at most partLimit UTF-16 code units without
+// cutting a surrogate pair, closed by `event: <type>`, yielded in writeChunk-sized pieces for bounded gzip buffers.
+function* sseEventChunks(type, value, partLimit = EVENT_PART, writeChunk = WRITE_CHUNK) {
+  const iter = jsonChunks(value, writeChunk);
+  const queue = [];
+  let queuedLen = 0;
+  let done = false;
+  let emitted = false;
+
+  const pushPiece = chunk => {
+    if (!chunk) return;
+    if (chunk.length <= writeChunk) {
+      queue.push(chunk);
+      queuedLen += chunk.length;
+      return;
+    }
+    let at = 0;
+    while (at < chunk.length) {
+      let end = Math.min(at + writeChunk, chunk.length);
+      if (end < chunk.length) {
+        const code = chunk.charCodeAt(end - 1);
+        if (code >= 0xd800 && code <= 0xdbff) end = end - 1 > at ? end - 1 : end + 1;
+      }
+      const piece = chunk.slice(at, end);
+      queue.push(piece);
+      queuedLen += piece.length;
+      at = end;
+    }
+  };
+
+  try {
+    for (;;) {
+      while (!done && queuedLen <= partLimit) {
+        const next = iter.next();
+        if (next.done) { done = true; break; }
+        pushPiece(next.value);
+      }
+
+      if (queuedLen <= partLimit) {
+        if (!queue.length) {
+          if (!emitted) throw new TypeError('Cannot serialize undefined SSE payload.');
+          return;
+        }
+        let prefix = `event: ${type}\ndata: `;
+        for (let i = 0; i < queue.length; i++) {
+          const piece = queue[i];
+          queue[i] = null;
+          const suffix = i === queue.length - 1 ? '\n\n' : '';
+          yield prefix + piece + suffix;
+          prefix = '';
+        }
+        return;
+      }
+
+      let remaining = partLimit;
+      let lastCode = 0;
+      for (let i = 0; i < queue.length; i++) {
+        const piece = queue[i];
+        if (remaining <= piece.length) {
+          lastCode = piece.charCodeAt(remaining - 1);
+          break;
+        }
+        remaining -= piece.length;
+      }
+      let toEmit = (lastCode >= 0xd800 && lastCode <= 0xdbff && partLimit > 1) ? partLimit - 1 : partLimit;
+      let prefix = 'event: part\ndata: ';
+      while (toEmit > 0) {
+        const head = queue[0];
+        let piece;
+        if (head.length <= toEmit) {
+          queue.shift();
+          queuedLen -= head.length;
+          toEmit -= head.length;
+          piece = head;
+        } else {
+          piece = head.slice(0, toEmit);
+          queue[0] = head.slice(toEmit);
+          queuedLen -= toEmit;
+          toEmit = 0;
+        }
+        const suffix = toEmit === 0 ? '\n\n' : '';
+        yield prefix + piece + suffix;
+        prefix = '';
+      }
+      emitted = true;
+    }
+  } finally {
+    try { iter.return?.(); } catch {}
+    queue.length = 0;
+  }
 }
 
 class RemoteRunner {
@@ -349,10 +552,13 @@ class RemoteRunner {
     if (previous) this.disconnect(key, previous);
     // The first state is complete and records what this browser holds; later ones carry only the chats that changed.
     const stream = stateStream();
-    const initial = this.event('state', stream.push(this.snapshot()));
-    // A gzip stream flushed after every event: compressed, yet each update still arrives at once.
+    // A gzip stream flushed after every chunk: compressed, yet each update still arrives at once with bounded buffering.
     const out = res.acceptsGzip ? zlib.createGzip({ flush: zlib.constants.Z_SYNC_FLUSH }) : res;
-    const client = { key, res, out, expires: session.expires, blocked: false, latest: new Map(), stream, pendingState: null };
+    const client = {
+      key, res, out, expires: session.expires,
+      blocked: false, streaming: null, pumping: false,
+      latest: new Map(), stream, pendingState: null,
+    };
     this.clients.set(key, client);
     res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
       ...(out === res ? {} : { 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' }) });
@@ -363,43 +569,72 @@ class RemoteRunner {
     }
     client.timer = setInterval(() => {
       if (Date.now() >= client.expires) this.disconnect(key, client);
-      else if (!client.blocked) client.blocked = !out.write(': heartbeat\n\n');
+      else if (!client.blocked && !client.streaming) client.blocked = !out.write(': heartbeat\n\n');
     }, 20000);
     client.timer.unref();
     out.on('drain', () => {
+      if (this.clients.get(key) !== client) return;
       client.blocked = false;
-      const pending = client.pendingState;
-      if (pending) {
-        client.pendingState = null;
-        try {
-          this.sendState(client, pending);
-        } catch {
-          this.disconnect(key, client);
-          return;
-        }
-      }
-      for (const [type, event] of client.latest) {
-        if (client.blocked) break;
-        client.latest.delete(type); this.write(client, event, type);
-      }
+      this.pump(client);
     });
     res.once('close', () => {
       this.disconnect(key, client);
       if (out !== res) out.destroy();
     });
-    this.write(client, initial);
+    try {
+      this.sendState(client, this.snapshot());
+    } catch {
+      this.disconnect(key, client);
+    }
+  }
+
+  pump(client) {
+    if (client.pumping) return;
+    client.pumping = true;
+    try {
+      while (!client.blocked && !client.res.destroyed && this.clients.get(client.key) === client) {
+        if (Date.now() >= client.expires) { this.disconnect(client.key, client); return; }
+        if (!client.streaming) {
+          if (client.pendingState !== null) {
+            const pending = client.pendingState;
+            client.pendingState = null;
+            client.streaming = sseEventChunks('state', client.stream.push(pending));
+          } else if (client.latest.size) {
+            const [type, value] = client.latest.entries().next().value;
+            client.latest.delete(type);
+            client.streaming = sseEventChunks(type, value);
+          } else {
+            return;
+          }
+        }
+        const generator = client.streaming;
+        const next = generator.next();
+        if (next.done) {
+          if (client.streaming === generator) client.streaming = null;
+          continue;
+        }
+        const ok = client.out.write(next.value);
+        if (this.clients.get(client.key) !== client || client.res.destroyed) return;
+        if (!ok) {
+          client.blocked = true;
+          return;
+        }
+      }
+    } catch {
+      this.disconnect(client.key, client);
+    } finally {
+      client.pumping = false;
+    }
   }
 
   // Only the chats that changed since this browser's last state, and everything every FULL_STATE_MS (stateStream).
-  // While the browser is behind, only the newest state waits, trimmed when it is written: trimming records what was sent,
-  // so a state replaced before sending would leave the browser holding chats it never got.
+  // While the browser is behind or mid-stream, only the newest state waits, trimmed when it is written: trimming records
+  // what was sent, so a state replaced before sending would leave the browser holding chats it never got.
   sendState(client, value) {
-    if (client.blocked) {
-      client.pendingState = value;
-      return;
-    }
-
-    this.write(client, this.event('state', client.stream.push(value)));
+    if (client.res.destroyed || this.clients.get(client.key) !== client) return;
+    if (Date.now() >= client.expires) { this.disconnect(client.key, client); return; }
+    client.pendingState = value;
+    if (!client.blocked && !client.streaming) this.pump(client);
   }
 
   // A full state outgrows any single event as history builds up: over MAX_EVENT on the user's bots by 2026-11-19, so the
@@ -407,33 +642,27 @@ class RemoteRunner {
   // (ui/remote-api.js). Every message stays under the page's buffer cap, whatever the history size. JSON text has no raw
   // newlines, and a cut never splits a surrogate pair.
   event(type, value) {
-    const text = JSON.stringify(value);
-    let data = '', at = 0;
-    while (text.length - at > EVENT_PART) {
-      let end = at + EVENT_PART;
-      const code = text.charCodeAt(end - 1);
-      if (code >= 0xd800 && code <= 0xdbff) end--;
-      data += `event: part\ndata: ${text.slice(at, end)}\n\n`;
-      at = end;
-    }
-    return data + `event: ${type}\ndata: ${text.slice(at)}\n\n`;
+    let data = '';
+    for (const chunk of sseEventChunks(type, value)) data += chunk;
+    return data;
   }
 
-  write(client, data, replaceable = null) {
-    if (client.res.destroyed) return;
+  sendEvent(client, type, value, replaceable = false) {
+    if (client.res.destroyed || this.clients.get(client.key) !== client) return;
     if (Date.now() >= client.expires) { this.disconnect(client.key, client); return; }
-    if (client.blocked) {
-      if (replaceable) { client.latest.set(replaceable, data); return; }
+    if (client.blocked || client.streaming) {
+      if (replaceable) { client.latest.set(type, value); return; }
       throw failure(503, 'The browser connection is busy. Retry after it reconnects.');
     }
-    client.blocked = !client.out.write(data);
+    client.streaming = sseEventChunks(type, value);
+    this.pump(client);
   }
 
   broadcast(type, value) {
     if (!['state', 'update'].includes(type)) throw new Error('Only runner state and update snapshots may be broadcast.');
     if (!this.clients.size) return;
     if (type === 'state') {
-      for (const [key, client] of this.clients) {
+      for (const [key, client] of [...this.clients]) {
         try {
           this.sendState(client, value);
         } catch {
@@ -443,10 +672,7 @@ class RemoteRunner {
       return;
     }
 
-    let event;
-    try { event = this.event(type, value); }
-    catch { for (const [key, client] of this.clients) this.disconnect(key, client); return; }
-    for (const client of this.clients.values()) this.write(client, event, type);
+    for (const client of [...this.clients.values()]) this.sendEvent(client, type, value, true);
   }
 
   ask(client, options) {
@@ -457,7 +683,7 @@ class RemoteRunner {
       const timer = setTimeout(() => this.settle(id, false), 120000);
       timer.unref();
       this.pending.set(id, { client, timer, resolve });
-      try { this.write(stream, this.event('confirmation', { ...options, id })); }
+      try { this.sendEvent(stream, 'confirmation', { ...options, id }); }
       catch { this.settle(id, false); }
     });
   }
@@ -477,8 +703,21 @@ class RemoteRunner {
 
   disconnect(key, client) {
     if (this.clients.get(key) !== client) return;
-    // Ending the gzip stream flushes it and ends the response through the pipe.
-    this.clients.delete(key); clearInterval(client.timer); client.out.end();
+    const active = !!(client.blocked || client.streaming);
+    const streaming = client.streaming;
+    client.streaming = null;
+    client.pendingState = null;
+    client.latest.clear();
+    this.clients.delete(key);
+    clearInterval(client.timer);
+    try { streaming?.return?.(); } catch {}
+    if (client.out !== client.res && (active || client.res.destroyed)) {
+      client.out.destroy();
+      if (!client.res.destroyed) client.res.destroy();
+    } else {
+      // Ending the gzip stream flushes it and ends the response through the pipe.
+      client.out.end();
+    }
     for (const [id, pending] of this.pending) if (pending.client === key) this.settle(id, false);
   }
 

@@ -46,11 +46,9 @@ function containRunner(scope) {
         throw error;
       });
       return installerPromise;
-    }, relaunch(file, args, cwd) {
+    }, relaunch(file, args, cwd, stderrLog = null) {
       // /restart: the monitor starts the runner again once it has gone; a process started from here would die with the job.
-      if (typeof file !== 'string' || !Array.isArray(args) || args.some(value => typeof value !== 'string' || value.includes('"')))
-        return Promise.reject(new Error('Invalid restart request.'));
-      return handoff(monitor, { type: 'restart', file, args, cwd }, 'restart-accepted', 'Restart');
+      return handoffRestart(monitor, file, args, cwd, stderrLog);
     } };
   });
   return pending;
@@ -132,6 +130,14 @@ function waitForContainment(monitor, timeoutMs = 10000) {
   });
 }
 
+function handoffRestart(monitor, file, args, cwd, stderrLog = null, timeoutMs = 10000) {
+  if (typeof file !== 'string' || !Array.isArray(args) || args.some(value => typeof value !== 'string' || value.includes('"')))
+    return Promise.reject(new Error('Invalid restart request.'));
+  if (stderrLog != null && (typeof stderrLog !== 'string' || !path.isAbsolute(stderrLog) || /["\r\n]/.test(stderrLog)))
+    return Promise.reject(new Error('Invalid restart request.'));
+  return handoff(monitor, { type: 'restart', file, args, cwd, ...(stderrLog ? { stderrLog } : {}) }, 'restart-accepted', 'Restart', timeoutMs);
+}
+
 function handoffInstaller(monitor, file, timeoutMs = 10000) {
   if (typeof file !== 'string' || !path.isAbsolute(file) || !/^Phasma-Harness-Setup-.+\.exe$/i.test(path.basename(file))) return Promise.reject(new Error('Invalid installer path.'));
   return handoff(monitor, { type: 'installer', file, args: INSTALL_ARGS }, 'installer-accepted', 'Installer', timeoutMs);
@@ -164,4 +170,4 @@ function handoff(monitor, request, accepted, what, timeoutMs = 10000) {
   });
 }
 
-module.exports = { containRunner, waitForContainment, handoffInstaller, scopeJobName };
+module.exports = { containRunner, waitForContainment, handoffInstaller, handoffRestart, scopeJobName };

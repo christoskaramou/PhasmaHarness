@@ -5,7 +5,7 @@ const { NATIVE_CLI_INFO } = require('./providers/native-cli.cjs');
 
 function yesNo(value) { return value ? 'yes' : 'no'; }
 
-function buildDiagnostics({ controller, app = {}, cli = {}, logLines = [] }) {
+function buildDiagnostics({ controller, app = {}, cli = {}, logLines = [], stderrLines = [] }) {
   const s = controller.data.settings;
   const catalog = controller.catalog();
   const enabled = provider => catalog.filter(p => (p.provider || 'codex') === provider && p.enabled !== false).length;
@@ -28,6 +28,7 @@ function buildDiagnostics({ controller, app = {}, cli = {}, logLines = [] }) {
     '',
     `Recent log (${logLines.length} lines):`,
     ...logLines,
+    ...(stderrLines.length ? ['', `Recent stderr (${stderrLines.length} lines):`, ...stderrLines] : []),
   ];
   return redact(lines.join('\n'));
 }

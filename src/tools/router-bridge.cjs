@@ -9,7 +9,7 @@ const { TOOLS: CONNECTOR_TOOLS, INSTRUCTIONS: CONNECTOR_INSTRUCTIONS } = require
 const { TOOL: DESKTOP_TOOL, INSTRUCTIONS: DESKTOP_INSTRUCTIONS } = require('./desktop-launcher.cjs');
 
 const SERVER_NAME = 'phasma_harness';
-const SHARED_TOOLS = [...AGENT_TOOLS, ...CONNECTOR_TOOLS, HELPER_TOOLS.find(tool => tool.name === 'router_read_output')];
+const SHARED_TOOLS = [...AGENT_TOOLS, ...CONNECTOR_TOOLS, HELPER_TOOLS.find(tool => tool.name === 'router_read_output'), DESKTOP_TOOL];
 const MCP_TOOLS = [CONTEXT_TOOL, ...HELPER_TOOLS, ...AGENT_TOOLS, ...CONNECTOR_TOOLS, DESKTOP_TOOL].map(({ type, ...tool }) => tool);
 const CLI_HELPER_INSTRUCTIONS =
   ' For project investigation, use project_context from the bundled phasma_harness MCP server when useful. It is a partial search: read project instructions normally, verify important claims in live source, and search further for missing or conflicting evidence. Do not repeat identical searches unless files or the question changed.' +
@@ -134,6 +134,7 @@ class RouterBridge {
 module.exports = {
   RouterBridge,
   SERVER_NAME,
+  SHARED_TOOLS,
   MCP_TOOLS,
   CLI_HELPER_INSTRUCTIONS,
   mcpConfig,

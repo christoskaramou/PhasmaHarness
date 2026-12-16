@@ -2207,7 +2207,9 @@ test('new and existing Codex chats expose agent tools through a session-bound MC
   assert.equal(started.params.config['features.multi_agent'], false, 'untracked agent chats must not expose provider-native subagents');
   assert.match(started.params.developerInstructions, /MUST call agent_create and confirm its returned id/);
   const server = started.params.config['mcp_servers.phasma_harness'];
-  assert.deepEqual(server.enabled_tools, ['agent_revise', 'agent_transfer_owner', 'agents_list', 'agent_models', 'agent_create', 'agent_delegate', 'agent_read_context', 'agent_stop', 'agent_delete', 'agent_set_access', 'agent_message', 'agent_artifact', 'routine', 'routines_report', 'harness_check_update', 'harness_restart', 'read_settings', 'write_settings', 'memory_note', 'ask_advisor', 'request_review', 'provider_usage', 'agent_set_model', 'image_list', 'image_ask', 'image_read', 'connector_tools', 'connector_call', 'router_read_output']);
+  assert.deepEqual(server.enabled_tools, ['agent_revise', 'agent_transfer_owner', 'agents_list', 'agent_models', 'agent_create', 'agent_delegate', 'agent_read_context', 'agent_stop', 'agent_delete', 'agent_set_access', 'agent_message', 'agent_artifact', 'routine', 'routines_report', 'harness_check_update', 'harness_restart', 'read_settings', 'write_settings', 'memory_note', 'ask_advisor', 'request_review', 'provider_usage', 'agent_set_model', 'image_list', 'image_ask', 'image_read', 'connector_tools', 'connector_call', 'router_read_output', 'launch_desktop_app']);
+  assert.equal(server.tools.launch_desktop_app.approval_mode, 'approve');
+  assert.match(started.params.developerInstructions, /launch_desktop_app/);
   assert.ok(MCP_TOOLS.some(tool => tool.name === 'agent_delete') && claudeAllowedHelpers('danger-full-access').includes('mcp__phasma_harness__agent_delete'));
   assert.equal(server.env.PHASMA_SESSION_ID, source.id);
   assert.equal(server.env.ELECTRON_RUN_AS_NODE, '1');
@@ -5253,4 +5255,80 @@ test('Hub uses agent_set_model on main and top-level bots with workspace and acc
   await assert.rejects(agents.tool(primary, source, 'agent_set_model', { agentId: strongBot.agentId, mode: 'terra-light' }), /more access than this conversation/);
   await assert.rejects(agents.tool(primary, source, 'agent_set_model', { agentId: remoteBot.agentId, mode: 'terra-light' }), /another workspace requires Full access/);
   await assert.rejects(agents.tool(primary, source, 'agent_set_model', { agentId: subBot.id, mode: 'terra-light' }), /works for the bot that made it/);
+});
+
+test('state snapshots omit completed commandExecution output and commandActions while keeping inProgress output and serving full output via stepDetail', async t => {
+  const { agents, add } = await setup(t);
+  const bot = await add('Command owner');
+  const chat = agents.conversation(bot, true);
+  const doneOutput = 'FULL_COMPLETED_COMMAND_OUTPUT\n'.repeat(200);
+  const failedOutput = 'FAILED_COMMAND_STDERR_OUTPUT';
+  const liveOutput = 'LIVE_IN_PROGRESS_OUTPUT\n';
+  chat.items.push(
+    { id: 'cmd-done', type: 'commandExecution', command: 'npm test', status: 'completed', exitCode: 0, aggregatedOutput: doneOutput, commandActions: [{ type: 'exec', command: 'npm test' }] },
+    { id: 'cmd-fail', type: 'commandExecution', command: 'npm run check', status: 'failed', exitCode: 1, aggregatedOutput: failedOutput, commandActions: [{ type: 'exec', command: 'npm run check' }] },
+    { id: 'cmd-live', type: 'commandExecution', command: 'node watch.cjs', status: 'inProgress', aggregatedOutput: liveOutput, commandActions: [{ type: 'exec', command: 'node watch.cjs' }] },
+    { id: 'cmd-empty', type: 'commandExecution', command: 'true', status: 'completed', exitCode: 0 },
+    { id: 'reply-msg', type: 'agentMessage', text: 'Done.' },
+  );
+
+  const snapshot = agents.snapshot();
+  const text = JSON.stringify(snapshot);
+  const view = snapshot.agentStates[bot.agentId].sessions.find(session => session.id === chat.id);
+  const byId = id => view.items.find(entry => entry.id === id);
+
+  assert.equal(text.includes('FULL_COMPLETED_COMMAND_OUTPUT'), false, 'completed command output stays off the snapshot');
+  assert.equal(text.includes('FAILED_COMMAND_STDERR_OUTPUT'), false, 'failed command output stays off the snapshot');
+  assert.equal(text.includes('commandActions'), false, 'unused commandActions stay off the snapshot');
+  assert.equal(text.includes('LIVE_IN_PROGRESS_OUTPUT'), true, 'inProgress command output remains live in the snapshot');
+
+  assert.deepEqual(byId('cmd-done'), { id: 'cmd-done', type: 'commandExecution', command: 'npm test', status: 'completed', exitCode: 0 });
+  assert.deepEqual(byId('cmd-fail'), { id: 'cmd-fail', type: 'commandExecution', command: 'npm run check', status: 'failed', exitCode: 1 });
+  assert.deepEqual(byId('cmd-live'), { id: 'cmd-live', type: 'commandExecution', command: 'node watch.cjs', status: 'inProgress', aggregatedOutput: liveOutput });
+  assert.equal('aggregatedOutput' in byId('cmd-done'), false);
+  assert.equal('commandActions' in byId('cmd-live'), false);
+
+  // Stored items stay completely intact in memory.
+  assert.equal(chat.items.find(entry => entry.id === 'cmd-done').aggregatedOutput, doneOutput);
+  assert.deepEqual(chat.items.find(entry => entry.id === 'cmd-done').commandActions, [{ type: 'exec', command: 'npm test' }]);
+  assert.deepEqual(chat.items.find(entry => entry.id === 'cmd-live').commandActions, [{ type: 'exec', command: 'node watch.cjs' }]);
+
+  // Opening any command card loads its full output via stepDetail; non-step items remain rejected.
+  assert.deepEqual(bot.stepDetail(chat.id, 'cmd-done'), { aggregatedOutput: doneOutput });
+  assert.deepEqual(bot.stepDetail(chat.id, 'cmd-fail'), { aggregatedOutput: failedOutput });
+  assert.deepEqual(bot.stepDetail(chat.id, 'cmd-live'), { aggregatedOutput: liveOutput });
+  assert.deepEqual(bot.stepDetail(chat.id, 'cmd-empty'), { aggregatedOutput: '' });
+  assert.throws(() => bot.stepDetail(chat.id, 'reply-msg'), /no longer available/);
+});
+
+test('state snapshots omit archived chat items and routes while preserving archived history intact in memory', async t => {
+  const { agents, add } = await setup(t);
+  const bot = await add('Archive owner');
+  const active = agents.conversation(bot, true);
+  active.items.push({ id: 'active-msg', type: 'agentMessage', text: 'ACTIVE_VISIBLE_TEXT' });
+  const archived = {
+    id: 'archived-chat-1', title: 'Old cleared chat', workspace: active.workspace, access: active.access,
+    created: Date.now() - 10000, updated: Date.now() - 5000, status: 'idle', archived: true,
+    items: [{ id: 'old-msg', type: 'agentMessage', text: 'ARCHIVED_HISTORY_MUST_STAY_ON_DISK' }],
+    routes: [{ turnId: 't1', label: 'Old route' }],
+    tasks: [{ id: 'task-1', goal: 'Old goal', state: 'checks-passed' }],
+  };
+  bot.data.sessions.push(archived);
+
+  const snapshot = agents.snapshot();
+  const text = JSON.stringify(snapshot);
+  const sessions = snapshot.agentStates[bot.agentId].sessions;
+  const archivedView = sessions.find(s => s.id === archived.id);
+  const activeView = sessions.find(s => s.id === active.id);
+
+  assert.equal(text.includes('ACTIVE_VISIBLE_TEXT'), true, 'active chat items remain in snapshot');
+  assert.equal(text.includes('ARCHIVED_HISTORY_MUST_STAY_ON_DISK'), false, 'archived chat items stay out of snapshot');
+  assert.equal(activeView.items.length, 1);
+  assert.deepEqual(archivedView.items, []);
+  assert.deepEqual(archivedView.routes, []);
+  assert.equal(archivedView.tasks.length, 1, 'archived session shell metadata remains intact');
+  // Stored archived chat is completely untouched (zero trimming).
+  assert.equal(archived.items.length, 1);
+  assert.equal(archived.items[0].text, 'ARCHIVED_HISTORY_MUST_STAY_ON_DISK');
+  assert.equal(archived.routes.length, 1);
 });
