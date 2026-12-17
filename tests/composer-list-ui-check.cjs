@@ -25,14 +25,31 @@ module.exports = async (window, sent) => {
     const indentPrevented = press(' ');
     const afterIndent = { value: prompt.value, caret: prompt.selectionStart };
 
-    // 2. Shift+Enter continues to "  2. " and expands the composer
+    // 2. Shift+Enter continues to "  2. " and expands the composer while keeping visual indent right of "+"
+    const textOriginDelta = () => {
+      const promptLeft = prompt.getBoundingClientRect().left + (parseFloat(getComputedStyle(prompt).paddingLeft) || 0);
+      const attachIconLeft = document.querySelector('#attach-files svg').getBoundingClientRect().left;
+      return promptLeft - attachIconLeft;
+    };
     set(prompt.value + 'first');
     const nextPrevented = press('Enter', true);
     const afterNext = {
       value: prompt.value,
       caret: prompt.selectionStart,
-      expanded: document.querySelector('#composer').classList.contains('composer-expanded')
+      expanded: document.querySelector('#composer').classList.contains('composer-expanded'),
+      originDelta: textOriginDelta()
     };
+
+    // 2b. Exceeding the inline line width on a numbered item expands while keeping leading indent and alignment
+    set('1.');
+    press(' ');
+    set(prompt.value + 'W'.repeat(120));
+    const afterWidthExpand = {
+      startsIndented: prompt.value.startsWith('  1. '),
+      expanded: document.querySelector('#composer').classList.contains('composer-expanded'),
+      originDelta: textOriginDelta()
+    };
+    set(afterNext.value);
 
     // 3. Continue again to "  3. ", then Shift+Enter on empty "  3. " removes it
     set(prompt.value + 'second');
@@ -78,7 +95,7 @@ module.exports = async (window, sent) => {
     set(saved.value);
     return {
       indentPrevented, afterIndent,
-      nextPrevented, afterNext,
+      nextPrevented, afterNext, afterWidthExpand,
       afterThird, clearPrevented, afterClear, afterUndo,
       secondLineStart, secondLineNext, rollover, unicodeSepPrevented, unicodeSepNext,
       alreadyIndentedPrevented, decimalPrevented, beforePrefixPrevented, leadingNewlinePrevented, readOnlyPrevented
@@ -88,7 +105,13 @@ module.exports = async (window, sent) => {
   assert.equal(result.indentPrevented, true);
   assert.deepEqual(result.afterIndent, { value: '  1. ', caret: 5 });
   assert.equal(result.nextPrevented, true);
-  assert.deepEqual(result.afterNext, { value: '  1. first\n  2. ', caret: 16, expanded: true });
+  assert.equal(result.afterNext.value, '  1. first\n  2. ');
+  assert.equal(result.afterNext.caret, 16);
+  assert.equal(result.afterNext.expanded, true);
+  assert.ok(Math.abs(result.afterNext.originDelta) <= 2, 'expanded Shift+Enter text origin aligns with + icon: ' + result.afterNext.originDelta);
+  assert.equal(result.afterWidthExpand.startsIndented, true);
+  assert.equal(result.afterWidthExpand.expanded, true);
+  assert.ok(Math.abs(result.afterWidthExpand.originDelta) <= 2, 'expanded width-wrap text origin aligns with + icon: ' + result.afterWidthExpand.originDelta);
   assert.equal(result.afterThird, '  1. first\n  2. second\n  3. ');
   assert.equal(result.clearPrevented, true);
   assert.deepEqual(result.afterClear, { value: '  1. first\n  2. second\n', caret: 23 });

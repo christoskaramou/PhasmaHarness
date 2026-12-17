@@ -4379,6 +4379,7 @@ main > header {
 .composer-expanded .composer-bottom > textarea {
   grid-row: 1;
   grid-column: 1 / -1;
+  padding: 0 calc((var(--composer-control-size) - 14px) / 2);
 }
 
 #attach-files svg {
@@ -4559,7 +4560,7 @@ main > header {
 
 @media (max-width:720px) {
   .composer-bottom { display:flex; flex-wrap:wrap; }
-  .composer-bottom > textarea { flex:1 0 100%; width:100%; order:-1; }
+  .composer-bottom > textarea { flex:1 0 100%; width:100%; order:-1; padding: 0 calc((var(--composer-control-size) - 14px) / 2); }
   .composer-controls { flex:1; min-width:0; }
 }
 

@@ -348,12 +348,16 @@ function resizeComposer(force = false) {
   const prompt = $('#prompt');
   const value = prompt.value;
   if (!force && !composerLayoutDirty && composerLastEpoch === layoutMeasureEpoch && composerLastPrompt === value) return;
+  const composer = $('#composer');
   if (force || composerLayoutDirty || composerLastEpoch !== layoutMeasureEpoch || composerLastInlineWidth === null) {
     const row = $('.composer-bottom');
     const style = getComputedStyle(prompt);
     const inlineWidth = parseFloat(getComputedStyle(row).gridTemplateColumns.split(' ')[1]);
+    // Measure inline padding only while collapsed; expanded mode adds horizontal padding to align with the toolbar.
+    if (composerLastInlineWidth === null || !composer.classList.contains('composer-expanded')) {
+      composerLastPadding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
+    }
     composerLastInlineWidth = inlineWidth;
-    composerLastPadding = (parseFloat(style.paddingLeft) || 0) + (parseFloat(style.paddingRight) || 0);
     composerLastFont = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
     composerLastLetterSpacing = style.letterSpacing;
     composerLastEpoch = layoutMeasureEpoch;
@@ -363,7 +367,6 @@ function resizeComposer(force = false) {
   measure.font = composerLastFont;
   measure.letterSpacing = composerLastLetterSpacing;
   const expanded = value.includes('\n') || measure.measureText(value).width > composerLastInlineWidth - composerLastPadding;
-  const composer = $('#composer');
   if (composer.classList.contains('composer-expanded') !== expanded) {
     composer.classList.toggle('composer-expanded', expanded);
   }
