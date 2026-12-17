@@ -2,7 +2,7 @@
   if (window.router) return;
   const client = crypto.randomUUID();
   const listeners = new Map();
-  let stream, connecting, ready, stopped = false, token = null;
+  let stream, connecting, ready, stopped = false, token = null, hasState = false;
   // The session ticket stays on this device until Disconnect (or the runner refuses it), so an installed app opens
   // signed in. A ticket a tab kept before this was per device moves over.
   const remember = value => {
@@ -74,12 +74,13 @@
       const reader = response.body.getReader(), decoder = new TextDecoder();
       // parts: a long state arrives as `part` events joined before the event that closes it (RemoteRunner.event).
       // from: where the search for the next event end resumes, so a long event is not rescanned on every chunk.
-      let buffer = '', from = 0, parts = [], pendingChars = 0, loadingNotice = false;
+      let buffer = '', from = 0, parts = [], pendingChars = 0, loadingMB = 0;
       const showLargeLoad = () => {
-        const total = pendingChars + buffer.length;
-        if (total < 2 * 1024 * 1024) return;
-        loadingNotice = true;
-        status(`Large history (${(total / (1024 * 1024)).toFixed(1)} MB) — loading…`);
+        if (hasState) return;
+        const mb = Math.floor((pendingChars + buffer.length) / (1024 * 1024));
+        if (mb < 2 || mb === loadingMB) return;
+        loadingMB = mb;
+        status(`Loading large history (${mb} MB)…`);
       };
       for (;;) {
         const next = await reader.read();
@@ -97,15 +98,18 @@
           const type = /^event: (.+)$/m.exec(event)?.[1];
           const data = event.split('\n').find(line => line.startsWith('data: '))?.slice(6);
           if (!data) continue;
-          if (type === 'part') { parts.push(data); pendingChars += data.length; showLargeLoad(); continue; }
+          if (type === 'part') { parts.push(data); pendingChars += data.length; continue; }
           const value = JSON.parse(parts.join('') + data);
           parts = []; pendingChars = 0;
-          if (loadingNotice) { loadingNotice = false; status(''); }
+          if (type === 'state') {
+            hasState = true;
+            if (loadingMB) { loadingMB = 0; status(''); }
+          }
           for (const callback of listeners.get(type) || []) {
             try { callback(value); } catch (error) { console.error(error); }
           }
         }
-        if (parts.length || buffer.length >= 2 * 1024 * 1024) showLargeLoad();
+        if (!hasState && (parts.length || buffer.length >= 2 * 1024 * 1024)) showLargeLoad();
         from = Math.max(0, buffer.length - 1);
       }
     } catch { /* Reconnect snapshots replace missing intermediate updates. */ }

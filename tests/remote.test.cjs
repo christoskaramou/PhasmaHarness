@@ -796,32 +796,41 @@ test('streaming JSON serializer matches JSON.stringify semantics without stringi
   assert.throws(() => remote.event('state', circular), TypeError);
 });
 
-test('the browser view shows a large-history loading notice during multi-MB part streams and clears it on state', async () => {
+test('the browser view shows a steady large-history notice only during initial load and never blinks on later updates', async () => {
   const bigPart = '{"text":"' + 'a'.repeat(2 * 1024 * 1024);
   const endPart = '"}';
   const enc = new TextEncoder();
   const firstChunk = enc.encode(`event: part\ndata: ${bigPart}\n\n`);
   const secondChunk = enc.encode(`event: state\ndata: ${endPart}\n\n`);
-  let releaseSecond;
+  const laterPart = enc.encode(`event: part\ndata: ${bigPart}\n\n`);
+  const laterState = enc.encode(`event: state\ndata: ${endPart}\n\n`);
+  let releaseSecond, releaseLaterState;
   const secondReady = new Promise(resolve => { releaseSecond = resolve; });
+  const laterStateReady = new Promise(resolve => { releaseLaterState = resolve; });
   let step = 0;
   const view = browserView([
     () => ({ ok: true, status: 200, json: async () => ({}) }),
     () => ({ ok: true, status: 200, body: { getReader: () => ({ read: async () => {
       if (step === 0) { step++; return { done: false, value: firstChunk }; }
       if (step === 1) { step++; await secondReady; return { done: false, value: secondChunk }; }
+      if (step === 2) { step++; return { done: false, value: laterPart }; }
+      if (step === 3) { step++; await laterStateReady; return { done: false, value: laterState }; }
       return new Promise(() => {});
     } }) } }),
   ]);
   const states = [];
   view.window.router.onState(state => states.push(state));
   await view.settle();
-  assert.equal(view.notice.hidden, false, 'notice is visible while streaming > 2 MB');
-  assert.match(view.notice.textContent, /Large history \(\d+\.\d MB\) — loading…/);
+  assert.equal(view.notice.hidden, false, 'notice is visible during initial >= 2 MB load');
+  assert.equal(view.notice.textContent, 'Loading large history (2 MB)…');
   releaseSecond();
   await view.settle();
-  assert.equal(view.notice.hidden, true, 'notice clears once state finishes');
+  assert.equal(view.notice.hidden, true, 'notice clears once initial state finishes and stays hidden during subsequent large updates');
   assert.equal(view.notice.textContent, '');
   assert.equal(states.length, 1);
   assert.equal(states[0].text.length, 2 * 1024 * 1024);
+  releaseLaterState();
+  await view.settle();
+  assert.equal(view.notice.hidden, true, 'notice never reappears after initial load');
+  assert.equal(states.length, 2);
 });
