@@ -188,9 +188,19 @@ var HarnessAgentState = (() => {
           const mark = `${chat.items?.length ?? 0}:${chat.status}:${Math.max(shared, own)}`;
           const before = previous?.get(chat.id);
           if (!all && before?.mark === mark && !before.replyTouched) { records.set(chat.id, before); continue; }
-          // A full state (the first, a reload, the 10-minute repair) records nothing more, so it never encodes every chat.
+          // A full state (the first, a reload, the 10-minute repair) leaves idle chats at { mark } so it never encodes
+          // every chat, while preserving the delta baseline for previously active chats (and clearing replyTouched).
           const confined = !exact && before?.shared === shared && before.own !== own && before.status === chat.status;
-          const sentChat = full || !previous ? { chat, record: { mark } } : chatDelta(chat, before, { mark, shared, own, status: chat.status }, confined);
+          const sentChat = full || !previous
+            ? {
+                chat,
+                record: full && before?.texts
+                  ? (before.mark === mark && !before.replyTouched
+                    ? before
+                    : chatDelta(chat, before, { mark, shared, own, status: chat.status }, confined).record)
+                  : { mark },
+              }
+            : chatDelta(chat, before, { mark, shared, own, status: chat.status }, confined);
           changed.push(sentChat.chat);
           records.set(chat.id, sentChat.record);
         }

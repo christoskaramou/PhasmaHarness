@@ -967,3 +967,83 @@ test('review regressions: immutable chatItemStats prefix, scrolled-up window anc
   assert.equal(vm.runInContext('chatAlertsById.has("temp-chat-1")', h.ctx), false, 'deleted session pruned from chatAlertsById');
   assert.equal(vm.runInContext('chatStatsById.has("temp-chat-1")', h.ctx), false, 'deleted session pruned from chatStatsById');
 });
+
+test('chatAlertEntries and chatItemStats fast-path empty/archived chats, clear stale caches, and resume scanning on new items', () => {
+  const h = createHarness();
+
+  // 1) Empty / archived sessions (with fresh [] each snapshot) share immutable empty results and do not populate ID caches.
+  const empty1 = { id: 'arch-empty', title: 'Archived', created: 123, items: [] };
+  const empty2 = { id: 'arch-empty', title: 'Archived', created: 123, items: [] };
+  const a1 = h.ctx.chatAlertEntries(empty1);
+  const a2 = h.ctx.chatAlertEntries(empty2);
+  assert.equal(a1.entries, a2.entries, 'empty chats share frozen entries array');
+  assert.equal(Object.isFrozen(a1.entries), true);
+  assert.equal(a1.entries.length, 0);
+  assert.equal(a1.at, 123);
+  assert.equal(vm.runInContext('chatAlertsById.has("arch-empty")', h.ctx), false, 'empty chat does not churn chatAlertsById');
+
+  const s1 = h.ctx.chatItemStats(empty1);
+  const s2 = h.ctx.chatItemStats(empty2);
+  const sNull = h.ctx.chatItemStats(null);
+  assert.equal(s1, s2, 'empty chats share EMPTY_CHAT_STATS');
+  assert.equal(s1, sNull, 'null chat also returns EMPTY_CHAT_STATS');
+  assert.equal(Object.isFrozen(s1), true);
+  assert.equal(Object.isFrozen(s1.pendingReplies), true);
+  assert.equal(s1.hasPendingReply, false);
+  assert.equal(s1.lastUserAt, 0);
+  assert.equal(s1.latestReply, undefined);
+  assert.equal(s1.comparisonBatches.size, 0);
+  assert.equal(vm.runInContext('chatStatsById.has("arch-empty")', h.ctx), false, 'empty chat does not churn chatStatsById');
+
+  // 2) Transition non-empty -> empty evicts stale cache entries cleanly.
+  const active = {
+    id: 'chat-clear-resume',
+    title: 'Active',
+    created: 50,
+    items: [
+      { id: 'u1', type: 'userMessage', createdAt: 200, content: [{ type: 'text', text: 'hello' }] },
+      { id: 'c1', type: 'commandExecution', command: 'npm test', exitCode: 1, createdAt: 250 },
+      { id: 'a1', type: 'agentMessage', text: 'first reply', createdAt: 300, pendingReply: { id: 'p1', agentReply: true }, comparisonId: 'cmp1', hubBatch: { id: 'b1' } },
+    ],
+  };
+  const activeAlerts = h.ctx.chatAlertEntries(active);
+  const activeStats = h.ctx.chatItemStats(active);
+  assert.equal(activeAlerts.entries.length, 1);
+  assert.equal(activeAlerts.entries[0].key, 'c1');
+  assert.equal(activeStats.hasPendingReply, true);
+  assert.equal(activeStats.lastUserAt, 200);
+  assert.equal(activeStats.latestReply.id, 'a1');
+  assert.equal(activeStats.comparisonBatches.has('b1'), true);
+  assert.equal(vm.runInContext('chatAlertsById.has("chat-clear-resume")', h.ctx), true);
+  assert.equal(vm.runInContext('chatStatsById.has("chat-clear-resume")', h.ctx), true);
+
+  const cleared = { ...active, items: [] };
+  const clearedAlerts = h.ctx.chatAlertEntries(cleared);
+  const clearedStats = h.ctx.chatItemStats(cleared);
+  assert.equal(clearedAlerts.entries.length, 0);
+  assert.equal(clearedAlerts.at, 50);
+  assert.equal(clearedStats, s1);
+  assert.equal(vm.runInContext('chatAlertsById.has("chat-clear-resume")', h.ctx), false, 'stale alert cache cleared on non-empty -> empty');
+  assert.equal(vm.runInContext('chatStatsById.has("chat-clear-resume")', h.ctx), false, 'stale stats cache cleared on non-empty -> empty');
+
+  // 3) Adding items back resumes normal scanning cleanly without stale remnants.
+  const resumed = {
+    ...active,
+    items: [
+      { id: 'u2', type: 'userMessage', createdAt: 900, content: [{ type: 'text', text: 'again' }] },
+      { id: 'a2', type: 'agentMessage', text: 'fresh reply', createdAt: 950 },
+      { id: 'n2', type: 'notice', text: 'Resumed notice', createdAt: 960 },
+    ],
+  };
+  const resumedAlerts = h.ctx.chatAlertEntries(resumed);
+  const resumedStats = h.ctx.chatItemStats(resumed);
+  assert.equal(resumedAlerts.entries.length, 1);
+  assert.equal(resumedAlerts.entries[0].key, 'n2');
+  assert.equal(resumedAlerts.at, 960);
+  assert.equal(resumedStats.hasPendingReply, false);
+  assert.equal(resumedStats.lastUserAt, 900);
+  assert.equal(resumedStats.latestReply.id, 'a2');
+  assert.equal(resumedStats.comparisonBatches.size, 0);
+  assert.equal(vm.runInContext('chatAlertsById.has("chat-clear-resume")', h.ctx), true);
+  assert.equal(vm.runInContext('chatStatsById.has("chat-clear-resume")', h.ctx), true);
+});

@@ -408,3 +408,107 @@ test('Controller.close skips sync checkpoint when clean and Controller.shutdown 
   assert.equal(fs.statSync(file + '.journal').size, 0);
   assert.equal(readSessionData(file).sessions[0].items[0].text, 'unsaved shutdown work');
 });
+
+test('large and archived items store compact digest tokens, reuse pack refs with zero JSON.stringify on reload, and detect in-place edits', t => {
+  const { file, store, data } = fixture(t);
+  const activeCall = { id: 'tc1', type: 'mcpToolCall', status: 'completed', result: [{ type: 'text', text: 'A'.repeat(20000) }] };
+  const activeMsg = { id: 'am1', type: 'agentMessage', text: 'B'.repeat(20000) };
+  const activeSmall = { id: 'as1', type: 'agentMessage', text: 'small active' };
+  const archivedSmall = { id: 'rs1', type: 'agentMessage', text: 'small archived '.repeat(50) };
+  const archivedBig = { id: 'rc1', type: 'mcpToolCall', status: 'completed', result: [{ type: 'text', text: 'C'.repeat(20000) }] };
+  data.sessions[0].items.push(activeSmall, activeCall, activeMsg);
+  data.sessions.push({ id: 'arch', archived: true, items: [archivedSmall, archivedBig] });
+  store.checkpoint(data);
+
+  const assertDigest = (entry, label) => {
+    assert.equal(typeof entry, 'string', label);
+    assert.ok(entry.startsWith('h:'), `${label} starts with h:`);
+    assert.ok(entry.length < 128, `${label} is compact (< 128 chars), got ${entry.length}`);
+  };
+  for (const map of [store.sessions, store.packed]) {
+    const activeItems = map.get('chat').items;
+    assert.ok(!activeItems[0].startsWith('h:'), 'small active item stays raw JSON');
+    assertDigest(activeItems[1], 'active packed mcpToolCall');
+    assertDigest(activeItems[2], 'active packed agentMessage');
+    const archItems = map.get('arch').items;
+    assertDigest(archItems[0], 'archived small item');
+    assertDigest(archItems[1], 'archived packed mcpToolCall');
+  }
+  store.closeJournal();
+
+  // Reloading from disk must NOT stringify packed items on load, full save, or checkpoint.
+  const stringify = JSON.stringify;
+  let packedStringifies = 0;
+  const mock = t.mock.method(JSON, 'stringify', (value, ...rest) => {
+    if (value && (value.id === 'tc1' || value.id === 'am1' || value.id === 'rc1')) packedStringifies++;
+    return stringify(value, ...rest);
+  });
+  const reloaded = new SessionStore(file);
+  const copy = reloaded.load(null);
+  assert.equal(packedStringifies, 0, 'load() uses packTokens without stringifying packed items');
+  for (const map of [reloaded.sessions, reloaded.packed]) {
+    assertDigest(map.get('chat').items[1], 'reloaded active packed mcpToolCall');
+    assertDigest(map.get('chat').items[2], 'reloaded active packed agentMessage');
+    assertDigest(map.get('arch').items[0], 'reloaded archived small item');
+    assertDigest(map.get('arch').items[1], 'reloaded archived packed mcpToolCall');
+  }
+
+  const packSize = fs.statSync(file + '.pack-1').size;
+  reloaded.fullAt = 0;
+  copy.sessions[0].title = 'Touch metadata';
+  reloaded.save(copy);
+  assert.equal(packedStringifies, 0, 'full save() reuses unchanged packed items without JSON.stringify');
+
+  reloaded.checkpoint(copy);
+  assert.equal(packedStringifies, 0, 'checkpoint() reuses unchanged packed items without JSON.stringify');
+  assert.equal(fs.statSync(file + '.pack-1').size, packSize, 'pack file did not grow for unchanged items');
+  mock.mock.restore();
+  assert.deepEqual(readSessionData(file), copy);
+
+  // In-place mutations on packed active items and archived small/large items must all be detected.
+  copy.sessions[0].items[1].status = 'failed';
+  copy.sessions[0].items[2].text = 'B'.repeat(19000) + '!';
+  copy.sessions[1].items[0].text = 'edited small archived';
+  copy.sessions[1].items[1].status = 'edited';
+  reloaded.fullAt = 0;
+  reloaded.save(copy);
+  assert.deepEqual(readSessionData(file), copy, 'save() detects in-place mutations on packed and archived items');
+
+  // Shrinking a previously packed item below PACK_MIN and unarchiving/re-archiving round-trip cleanly.
+  copy.sessions[0].items[2].text = 'now small';
+  copy.sessions[1].archived = false;
+  reloaded.fullAt = 0;
+  reloaded.save(copy);
+  assert.deepEqual(readSessionData(file), copy, 'shrunk item and unarchived session save cleanly');
+  copy.sessions[1].archived = true;
+  reloaded.checkpoint(copy);
+  assert.deepEqual(readSessionData(file), copy, 're-archived checkpoint round-trips cleanly');
+  reloaded.closeJournal();
+});
+
+test('checkpointAsync and fresh pack compaction preserve byte-accurate round trips with digest tokens', async t => {
+  const { file, store, data } = fixture(t);
+  const big = (id, ch, len = 20000) => ({ id, type: 'mcpToolCall', status: 'completed', result: [{ type: 'text', text: ch.repeat(len) }] });
+  data.sessions[0].items.push({ id: 's1', type: 'agentMessage', text: 'active small' }, big('b1', 'x'));
+  data.sessions.push({ id: 'arch', archived: true, items: [{ id: 'a1', type: 'agentMessage', text: 'arch small' }, big('b2', 'y')] });
+  await store.checkpointAsync(data);
+  assert.deepEqual(readSessionData(file), data, 'initial checkpointAsync with active + archived packed/small items');
+
+  // Force fresh pack compaction (> 32 MB dead space) while keeping archived packed + small items intact.
+  for (let n = 0; n < 12; n++) {
+    data.sessions[0].items[1] = big('b1', String(n % 10), 4_000_000);
+    await store.checkpointAsync(data);
+    if (JSON.parse(fs.readFileSync(file, 'utf8'))._pack === 'sessions.json.pack-2') break;
+  }
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))._pack, 'sessions.json.pack-2', 'compacted to pack-2');
+  assert.deepEqual(readSessionData(file), data, 'compacted pack-2 round-trips byte-accurately');
+
+  // Truncated/short pack triggers fresh rebuild cleanly from digest tokens when appending a new large item.
+  const pack2 = file + '.pack-2';
+  fs.truncateSync(pack2, 10);
+  data.sessions[0].items.push(big('b3', 'z'));
+  await store.checkpointAsync(data);
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8'))._pack, 'sessions.json.pack-3', 'short pack triggers fresh pack-3');
+  assert.deepEqual(readSessionData(file), data, 'rebuilt pack-3 round-trips byte-accurately');
+  store.closeJournal();
+});

@@ -1,3 +1,4 @@
+const { createHash, hash: hashOneShot } = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 
@@ -134,13 +135,28 @@ const packRef = item => object(item) && Object.keys(item).length === 1 && Array.
 /** @param {string} filename */
 const packPrefix = filename => path.basename(filename) + '.pack-';
 
-/** Replaces pack references with their messages. @param {string} filename @param {StoreData} data */
-function unpack(filename, data) {
+// Compact token for large (>= PACK_MIN) and archived items so SessionStore never retains duplicate multi-MB JSON
+// strings. Valid JSON never starts with "h:"; the embedded length lets packItems check PACK_MIN without re-stringifying.
+/** @type {(input: string | Buffer) => string} */
+const sha256 = typeof hashOneShot === 'function'
+  ? input => hashOneShot('sha256', input, 'base64url')
+  : input => createHash('sha256').update(input).digest('base64url');
+/** @param {string} text @param {Buffer} [bytes] */
+const digestOf = (text, bytes) => 'h:' + text.length + ':' + sha256(bytes || text);
+/** @param {unknown} entry */
+const isDigest = entry => typeof entry === 'string' && entry.startsWith('h:');
+/** @param {string} entry */
+const itemLength = entry => isDigest(entry) ? Number(entry.slice(2, entry.indexOf(':', 2))) : entry.length;
+
+/** Replaces pack references with their messages. @param {string} filename @param {StoreData} data @param {boolean} [withTokens] */
+function unpack(filename, data, withTokens = false) {
   const name = data._pack;
   delete data._pack;
   /** @type {Map<object, number[]>} */
   const objects = new Map();
-  if (name === undefined) return { name: null, size: 0, objects };
+  /** @type {Map<object, string>} */
+  const tokens = new Map();
+  if (name === undefined) return { name: null, size: 0, objects, tokens };
   if (typeof name !== 'string' || !name.startsWith(packPrefix(filename)) || !/^\d+$/.test(name.slice(packPrefix(filename).length)))
     throw new Error('Invalid session pack name. Existing files were preserved.');
   const bytes = fs.readFileSync(path.join(path.dirname(filename), name));
@@ -152,23 +168,28 @@ function unpack(filename, data) {
       const [offset, length] = ref;
       if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0 || offset + length > bytes.length)
         throw new Error('Session pack is shorter than its store. Existing files were preserved.');
-      const value = JSON.parse(bytes.toString('utf8', offset, offset + length));
+      const raw = bytes.subarray(offset, offset + length);
+      const text = raw.toString('utf8');
+      const value = JSON.parse(text);
       session.items[index] = value;
-      if (value && typeof value === 'object') objects.set(value, ref);
+      if (value && typeof value === 'object') {
+        objects.set(value, ref);
+        if (withTokens) tokens.set(value, digestOf(text, raw));
+      }
     });
   }
-  return { name, size: bytes.length, objects };
+  return { name, size: bytes.length, objects, tokens };
 }
 
-/** @param {string} filename */
-function recover(filename) {
+/** @param {string} filename @param {boolean} [withTokens] */
+function recover(filename, withTokens = false) {
   /** @type {StoreData} */
   const data = JSON.parse(fs.readFileSync(filename, 'utf8'));
   const checkpointRevision = data._journalRevision ?? 0;
   if (!Number.isSafeInteger(checkpointRevision) || checkpointRevision < 0) throw new Error('Invalid session checkpoint revision.');
   let revision = checkpointRevision;
   delete data._journalRevision;
-  const pack = unpack(filename, data);
+  const pack = unpack(filename, data, withTokens);
   const journal = filename + '.journal';
   const bytes = fs.existsSync(journal) ? fs.readFileSync(journal) : Buffer.alloc(0);
   // A partial final append was never acknowledged. Complete malformed records fail closed.
@@ -192,7 +213,7 @@ function readSessionData(filename) { return recover(filename).data; }
 
 const UNCACHEABLE = Symbol('uncacheable');
 const MAX_SNAPSHOT_NODES = 1024;
-/** @type {WeakMap<object, {snapshot: any, json: string}>} */
+/** @type {WeakMap<object, {snapshot: any, json?: string, token?: string, large?: boolean}>} */
 const itemCache = new WeakMap();
 /** @type {WeakMap<object, {snapshot: any, json: string}>} */
 const valueCache = new WeakMap();
@@ -300,19 +321,53 @@ function difference(before, after) {
 // an older message in place is caught by a full pass at least every FULL_MS.
 const TAIL = 20, FULL_MS = 10000;
 
+/** @param {Record<string, any>} item */
+const snapshotItem = item => item.type === 'mcpToolCall'
+  ? snapshotShallow(item)
+  : snapshotValue(item, { left: MAX_SNAPSHOT_NODES }, new Set());
+
 // Tool calls are 133 MB of the user's largest store's 148 (2026-11-12): encoding them again took 120 ms of every full
 // pass and 270 ms of every checkpoint. A call keeps shallow field-ref caching (arguments/result are replaced whole);
-// all other item objects keep bounded recursive snapshots so in-place edits (text, aggregatedOutput, lines.push,
-// content[0].text, changes.push) are always detected without re-stringifying unchanged items.
-/** @param {any} item */
-function encodeItem(item) {
-  if (!object(item) || typeof item.toJSON === 'function') return JSON.stringify(item) ?? 'null';
+// all other active/large item objects keep bounded recursive snapshots so in-place edits (text, aggregatedOutput,
+// lines.push, content[0].text, changes.push) are always detected without re-stringifying unchanged items. Large
+// (>= PACK_MIN) and archived items return compact SHA-256 digest tokens instead of retaining duplicate JSON strings;
+// small archived items skip itemCache so archived sessions do not retain snapshot trees.
+/** @param {any} item @param {{archive?: boolean, packTokens?: Map<object, string> | null}} [options] */
+function encodeItem(item, { archive = false, packTokens = null } = {}) {
+  if (packTokens?.has(item)) {
+    const token = /** @type {string} */ (packTokens.get(item));
+    const large = itemLength(token) >= PACK_MIN;
+    if ((large || !archive) && object(item) && typeof item.toJSON !== 'function') {
+      const snapshot = snapshotItem(item);
+      if (snapshot !== UNCACHEABLE) itemCache.set(item, { snapshot, token, large });
+    }
+    return token;
+  }
+  if (!object(item) || typeof item.toJSON === 'function') {
+    const json = JSON.stringify(item) ?? 'null';
+    return archive || json.length >= PACK_MIN ? digestOf(json) : json;
+  }
   const cached = itemCache.get(item);
-  if (cached && matchesSnapshot(item, cached.snapshot)) return cached.json;
+  if (cached && matchesSnapshot(item, cached.snapshot)) {
+    if (!archive && cached.json !== undefined) return cached.json;
+    if (cached.token !== undefined && (archive || cached.large)) return cached.token;
+    if (archive && cached.json !== undefined) {
+      itemCache.delete(item);
+      return digestOf(cached.json);
+    }
+  }
   const json = JSON.stringify(item) ?? 'null';
-  const snapshot = item.type === 'mcpToolCall'
-    ? snapshotShallow(item)
-    : snapshotValue(item, { left: MAX_SNAPSHOT_NODES }, new Set());
+  const large = json.length >= PACK_MIN;
+  if (archive && !large) {
+    if (cached) itemCache.delete(item);
+    return digestOf(json);
+  }
+  const snapshot = snapshotItem(item);
+  if (large) {
+    const token = digestOf(json);
+    if (snapshot !== UNCACHEABLE) itemCache.set(item, { snapshot, token, large: true });
+    return token;
+  }
   if (snapshot !== UNCACHEABLE) itemCache.set(item, { snapshot, json });
   return json;
 }
@@ -331,7 +386,8 @@ function* storeText(data, encoded, revision, refs, pack) {
     if (Array.isArray(session.items)) {
       yield (fields ? ',' : '') + '"items":[';
       for (const [at, item] of encoded.chats[index].items.entries()) {
-        const ref = refs[index][at], text = ref ? '{"$pack":[' + ref[0] + ',' + ref[1] + ']}' : item;
+        const ref = refs[index][at];
+        const text = ref ? '{"$pack":[' + ref[0] + ',' + ref[1] + ']}' : (isDigest(item) ? (JSON.stringify(session.items[at]) ?? 'null') : item);
         yield at ? ',' + text : text;
       }
       yield ']';
@@ -341,7 +397,7 @@ function* storeText(data, encoded, revision, refs, pack) {
   yield '],' + (pack ? '"_pack":' + JSON.stringify(pack) + ',' : '') + '"_journalRevision":' + revision + '}';
 }
 
-/** Writes texts at the pack's end and flushes them; returns each one's [offset, length]. @param {number} fd @param {number} start @param {string[]} texts */
+/** Writes texts at the pack's end and flushes them; returns each one's [offset, length]. @param {number} fd @param {number} start @param {Iterable<string>} texts */
 function appendPack(fd, start, texts) {
   const refs = [];
   /** @type {Buffer[]} */
@@ -394,11 +450,11 @@ class SessionStore {
   /** @param {StoreData} fallback @returns {StoreData} */
   load(fallback) {
     if (!this.exists) return fallback;
-    const recovered = recover(this.filename);
+    const recovered = recover(this.filename, true);
     if (recovered.data.version !== 1 || !Array.isArray(recovered.data.sessions))
       throw new Error('Unrecognized session store. Your existing file has been preserved.');
     this.revision = recovered.revision; this.bytes = recovered.bytes; this.records = recovered.records;
-    this.remember(recovered.data);
+    this.remember(recovered.data, this.encode(recovered.data, recovered.pack.tokens));
     // A message still the object read from the pack is unchanged (journal replay replaces messages, never edits them).
     const { name, size, objects } = recovered.pack;
     this.pack = { name, size };
@@ -416,12 +472,14 @@ class SessionStore {
     this.order = JSON.stringify(data.sessions.map(session => session.id));
   }
 
-  /** Every chat's fields and messages encoded, reusing unchanged items (encodeItem). @param {StoreData} data */
-  encode(data) {
+  /** Every chat's fields and messages encoded, reusing unchanged items (encodeItem).
+   * @param {StoreData} data @param {Map<object, string> | null} [packTokens] */
+  encode(data, packTokens = null) {
     const chats = data.sessions.map(session => {
       const before = this.sessions.get(session.id), list = session.items || [];
+      const archive = !!session.archived;
       const { fields, primitives } = encodeFields(session, ['items'], before?.fields, before?.primitives);
-      return { fields, primitives, items: list.map(item => encodeItem(item)), list: session.items };
+      return { fields, primitives, items: list.map(item => encodeItem(item, { archive, packTokens })), list: session.items };
     });
     const top = encodeFields(data, ['sessions', '_journalRevision'], this.fields, this.primitives);
     // chats keeps the chats' order (the checkpoint); sessions finds them by id (save).
@@ -443,12 +501,13 @@ class SessionStore {
     for (const session of data.sessions) {
       const before = this.sessions.get(session.id);
       const list = session.items || [];
+      const archive = !!session.archived;
       let encodedItems;
       if (!full && before?.list === session.items && session.items) {
         const keep = Math.max(0, Math.min(before.items.length, list.length) - TAIL);
         encodedItems = before.items.slice(0, keep);
-        for (let index = keep; index < list.length; index++) encodedItems.push(encodeItem(list[index]));
-      } else encodedItems = list.map(item => encodeItem(item));
+        for (let index = keep; index < list.length; index++) encodedItems.push(encodeItem(list[index], { archive }));
+      } else encodedItems = list.map(item => encodeItem(item, { archive }));
       const { fields: sessionFields, primitives } = encodeFields(session, ['items'], before?.fields, before?.primitives);
       const next = { fields: sessionFields, primitives, items: encodedItems, list: session.items };
       encoded.set(session.id, next);
@@ -533,15 +592,15 @@ class SessionStore {
    * and flushed. When over half the pack (and 32 MB) is no longer used, a new pack is written with only what is.
    * @param {StoreData} data @param {ReturnType<SessionStore['encode']>} encoded */
   packItems(data, encoded) {
-    /** @type {[number, number, string][]} */
+    /** @type {[number, number][]} */
     const pending = [];
     let live = 0;
     const refs = data.sessions.map((session, chat) => {
       const before = this.packed.get(session.id);
       return encoded.chats[chat].items.map((text, index) => {
-        if (text.length < PACK_MIN) return null;
+        if (itemLength(text) < PACK_MIN) return null;
         const ref = before?.items[index] === text ? before.refs[index] : null;
-        if (ref) live += ref[1]; else pending.push([chat, index, text]);
+        if (ref) live += ref[1]; else pending.push([chat, index]);
         return ref;
       });
     });
@@ -558,15 +617,21 @@ class SessionStore {
     if (fresh) {
       pending.length = 0;
       encoded.chats.forEach((chat, index) => chat.items.forEach((text, at) => {
-        if (text.length >= PACK_MIN) { refs[index][at] = null; pending.push([index, at, text]); }
+        if (itemLength(text) >= PACK_MIN) { refs[index][at] = null; pending.push([index, at]); }
       }));
       if (!pending.length) return { refs, pack: { name: null, size: 0 } };
       name = packPrefix(this.filename) + (old ? Number(old.slice(packPrefix(this.filename).length)) + 1 : 1);
       fs.mkdirSync(directory, { recursive: true });
       fd = fs.openSync(path.join(directory, name), 'w', 0o600);
     }
+    const pendingTexts = function* () {
+      for (const [chat, index] of pending) {
+        const entry = encoded.chats[chat].items[index];
+        yield isDigest(entry) ? (JSON.stringify(data.sessions[chat].items[index]) ?? 'null') : entry;
+      }
+    };
     let written;
-    try { written = appendPack(/** @type {number} */ (fd), start, pending.map(entry => entry[2])); }
+    try { written = appendPack(/** @type {number} */ (fd), start, pendingTexts()); }
     finally { fs.closeSync(/** @type {number} */ (fd)); }
     if (fresh) syncDirectory(directory);
     pending.forEach(([chat, index], at) => { refs[chat][index] = written[at]; });

@@ -514,8 +514,7 @@ class Controller extends EventEmitter {
         const bg = this.background.get(session.id);
         const archived = !!session.archived && this.busy !== session.id;
         return {
-          ...this.stateSessionShell(session, items.length),
-          ...(archived ? { routes: [] } : {}),
+          ...this.stateSessionShell(session, items.length, archived),
           background: bg ? withoutImages(bg) : undefined,
           items: archived ? [] : this.stateItems(session, items),
         };
@@ -634,10 +633,10 @@ class Controller extends EventEmitter {
   // and revision did not move reuses its mapped list. Most messages map to themselves, so an edit made in place still
   // shows; a tool step or a message with images (copies), or a message replaced, without a change notice shows when the
   // cache drops, every minute. ponytail: the 10-minute full state can carry such an edit up to a minute late.
-  stateSessionShell(session, itemsLength) {
+  stateSessionShell(session, itemsLength, archived = false) {
     const now = Date.now();
     if (!this.sessionShellCache || now - this.sessionShellCache.at >= 60000) this.sessionShellCache = { at: now, chats: new Map() };
-    const mark = `${this.sharedRevision || 0}:${this.chatRevisions?.get(session.id) || 0}:${itemsLength}:${session.queue?.length || 0}:${session.tasks?.length || 0}:${session.routes?.length || 0}:${session.delegationQueue?.length || 0}:${session.pendingMessage?.error || ''}`;
+    const mark = `${this.sharedRevision || 0}:${this.chatRevisions?.get(session.id) || 0}:${itemsLength}:${archived ? 1 : 0}:${session.queue?.length || 0}:${session.tasks?.length || 0}:${session.routes?.length || 0}:${session.delegationQueue?.length || 0}:${session.pendingMessage?.error || ''}`;
     const kept = this.sessionShellCache.chats.get(session.id);
     const keys = Object.keys(session);
     if (kept && kept.session === session && kept.mark === mark &&
@@ -645,8 +644,15 @@ class Controller extends EventEmitter {
         kept.keys.every((key, i) => key === keys[i] && session[key] === kept.values[i])) {
       return kept.shell;
     }
-    const { groupChatContext, coordinatorConversation, directContext, items, ...rest } = session;
-    const shell = withoutImages({ ...rest, tasks: (session.tasks || []).map(({ inputImages, ...task }) => task) });
+    let shell;
+    if (archived) {
+      const { groupChatContext, coordinatorConversation, directContext, items, routes, ...rest } = session;
+      shell = withoutImages({ ...rest, tasks: (session.tasks || []).map(({ inputImages, ...task }) => task) });
+      shell.routes = [];
+    } else {
+      const { groupChatContext, coordinatorConversation, directContext, items, ...rest } = session;
+      shell = withoutImages({ ...rest, tasks: (session.tasks || []).map(({ inputImages, ...task }) => task) });
+    }
     this.sessionShellCache.chats.set(session.id, {
       session, mark, shell, keys, values: keys.map(key => session[key]),
     });

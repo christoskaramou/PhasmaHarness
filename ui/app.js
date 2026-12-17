@@ -2166,11 +2166,16 @@ function botAlertEntries(id) {
 // chat list, and its badge with those and its read and cleared lists. State updates replace changed chats and lists and
 // keep the rest (keepSessions, mergeChat); every bot's badge from scratch took about 10.5 ms of each sidebar redraw
 // (15 bots, 2026-11-13).
+const EMPTY_ARRAY = Object.freeze([]);
 const chatAlerts = new WeakMap(), chatAlertsById = new Map(), botAlertLists = new Map(), botBadges = new Map();
 function chatAlertEntries(chat) {
-  const kept = chatAlerts.get(chat.items);
+  const items = chat.items;
+  if (!items?.length) {
+    if (chat.id) chatAlertsById.delete(chat.id);
+    return { title: chat.title, created: chat.created, entries: EMPTY_ARRAY, at: chat.created || 0 };
+  }
+  const kept = chatAlerts.get(items);
   if (kept && kept.title === chat.title && kept.created === chat.created) return kept;
-  const items = chat.items || [];
   const baseAt = chat.created || 0;
   const cached = chat.id ? chatAlertsById.get(chat.id) : null;
   let matchLen = 0;
@@ -2352,6 +2357,7 @@ function replyUnread(id, at, status) {
 }
 window.addEventListener('focus', () => { if (state) renderAgents(); });
 
+const EMPTY_CHAT_STATS = Object.freeze({ hasPendingReply: false, pendingReplies: EMPTY_ARRAY, comparisonBatches: new Set(), lastUserAt: 0, latestReply: undefined });
 const chatStatsByItems = new WeakMap();
 const chatStatsById = new Map();
 function isReplyPreviewItem(item) {
@@ -2392,8 +2398,11 @@ function scanChatStats(items, startIdx, seed) {
   };
 }
 function chatItemStats(chat) {
-  if (!chat?.items) return { hasPendingReply: false, pendingReplies: [], comparisonBatches: new Set(), lastUserAt: 0, latestReply: undefined };
-  const items = chat.items;
+  const items = chat?.items;
+  if (!items?.length) {
+    if (chat?.id) chatStatsById.delete(chat.id);
+    return EMPTY_CHAT_STATS;
+  }
   const exact = chatStatsByItems.get(items);
   if (exact) return exact;
 

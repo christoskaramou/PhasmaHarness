@@ -249,12 +249,12 @@ test('a resent chat carries only its changed and new messages, merged by id; reo
   assert.equal(sentItems(stream.push(fleet(8, state))).itemsFrom, undefined, 'removed');
   assert.ok(sentItems(stream.push(fleet(9, [...state, message('f', 'F')]))).itemsFrom !== undefined, 'deltas resume');
 
-  // The 10-minute full state sends every chat whole and records no message texts; deltas start again after it.
+  // The 10-minute full state sends every chat whole while preserving delta baselines for previously tracked chats.
   t.mock.timers.tick(FULL_STATE_MS);
   const full = stream.push(fleet(10, [...state, message('f', 'F')]));
   assert.equal(sentItems(full).itemsFrom, undefined);
   assert.equal(sentItems(full).items.length, 3);
-  assert.equal(sentItems(stream.push(fleet(11, [...state, message('f', 'F')]))).itemsFrom, undefined);
+  assert.ok(sentItems(stream.push(fleet(11, [...state, message('f', 'F')]))).itemsFrom !== undefined);
   assert.ok(sentItems(stream.push(fleet(12, [...state, message('f', 'F2')]))).itemsFrom !== undefined);
 });
 
@@ -629,4 +629,162 @@ test('review regressions: batchReports in-place hubBatch, snapshot cache 60s exp
   sess.items[0] = { id: 'x1', type: 'agentMessage', text: 'after' };
   t.mock.timers.tick(61000);
   assert.equal(agents.snapshot().agentStates.main.sessions[0].items[0].text, 'after', '60 s cache expiry repairs unbumped same-length replacement');
+});
+
+test('FULL_STATE_MS repair pushes full chats while preserving active delta baselines, clearing replyTouched, and leaving idle chats at { mark }', t => {
+  const { stateStream, trimFleet, acceptState, keepSessions, FULL_STATE_MS } = require('../ui/agent-state.js');
+  t.mock.timers.enable({ apis: ['Date'], now: 1000 });
+  const msg = (id, text) => ({ id, type: 'agentMessage', text });
+  const makeFleet = (shared, own, activeItems, idleItems, extra = {}) => ({
+    agentStates: {
+      main: {
+        stateRevision: Math.max(shared, own),
+        sharedRevision: shared,
+        chatRevisions: own ? { active: own } : {},
+        sessions: [
+          { id: 'active', status: 'running', items: activeItems, ...extra },
+          { id: 'idle', status: 'idle', items: idleItems },
+        ],
+      },
+    },
+  });
+
+  // 1) Direct trimFleet verification: unchanged active record is reused by reference, idle stays { mark }.
+  const sent = new Map();
+  const baseActive = [msg('a1', 'one'), msg('a2', 'two')];
+  const baseIdle = [msg('i1', 'idle')];
+  trimFleet(makeFleet(1, 0, baseActive, baseIdle), sent, false);
+  assert.equal(sent.get('agentStates:main').get('active').texts, undefined);
+  assert.equal(sent.get('agentStates:main').get('idle').texts, undefined);
+  // First edit builds delta baseline on active only.
+  const activeV2 = [msg('a1', 'one'), msg('a2', 'two+1')];
+  trimFleet(makeFleet(1, 2, activeV2, baseIdle), sent, false);
+  const activeRecordBefore = sent.get('agentStates:main').get('active');
+  assert.ok(Array.isArray(activeRecordBefore.texts), 'active chat has delta baseline');
+  assert.equal(sent.get('agentStates:main').get('idle').texts, undefined, 'idle chat stays at { mark }');
+  // Unchanged full repair reuses active record by reference and leaves idle at { mark }.
+  const directRepair = trimFleet(makeFleet(1, 2, activeV2, baseIdle), sent, true);
+  assert.equal(directRepair.agentStates.main.sessions[0].itemsFrom, undefined, 'repair pushes full active chat');
+  assert.equal(directRepair.agentStates.main.sessions[1].itemsFrom, undefined, 'repair pushes full idle chat');
+  assert.equal(sent.get('agentStates:main').get('active'), activeRecordBefore, 'unchanged active chat reuses record without re-encoding');
+  assert.equal(sent.get('agentStates:main').get('idle').texts, undefined, 'idle chat still has no texts after repair');
+
+  // 2) End-to-end stateStream across unchanged repair, simultaneous-edit repair, and replyTouched repair.
+  const stream = stateStream(), applied = {};
+  let page = null;
+  const apply = next => {
+    next = structuredClone(next);
+    if (!acceptState(next, applied)) return false;
+    page = keepSessions(next, page);
+    return !!page;
+  };
+  apply(stream.push(makeFleet(1, 0, baseActive, baseIdle)));
+  apply(stream.push(makeFleet(1, 2, activeV2, baseIdle))); // builds delta baseline for active
+
+  // Unchanged repair at FULL_STATE_MS.
+  t.mock.timers.tick(FULL_STATE_MS);
+  const repair1 = stream.push(makeFleet(1, 2, activeV2, baseIdle));
+  assert.equal(repair1.agentStates.main.sessions[0].itemsFrom, undefined, 'repair1 sends full active chat');
+  assert.equal(repair1.agentStates.main.sessions[0].items.length, 2);
+  assert.equal(repair1.agentStates.main.sessions[1].itemsFrom, undefined, 'repair1 sends full idle chat');
+  assert.ok(apply(repair1));
+
+  // Very next streamed token on active must be a small delta, NOT a full resend.
+  const activeV3 = [msg('a1', 'one'), msg('a2', 'two+2')];
+  const afterRepair1 = stream.push(makeFleet(1, 3, activeV3, baseIdle));
+  const delta1 = afterRepair1.agentStates.main.sessions[0];
+  assert.equal(delta1.id, 'active');
+  assert.equal(delta1.itemsFrom, 2, 'token right after repair sends a delta');
+  assert.deepEqual(delta1.items.map(i => i.id), ['a2']);
+  assert.ok(apply(afterRepair1));
+  assert.equal(page.agentStates.main.sessions[0].items[1].text, 'two+2');
+
+  // Repair with replyTouched + simultaneous change clears replyTouched and keeps delta baseline updated.
+  const replyItems = [msg('a1', 'one'), msg('a2', 'two+2'), msg('a3', 'from-reply')];
+  const reply = stream.reply(makeFleet(1, 4, replyItems, baseIdle, { pendingMessage: 'draft' }));
+  assert.ok(apply(reply));
+  const repairItems = [msg('a1', 'one'), msg('a2', 'two+2'), msg('a3', 'from-reply'), msg('a4', 'repair-token')];
+  t.mock.timers.tick(FULL_STATE_MS);
+  const repair2 = stream.push(makeFleet(1, 5, repairItems, baseIdle));
+  assert.equal(repair2.agentStates.main.sessions[0].itemsFrom, undefined, 'repair2 sends full chat');
+  assert.equal(repair2.agentStates.main.sessions[0].items.length, 4);
+  assert.ok(apply(repair2));
+  assert.equal('pendingMessage' in page.agentStates.main.sessions[0], false);
+
+  // Immediately after repair2 with no further change, active is skipped (replyTouched was cleared!).
+  const quiet = stream.push(makeFleet(1, 5, repairItems, baseIdle));
+  assert.equal(quiet.agentStates.main.sessionsKept, true, 'replyTouched cleared on repair so unchanged push is skipped');
+
+  // Next streamed token after repair2 still sends a delta (only a4), and first edit on idle goes whole.
+  const activeV5 = [msg('a1', 'one'), msg('a2', 'two+2'), msg('a3', 'from-reply'), msg('a4', 'repair-token+1')];
+  const afterRepair2 = stream.push(makeFleet(1, 6, activeV5, baseIdle));
+  assert.equal(afterRepair2.agentStates.main.sessions[0].itemsFrom, 4, 'delta resumes immediately after changed/replyTouched repair');
+  assert.deepEqual(afterRepair2.agentStates.main.sessions[0].items.map(i => i.id), ['a4']);
+  assert.ok(apply(afterRepair2));
+  assert.equal(page.agentStates.main.sessions[0].items[3].text, 'repair-token+1');
+
+  const idleEdited = stream.push(makeFleet(7, 6, activeV5, [msg('i1', 'idle-edited')]));
+  const sentIdle = idleEdited.agentStates.main.sessions.find(c => c.id === 'idle');
+  assert.equal(sentIdle.itemsFrom, undefined, 'previously idle chat had only { mark } so its first edit goes whole');
+});
+
+test('Controller.stateSessionShell skips walking routes on archived sessions and restores routes when unarchived or busy', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 10000 });
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-shell-archived-'));
+  const controller = new Controller(path.join(directory, 'sessions.json'), directory, new EventEmitter(), { cancel() {}, close() {}, jev: null });
+  t.after(() => { clearTimeout(controller.timer); clearTimeout(controller.saveTimer); controller.store.closeJournal(); fs.rmSync(directory, { recursive: true, force: true }); });
+
+  let routeElementReads = 0;
+  const routes = new Array(2);
+  Object.defineProperty(routes, 0, {
+    enumerable: true,
+    get() { routeElementReads++; return { messageId: 'm1', label: 'Route 1', url: 'data:image/png;base64,abc' }; },
+  });
+  Object.defineProperty(routes, 1, {
+    enumerable: true,
+    get() { routeElementReads++; return { messageId: 'm2', label: 'Route 2' }; },
+  });
+
+  const session = {
+    id: 'arch-1',
+    archived: true,
+    items: [{ id: 'm1', type: 'agentMessage', text: 'hi' }],
+    routes,
+    tasks: [],
+  };
+  controller.data.sessions.push(session);
+
+  // Archived snapshot omits routes and never walks routes elements through withoutImages.
+  const snap1 = controller.snapshot();
+  assert.deepEqual(snap1.sessions[0].routes, []);
+  assert.deepEqual(snap1.sessions[0].items, []);
+  assert.equal(routeElementReads, 0, 'archived snapshot does not walk session.routes');
+
+  // Even after the 60 s sessionShellCache expires, archived session still skips walking routes.
+  t.mock.timers.tick(61000);
+  const snap2 = controller.snapshot();
+  assert.deepEqual(snap2.sessions[0].routes, []);
+  assert.equal(routeElementReads, 0, 'cache expiry rebuild for archived session still skips session.routes');
+
+  // If the archived session becomes busy, archived flag flips to false and cache invalidates immediately.
+  controller.busy = session.id;
+  const snapBusy = controller.snapshot();
+  assert.equal(snapBusy.sessions[0].routes.length, 2);
+  assert.equal(snapBusy.sessions[0].routes[0].url, null, 'withoutImages strips inline images when active');
+  assert.ok(routeElementReads > 0, 'busy session walks routes');
+
+  // Returning to idle archived state immediately drops routes again without re-walking them.
+  const readsBeforeIdle = routeElementReads;
+  controller.busy = null;
+  const snapIdleAgain = controller.snapshot();
+  assert.deepEqual(snapIdleAgain.sessions[0].routes, []);
+  assert.equal(routeElementReads, readsBeforeIdle, 'returning to archived state does not walk routes');
+
+  // Unarchiving restores routes immediately without waiting for cache expiry.
+  session.archived = false;
+  const snapUnarchived = controller.snapshot();
+  assert.equal(snapUnarchived.sessions[0].routes.length, 2);
+  assert.equal(snapUnarchived.sessions[0].routes[0].label, 'Route 1');
+  assert.equal(snapUnarchived.sessions[0].routes[0].url, null);
+  assert.ok(routeElementReads > readsBeforeIdle, 'unarchived session walks and restores routes');
 });
