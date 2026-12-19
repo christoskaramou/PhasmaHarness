@@ -60,7 +60,13 @@ test('Main Bot in a repositories parent starts without importing its child proje
   assert.doesNotMatch(request.instructions, /project-a|project-b|plain-project/);
   assert.equal(session.status, 'completed');
   assert.equal(fs.existsSync(path.join(root, 'PhasmaHarness.md')), false);
-  assert.match(hub.projectContextInstructions({ ...session, workspace: path.join(root, 'project-a') }), /project-a/);
+  // Folder trust (2026-12-19): a folder no chat used yet gets a notice, not its AGENTS.md, until the user trusts it.
+  const child = { ...session, workspace: path.join(root, 'project-a'), items: [] };
+  assert.doesNotMatch(hub.projectContextInstructions(child), /project-a/);
+  const notice = child.items.find(item => item.workspaceTrust);
+  assert.ok(notice);
+  hub.trustOwner().data.workspaceTrust[notice.workspaceTrust] = { at: Date.now() };
+  assert.match(hub.projectContextInstructions(child), /project-a/);
 });
 
 test('Main Bot can greet from any accessible folder without scanning protected descendants', async t => {

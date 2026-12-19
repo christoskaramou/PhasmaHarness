@@ -26,6 +26,13 @@ function cacheRequest(baseUrl, body, sessionId) {
   return { body: request, headers };
 }
 
+// The explicit cache cacheRequest asks for on Anthropic models through OpenRouter. It lapses five minutes after its last
+// use, so ApiAgent.keepCacheWarm refreshes it while a long command runs.
+function expiringCache(baseUrl, model) {
+  try { return new URL(baseUrl).hostname === 'openrouter.ai' && String(model).startsWith('anthropic/'); }
+  catch { return false; }
+}
+
 function cacheUsage(usage) {
   const input = usage?.prompt_tokens, output = usage?.completion_tokens;
   if (![input, output].every(value => Number.isSafeInteger(value) && value >= 0)) return null;
@@ -36,4 +43,4 @@ function cacheUsage(usage) {
     cacheWriteInputTokens: Number.isSafeInteger(write) && write >= 0 && write + (read || 0) <= input ? write : null };
 }
 
-module.exports = { cacheRequest, cacheUsage };
+module.exports = { cacheRequest, cacheUsage, expiringCache };

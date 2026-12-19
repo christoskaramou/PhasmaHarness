@@ -2156,7 +2156,7 @@ function alertOf(item) {
     case 'toolStep': return { level, title: item.title };
     case 'contextCompaction': return { level: 'info', title: 'Conversation context compacted' };
     case 'agentMail': return { level: 'info', title: `${item.kind === 'answer' ? 'Answer' : item.kind === 'question' ? 'Question' : 'Message'} from ${item.fromName}` };
-    case 'notice': return { level: item.groupFailure ? 'error' : item.skillStoreWarning || item.comparisonWarning ? 'warning' : 'info', title: item.text };
+    case 'notice': return { level: item.groupFailure ? 'error' : item.skillStoreWarning || item.comparisonWarning || (item.workspaceTrust && !item.trustedAt) ? 'warning' : 'info', title: item.text };
     case 'userMessage': return item.error ? { level: 'error', title: `Not sent: ${item.error}` } : null;
     default: return null;
   }
@@ -3764,6 +3764,16 @@ function renderNotice(item, node, session) {
     };
     line.append(' ', dismiss);
   }
+  if (item.workspaceTrust && !item.trustedAt) {
+    const trust = element('button', 'compact-action', 'Trust this folder'); trust.type = 'button';
+    trust.setAttribute('aria-label', 'Trust this folder and pass its AGENTS.md to bots');
+    trust.onclick = async () => {
+      trust.disabled = true;
+      try { await api.trustWorkspace(session.id, item.id); }
+      catch (error) { trust.disabled = false; notify(error); }
+    };
+    line.append(' ', trust);
+  }
   const undoLabel = { kept: 'Undo the kept rule', rolledBack: 'Put the rule back', trialStarted: 'Stop trying the rule', noteAdded: 'Remove the note',
     noteForgotten: 'Bring the note back' }[notice.kind];
   if (undoLabel && !notice.undoneAt) {
@@ -4643,6 +4653,10 @@ const COMMANDS = {
     notify(`Conversation saved to ${file}`);
   } },
   status: { description: 'Show the current task, queued work and child agents.', run: () => openCommandPanel('status') },
+  undo: { description: 'Put back the files this chat’s latest turn changed, after you review the list.', run: async () => {
+    if (!selectedId) throw new Error('Open a chat first.');
+    openUndoPanel(await api.previewUndo(selectedId));
+  } },
   suggestion: { description: 'Suggest your next message from the last answer, even when Reply suggestions is off.', run: async () => {
     if (!selectedId) throw new Error('Open a chat first.');
     const result = await duringCommand('Writing a suggestion…', api.suggestNext(selectedId));
@@ -5045,6 +5059,48 @@ function openCommandPanel(name) {
   renderCommandPanel(); $('#command-dialog').showModal();
   ($('#command-search').hidden ? $('#command-dialog') : $('#command-search')).focus();
 }
+// /undo (src/controller/undo.cjs): the files the latest changing turn changed, put back only after the user confirms.
+function openUndoPanel(preview) {
+  usagePanelState.requestId++; usagePanelState.loading = false;
+  commandPanel = { name: 'undo', agent: selectedAgent, session: selectedId, preview };
+  $('#command-title').textContent = 'Undo file changes';
+  $('#command-description').textContent = `${preview.message ? `The turn for \u201c${preview.message}\u201d` : 'This chat\u2019s latest turn'} changed these files. Undo puts back their earlier contents and removes the files it added.`;
+  $('#command-search').hidden = true;
+  $('#command-search').value = ''; $('#command-error').textContent = '';
+  $('#command-content').dataset.signature = '';
+  renderCommandPanel();
+  const dialog = $('#command-dialog');
+  if (!dialog.open) dialog.showModal();
+  dialog.focus();
+}
+function renderUndoPanel(content) {
+  const { preview } = commandPanel;
+  const signature = JSON.stringify(['undo', preview, commandPicking]);
+  if (content.dataset.signature === signature) return;
+  content.dataset.signature = signature;
+  const conflicts = new Set(preview.conflicts);
+  const list = element('ul', 'undo-files');
+  for (const file of preview.files)
+    list.append(element('li', conflicts.has(file.path) ? 'error' : '', `${file.status}: ${file.path}${conflicts.has(file.path) ? ' (changed again since)' : ''}`));
+  const rows = [list];
+  if (conflicts.size)
+    rows.push(element('p', 'error', 'Files marked as changed again since that turn would lose those later changes, so undo is unavailable.'));
+  const undo = element('button', 'primary', 'Undo these changes'); undo.type = 'button';
+  undo.disabled = commandPicking || conflicts.size > 0;
+  undo.onclick = async () => {
+    if (!commandPanel || commandPicking) return;
+    const { session, preview: shown } = commandPanel;
+    commandPicking = true; $('#command-error').textContent = ''; renderCommandPanel();
+    try {
+      if (session !== selectedId) throw new Error('The conversation changed. Open the command again.');
+      await api.undoTurn(session, shown.snapshotId);
+      $('#command-dialog').close();
+    } catch (error) { $('#command-error').textContent = String(error.message || error).replace(/^Error invoking remote method '[^']+': Error: /, ''); }
+    finally { commandPicking = false; renderCommandPanel(); }
+  };
+  const footer = element('div', 'dialog-footer'); footer.append(undo);
+  content.replaceChildren(...rows, footer);
+}
 function openVisualizePanel(prompt, currentModel, alternatives = [], submittedText = '') {
   usagePanelState.requestId++; usagePanelState.loading = false;
   commandPanel = {
@@ -5335,6 +5391,7 @@ function renderCommandPanel() {
   search.disabled = commandPicking;
   $('#command-dialog .close-dialog').disabled = commandPicking;
   if (name === 'usage') { renderUsagePanel(content); return; }
+  if (name === 'undo') { renderUndoPanel(content); return; }
   const query = search.value.trim().toLocaleLowerCase();
   const choices = !search.hidden;
   const rows = choices ? commandChoices(name).filter(row => `${row.label} ${row.detail}`.toLocaleLowerCase().includes(query)) : commandDetails(name);

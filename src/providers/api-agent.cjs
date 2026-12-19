@@ -1,7 +1,7 @@
 // Harness's own agent loop for API providers (LM Studio, DeepSeek API, any OpenAI-compatible endpoint), so they never
 // need Codex. It streams chat completions, runs the model's tool calls and reports Claude-style events to sendCLI.
 const fs = require('node:fs');
-const { cacheUsage } = require('./prompt-cache.cjs');
+const { cacheUsage, expiringCache } = require('./prompt-cache.cjs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const { randomUUID } = require('node:crypto');
@@ -9,6 +9,8 @@ const { spawnOwned, stopTree } = require('../process-tree.cjs');
 
 const RG = path.join(__dirname, '..', '..', 'tools', 'bin', process.platform === 'win32' ? 'rg.exe' : 'rg');
 const MAX_STEPS = 100;
+// Cache refreshes while tools run (ApiAgent.keepCacheWarm): four minutes after the last request began, at most 12 per wait.
+const KEEPALIVE_MS = 240000, KEEPALIVES = 12;
 const OUTPUT_LIMIT = 30000;
 const PROMPT_PROGRESS = [
   ['processed', 'Processed', 'tokens'], ['total', 'Total', 'tokens'], ['cache', 'Cached', 'tokens'], ['time_ms', 'Elapsed', 'ms'],
@@ -356,17 +358,15 @@ class ApiAgent {
     const messageId = randomUUID();
     onEvent({ type: 'stream_event', event: { type: 'message_start', message: { id: messageId } } });
     const body = { model, messages, tools, stream: true, stream_options: { include_usage: true }, ...(effort ? { reasoning_effort: effort } : {}) };
+    const startedAt = Date.now(), sent = messages.slice();
     const { message, usage, publicText } = await this.complete({ provider, model }, body, signal,
       text => onEvent({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text } } }), cacheKey,
       (slot, text) => onEvent({ type: 'info', id: `api:reasoning:${messageId}:${slot}`, kind: 'reasoning', title: 'Reasoning', text }),
       (id, name) => onEvent({ type: 'info', id: `api:server-tool:${messageId}:${id}`, kind: 'progress', title: 'Provider tool', text: name }),
       text => onEvent({ type: 'info', id: `api:prompt-progress:${messageId}`, kind: 'progress', title: 'Prompt processing', text }));
     const counts = cacheUsage(usage);
-    const stepUsage = counts ? { total_input_tokens: counts.inputTokens, input_tokens: counts.inputTokens - (counts.cachedInputTokens || 0) - (counts.cacheWriteInputTokens || 0),
-      output_tokens: counts.outputTokens, cache_read_input_tokens: counts.cachedInputTokens, cache_creation_input_tokens: counts.cacheWriteInputTokens } : null;
-    if (stepUsage) {
-      for (const key of Object.keys(total)) total[key] = total[key] === null || stepUsage[key] === null ? null : total[key] + stepUsage[key];
-    }
+    const stepUsage = usageCounts(counts);
+    if (stepUsage) addUsage(total, stepUsage);
 
     const calls = message.tool_calls || [];
     onEvent({ type: 'assistant', message: { id: messageId, ...(stepUsage ? { usage: stepUsage } : {}), content: [
@@ -375,16 +375,69 @@ class ApiAgent {
     ] } });
     messages.push(message);
     const pictures = [];
-    for (const call of calls) {
-      const output = await this.tool(call, { cwd, access, approve, bridge, signal });
-      onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: call.id, is_error: output.error, content: output.text }] } });
-      messages.push({ role: 'tool', tool_call_id: call.id, content: output.text });
-      pictures.push(...(output.images || []));
-    }
+    const stopWarming = calls.length ? this.keepCacheWarm({ provider, model, body: { ...body, messages: sent }, startedAt, counts, signal, onEvent, total, cacheKey }) : () => {};
+    try {
+      for (const call of calls) {
+        const output = await this.tool(call, { cwd, access, approve, bridge, signal });
+        onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: call.id, is_error: output.error, content: output.text }] } });
+        messages.push({ role: 'tool', tool_call_id: call.id, content: output.text });
+        pictures.push(...(output.images || []));
+      }
+    } finally { stopWarming(); }
     if (pictures.length) messages.push({ role: 'user', content: [{ type: 'text', text: 'The images your tool calls returned:' }, ...pictures.map(url => ({ type: 'image_url', image_url: { url } }))] });
 
     return { reported: !!stepUsage, final: calls.length ? null : { content: publicText } };
   }
+
+  // While tools run, refresh an expiring prompt cache (prompt-cache.cjs expiringCache) with zero-output copies of the last
+  // request, so a wait longer than its five-minute lifetime does not make the next call write the whole context again
+  // (after FreeHand #715, 2026-12-19). A refresh reads the cache at about a tenth of the input price and a new write costs
+  // 1.25 times it, so at most 12 run per wait. Each is counted like a model call. A refused refresh (HTTP 400/404/422)
+  // turns them off for that model; any other failure only ends this wait's refreshes. Returns the function that stops them.
+  keepCacheWarm({ provider, model, body, startedAt, counts, signal, onEvent, total, cacheKey }) {
+    const baseUrl = this.providers.provider?.(provider)?.baseUrl, key = `${provider}\0${model}`;
+    if (!baseUrl || !expiringCache(baseUrl, model) || this.keepaliveOff?.has(key) || !((counts?.cachedInputTokens || 0) + (counts?.cacheWriteInputTokens || 0)))
+      return () => {};
+
+    // Zero output is non-streaming. modelRequest adds OpenRouter's reasoning summary only to streamed calls, so it is kept
+    // here: the refreshed prefix must match the request that wrote the cache.
+    const { stream_options: _, ...rest } = body;
+    const refreshBody = { ...rest, stream: false, max_tokens: 0, ...(body.reasoning_effort !== 'none' ? { reasoning: { summary: 'auto', ...body.reasoning } } : {}) };
+    const stop = new AbortController(), linked = AbortSignal.any([signal, stop.signal]);
+    let timer = null, last = startedAt, refreshes = 0;
+    const refresh = async () => {
+      if (linked.aborted || refreshes >= KEEPALIVES) return;
+      refreshes++; last = Date.now();
+      try {
+        const local = await this.providers.local.inspect({ provider, model }, linked);
+        const response = await this.providers.modelRequest({ provider, model }, structuredClone(refreshBody), local, linked, 'chat/completions', cacheKey);
+        if (!response.ok) {
+          if ([400, 404, 422].includes(response.status)) (this.keepaliveOff ||= new Set()).add(key);
+          return;
+        }
+        const usage = usageCounts(cacheUsage((await response.json()).usage));
+        if (linked.aborted) return;
+        if (usage) {
+          addUsage(total, usage);
+          onEvent({ type: 'stream_event', event: { type: 'message_start', message: { id: randomUUID(), usage } } });
+        }
+        schedule();
+      } catch { /* Stopped or failed: if the cache lapses, the next call writes it again. */ }
+    };
+    const schedule = () => { timer = setTimeout(refresh, Math.max(0, last + (this.keepaliveMs ?? KEEPALIVE_MS) - Date.now())); };
+    schedule();
+    return () => { clearTimeout(timer); stop.abort(); };
+  }
+}
+
+// A provider's usage (prompt-cache.cjs cacheUsage) in the Anthropic-style fields the turn's total and events carry.
+function usageCounts(counts) {
+  return counts ? { total_input_tokens: counts.inputTokens, input_tokens: counts.inputTokens - (counts.cachedInputTokens || 0) - (counts.cacheWriteInputTokens || 0),
+    output_tokens: counts.outputTokens, cache_read_input_tokens: counts.cachedInputTokens, cache_creation_input_tokens: counts.cacheWriteInputTokens } : null;
+}
+
+function addUsage(total, usage) {
+  for (const key of Object.keys(total)) total[key] = total[key] === null || usage[key] === null ? null : total[key] + usage[key];
 }
 
 module.exports = { ApiAgent, TOOLS, needsApproval };

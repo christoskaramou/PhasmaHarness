@@ -45,6 +45,7 @@ const { prepare: prepareFiles } = require('../ui/attachments.js');
 const { CONTEXT_INSTRUCTIONS, ACCESS_MODES, sameEffort, DEFAULT_ROUTER, PROVIDER_NAMES, sessionAllowKey, accessMode, isMcpConfirmation } = require('./controller/shared.cjs');
 const groupChats = require('./group-chats.cjs');
 const { normalizedUsage } = require('./job-budgets.cjs');
+const { usageMeterNote } = require('./controller/usage-meter.cjs');
 
 // A chat item as the window's state carries it: without inline images, and a tool step as its tool, status, error and
 // what it worked on (the bell's and the card's title). A step's input and output stay here until its card is opened
@@ -1301,7 +1302,11 @@ class Controller extends EventEmitter {
       // A supervisor's reminder to use its workers, with the user's own turns too (agent-roles.cjs supervisorTurnNote).
       + (this.agents && !visualize && !agentReply && !routineRun && !agentMail && !agentResult ? roles.supervisorTurnNote(this.agents, this) : '')
       // Live status for this bot, its sub-bots and owned jobs (only on status requests or while owned jobs are active).
-      + (!visualize && !agentReply && !routineRun && !agentMail && !agentResult ? this.statusContextNote(session, text) : '');
+      + (!visualize && !agentReply && !routineRun && !agentMail && !agentResult ? this.statusContextNote(session, text) : '')
+      // The bot's own context size, tokens, time and cost from its last turn (controller/usage-meter.cjs).
+      + (!visualize ? usageMeterNote(session) : '')
+      // Files the user put back with /undo since the bot's last turn.
+      + this.takeUndoNote(session);
     session.pendingMessage = {
       ...(contextText || effortNote ? { contextText: effortNote + contextText } : {}),
       id: clientId, clientId, type: 'userMessage', pending: true, createdAt: Date.now(),
@@ -1322,6 +1327,8 @@ class Controller extends EventEmitter {
     // The working tree before this task, so the chat checker sees only its changes (checkResponse); taken while Auto routes it.
     const checking = this.chatScanner() && this.data.settings.checkResponses !== false;
     const baseline = !wikiTaskId && shouldTrack(task) && checking ? this.taskBaseline(session.workspace) : null;
+    // The workspace before this turn, for /undo (controller/undo.cjs); also taken while Auto routes it. Never rejects.
+    const checkpoint = !wikiTaskId ? this.turnCheckpoint(session, clientId, task) : null;
     try {
       if (this.agents) this.openTask(session, null, text, clientId, task);
       if (this.agents) {
@@ -1426,6 +1433,7 @@ class Controller extends EventEmitter {
       // Waited for only while a chat checker is picked, so other sends never start later.
       if (tracked && baseline)
         this.rememberBaseline(tracked, await baseline);
+      await checkpoint;
       return await this.submitWorker(session, selected, text, images, clientId, tracked, started, overrideModel);
     } catch (error) {
       if (error.turnFailed) throw error;
@@ -1677,7 +1685,9 @@ class Controller extends EventEmitter {
   // The workspace's AGENTS.md for bots that do not load it themselves (no provider: Harness's own routing calls), then
   // what only Harness supplies: the rules it kept here and a rule under comparison.
   projectContextInstructions(session, provider) {
-    const rules = loadsRulesItself(provider, session.workspace) ? '' : projectRules(session.workspace);
+    let rules = loadsRulesItself(provider, session.workspace) ? '' : projectRules(session.workspace);
+    // Only a trusted folder's AGENTS.md is passed on (controller/trust.cjs).
+    if (rules && !this.workspaceTrusted(session.workspace)) { this.untrustedNotice(session); rules = ''; }
     return (rules ? '\nWorkspace rules (AGENTS.md at the workspace root):\n' + rules : '') +
       this.keptRulesText(session.workspace) + this.comparedRule(session);
   }
@@ -2015,6 +2025,7 @@ class Controller extends EventEmitter {
       if (result.permission_denials?.length) outcome.warning = deniedCallsWarning(result.permission_denials);
     } catch (error) { outcome = { status: abort.signal.aborted ? 'interrupted' : 'failed', error: error.message, limit: abort.signal.aborted ? null : error.limit, preserveSession: !!error.preserveSession }; }
     finally {
+      turnRoute.endedAt = Date.now();
       if (outcome.status === 'completed' && currentDeliveryId && session.directContext?.length) {
         session.directContext = session.directContext.filter(entry => entry.deliveryId !== currentDeliveryId);
       }
@@ -2739,6 +2750,8 @@ for (const methods of [
   require('./controller/dream.cjs'),
   require('./controller/cold-start.cjs'),
   require('./controller/direct-answer.cjs'),
+  require('./controller/undo.cjs'),
+  require('./controller/trust.cjs'),
 ]) {
   for (const [name, descriptor] of Object.entries(Object.getOwnPropertyDescriptors(methods))) {
     if (Object.hasOwn(Controller.prototype, name)) throw new Error(`Controller.${name} is defined twice.`);

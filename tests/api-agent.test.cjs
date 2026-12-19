@@ -380,3 +380,53 @@ test('a follow-up still waiting when the turn fails goes back to Harness instead
     signal: new AbortController().signal, approve: async () => true, onEvent: () => {}, onInput: fn => { if (fn) input = fn; } }), /Model unavailable/);
   await assert.rejects(input.waiting, /ended before this message reached the model/);
 });
+
+// FreeHand #715 adapted 2026-12-19: an explicit Anthropic cache through OpenRouter is refreshed while a command runs.
+function warming(t, { model = 'anthropic/claude-test', status = 200, cached = 900 } = {}) {
+  const { agent, workspace, requests } = fixture(t, [
+    [call(0, 'c1', 'run_command', { command: process.platform === 'win32' ? 'Start-Sleep -Milliseconds 900' : 'sleep 0.9' }),
+      { choices: [], usage: { prompt_tokens: 1000, completion_tokens: 5, prompt_tokens_details: { cached_tokens: cached, cache_write_tokens: 0 } } }],
+    [{ choices: [{ delta: { content: 'Done.' } }], usage: { prompt_tokens: 1100, completion_tokens: 2 } }],
+  ]);
+  const refreshes = [], streamed = [];
+  agent.keepaliveMs = 150;
+  agent.providers.provider = () => ({ baseUrl: 'https://openrouter.ai/api/v1' });
+  const modelRequest = agent.providers.modelRequest;
+  agent.providers.modelRequest = async (choice, body, ...rest) => {
+    if (body.stream) return modelRequest(choice, body, ...rest);
+    refreshes.push(structuredClone(body));
+    return new Response(JSON.stringify({ usage: { prompt_tokens: 1000, completion_tokens: 0, prompt_tokens_details: { cached_tokens: 1000 } } }), { status });
+  };
+  const result = () => agent.run({ provider: 'openrouter', model, cwd: workspace, prompt: 'Run it.', access: 'danger-full-access',
+    signal: new AbortController().signal, approve: async () => true,
+    onEvent: event => { if (event.event?.type === 'message_start' && event.event.message.usage) streamed.push(event.event.message.usage); } });
+  return { agent, requests, refreshes, streamed, result };
+}
+
+test('a long command keeps an expiring prompt cache warm with zero-output copies of the last request', async t => {
+  const { requests, refreshes, streamed, result } = warming(t);
+  const done = await result();
+  assert.ok(refreshes.length >= 2, `expected refreshes during the command, got ${refreshes.length}`);
+  for (const body of refreshes) {
+    assert.equal(body.max_tokens, 0); assert.equal(body.stream, false); assert.equal(body.stream_options, undefined);
+    assert.deepEqual(body.messages, requests[0].messages, 'the refreshed prefix is the request that wrote the cache');
+  }
+  assert.equal(streamed.length, refreshes.length, 'each refresh is counted like a model call');
+  assert.equal(done.usage.total_input_tokens, 2100 + 1000 * refreshes.length);
+  const settled = refreshes.length;
+  await new Promise(resolve => setTimeout(resolve, 400));
+  assert.equal(refreshes.length, settled, 'refreshes stop when the command ends');
+});
+
+test('cache refreshes skip other models and stop for a model whose provider refuses them', async t => {
+  const plain = warming(t, { model: 'openai/gpt-test' });
+  await plain.result();
+  assert.equal(plain.refreshes.length, 0);
+  const uncached = warming(t, { cached: 0 });
+  await uncached.result();
+  assert.equal(uncached.refreshes.length, 0, 'nothing cached, nothing to keep');
+  const refused = warming(t, { status: 400 });
+  await refused.result();
+  assert.equal(refused.refreshes.length, 1);
+  assert.ok(refused.agent.keepaliveOff.has('openrouter\0anthropic/claude-test'));
+});

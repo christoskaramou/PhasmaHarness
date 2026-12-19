@@ -311,6 +311,8 @@ module.exports = {
     if (submission.kind === 'turn' && !maintenanceRoute) this.updateJob(session, submission, outcome);
     if (submission.kind === 'turn') {
       try { this.traceTurn(session, submission, outcome, !!maintenanceRoute); } catch { /* tracing never affects a turn */ }
+      // What the turn left, for /undo (controller/undo.cjs); only a turn send() took a snapshot before has a record.
+      this.turnEndCheckpoint?.(session, submission.messageId);
     }
     if (submission.kind === 'compaction' && outcome.status === 'completed') {
       delete session.codexInstructionHash;

@@ -2934,7 +2934,7 @@ app.whenReady().then(async () => {
   delete oldConversation.goal;
   await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); true');
   assert.equal((await goalBar()).hidden, true);
-  const commandNames =['/help', '/compact', '/clear', '/stop', '/restart', '/agents', '/settings', '/context', '/usage', '/model', '/effort', '/access', '/switch', '/export', '/status', '/suggestion', '/wiki', '/tldr', '/advisor', '/goal', '/review', '/visualize'];
+  const commandNames =['/help', '/compact', '/clear', '/stop', '/restart', '/agents', '/settings', '/context', '/usage', '/model', '/effort', '/access', '/switch', '/export', '/status', '/undo', '/suggestion', '/wiki', '/tldr', '/advisor', '/goal', '/review', '/visualize'];
   const sentBeforeCommands = sent.length;
   let previewsBeforeCommands = previews;
   const typeCommand = text => window.webContents.executeJavaScript(`(() => {

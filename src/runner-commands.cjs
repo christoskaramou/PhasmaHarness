@@ -193,6 +193,11 @@ function registerRunnerCommands(handle, { runner, ask, normalizeImage, openFolde
   // Settings > General > Dream now: a dream for the open chat's project, without the once-a-day wait.
   handle('dreamNow', id => agents.owner(id).dreamNow(id));
   handle('dismissSkillNotice', (id, noticeId) => agents.owner(id).dismissSkillNotice(id, noticeId));
+  // /undo: the latest changing turn's files (preview), then putting them back after the user confirms.
+  handle('previewUndo', id => agents.owner(id).previewUndo(id));
+  handle('undoTurn', (id, snapshotId) => agents.owner(id).undoTurn(id, snapshotId));
+  // Folder trust: the chat notice's Trust button (src/controller/trust.cjs).
+  handle('trustWorkspace', (id, noticeId) => agents.owner(id).trustWorkspace(id, noticeId));
   // Brings a project copy's own changes into the project it came from, after the user reviews the file list.
   handle('applyCopy', async workspace => {
     const preview = await agents.workspaces.changes(workspace);
