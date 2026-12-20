@@ -46,6 +46,8 @@ const { CONTEXT_INSTRUCTIONS, ACCESS_MODES, sameEffort, DEFAULT_ROUTER, PROVIDER
 const groupChats = require('./group-chats.cjs');
 const { normalizedUsage } = require('./job-budgets.cjs');
 const { usageMeterNote } = require('./controller/usage-meter.cjs');
+const { SPOKEN_NOTE } = require('./speech.cjs');
+const { GEMINI_VOICES, OPENAI_VOICES } = require('./live-voice.cjs');
 
 // A chat item as the window's state carries it: without inline images, and a tool step as its tool, status, error and
 // what it worked on (the bell's and the card's title). A step's input and output stay here until its card is opened
@@ -715,6 +717,42 @@ class Controller extends EventEmitter {
     this.changed();
   }
 
+  recordLiveVoiceTurn(sessionId, { engine, label, userText, assistantText } = {}) {
+    let session;
+    try { session = this.session(sessionId); } catch { return; }
+    if (!session || session.archived) return;
+    const spokenUser = typeof userText === 'string' ? userText.trim() : '';
+    const spokenAssistant = typeof assistantText === 'string' ? assistantText.trim() : '';
+    if (!spokenUser && !spokenAssistant) return;
+    const now = Date.now();
+    const hadUserMessage = session.items.some(item => item.type === 'userMessage');
+    if (spokenUser) {
+      session.items.push({
+        id: randomUUID(),
+        type: 'userMessage',
+        createdAt: now,
+        liveVoice: true,
+        content: [{ type: 'text', text: spokenUser }],
+      });
+    }
+    if (spokenAssistant) {
+      session.items.push({
+        id: randomUUID(),
+        type: 'agentMessage',
+        phase: 'final_answer',
+        text: spokenAssistant,
+        routeLabel: label || engine || 'Live voice',
+        liveVoice: true,
+        createdAt: Date.now(),
+      });
+    }
+    session.updated = Date.now();
+    if ((!session.title || (session.title === 'New session' && !hadUserMessage)) && spokenUser)
+      session.title = spokenUser.replace(/\s+/g, ' ').slice(0, 65);
+    this.save();
+    this.changed();
+  }
+
   image(id, itemId, index) {
     if (typeof itemId !== 'string' || !Number.isInteger(index) || index < 0) throw new Error('Invalid image request.');
     const session = this.session(id), item = [...session.items, session.pendingMessage].find(entry => entry?.id === itemId);
@@ -849,6 +887,26 @@ class Controller extends EventEmitter {
     if (values.hideSteps !== undefined) {
       if (typeof values.hideSteps !== 'boolean') throw new Error('Invalid setting for hiding tool and helper steps.');
       next.hideSteps = values.hideSteps;
+    }
+    if (values.voiceEngine !== undefined) {
+      if (!['auto', 'instant', 'local'].includes(values.voiceEngine)) throw new Error('Invalid live voice setting.');
+      next.voiceEngine = values.voiceEngine === 'local' ? 'local' : 'instant';
+    }
+    if (values.voiceLiveProvider !== undefined) {
+      if (!['gemini', 'openai'].includes(values.voiceLiveProvider)) throw new Error('Invalid instant voice provider.');
+      next.voiceLiveProvider = values.voiceLiveProvider;
+    }
+    if (values.voiceLiveScope !== undefined) {
+      if (!['all', 'matching'].includes(values.voiceLiveScope)) throw new Error('Invalid instant voice scope.');
+      next.voiceLiveScope = values.voiceLiveScope;
+    }
+    if (values.voiceGeminiVoice !== undefined) {
+      if (!GEMINI_VOICES.includes(values.voiceGeminiVoice)) throw new Error('Invalid Gemini voice.');
+      next.voiceGeminiVoice = values.voiceGeminiVoice;
+    }
+    if (values.voiceOpenaiVoice !== undefined) {
+      if (!OPENAI_VOICES.includes(values.voiceOpenaiVoice)) throw new Error('Invalid OpenAI voice.');
+      next.voiceOpenaiVoice = values.voiceOpenaiVoice;
     }
     if (values.toolSelection !== undefined || values.largeResponses !== undefined) {
       if (this.busy && ((values.toolSelection !== undefined && values.toolSelection !== next.toolSelection) ||
@@ -1143,7 +1201,7 @@ class Controller extends EventEmitter {
     return !this.isCoordinator() && this.routerTurnedOff() ? this.agents?.hubAutoEffort?.() || 'auto' : 'auto';
   }
 
-  async send({ id, text, mode, images = [], files = [], fileMessage = null, contextText = '', task = 'on', wikiTaskId = null, failover = false, agentReply = false, agentReplyCancelled = false, agentResult = null, agentMail = null, routineRun = null, started = null, effort = null, triaged = false, ack = null, hubEffort = null, visualize = false, overrideModel = false }) {
+  async send({ id, text, mode, images = [], files = [], fileMessage = null, contextText = '', task = 'on', wikiTaskId = null, failover = false, agentReply = false, agentReplyCancelled = false, agentResult = null, agentMail = null, routineRun = null, started = null, effort = null, triaged = false, ack = null, hubEffort = null, visualize = false, overrideModel = false, spoken = false }) {
     if (!['auto', 'on', 'off'].includes(task)) throw new Error('Invalid task mode.');
     if (task === 'auto') task = 'on'; // Existing queued messages use the new default.
     if (visualize) task = 'off';
@@ -1178,7 +1236,7 @@ class Controller extends EventEmitter {
     }
     if (!visualize && this.isCoordinator() && session.group && this.busy !== id && !this.agents.groupRuns.has(id)) {
       const targets = groupChats.directRecipients(this.agents, session, { text, fileMessage, agentReply, routineRun });
-      if (targets) return groupChats.dispatch(this, session, targets, { text, images, fileMessage });
+      if (targets) return groupChats.dispatch(this, session, targets, { text, images, fileMessage, spoken });
     }
     // Typing stop while bots reply in a group ends their discussion, like the Stop button.
     if (session.group && this.agents?.groupRuns.has(id) && !agentReply && /^stop[.!]?$/i.test(text.trim())) {
@@ -1231,7 +1289,7 @@ class Controller extends EventEmitter {
       session.queuePaused = false; delete session.limitResume;
       const entry = { id: randomUUID(), text, images, mode: mode || this.data.settings.mode, task, agentReply, agentReplyCancelled,
         ...(fileMessage ? { fileMessage } : {}), ...(contextText ? { contextText } : {}),
-        ...(visualize ? { visualize: true } : {}), ...(overrideModel ? { overrideModel: true } : {}),
+        ...(visualize ? { visualize: true } : {}), ...(overrideModel ? { overrideModel: true } : {}), ...(spoken ? { spoken: true } : {}),
         ...(session.delegation && !session.delegation.delivered ? { assignmentRevision: session.delegation.revision || 1 } : {}),
         ...(agentResult ? { agentResult } : {}), ...(agentMail ? { agentMail } : {}), ...(wikiTaskId ? { wikiTaskId } : {}),
         ...(routineRun ? { routineRun } : {}) };
@@ -1262,7 +1320,7 @@ class Controller extends EventEmitter {
     if (session.userTurn && !failover)
       this.scanAfterUserTurn(session, text);
     if (this.isCoordinator() && !hubStronger && !visualize)
-      return this.sendCoordinator(session, { text, images, fileMessage, mode: chosenMode, agentReply, agentReplyCancelled, agentResult, agentMail, routineRun, effort: hubAsked });
+      return this.sendCoordinator(session, { text, images, fileMessage, mode: chosenMode, agentReply, agentReplyCancelled, agentResult, agentMail, routineRun, effort: hubAsked, spoken });
     const assigned = !!session.delegation && this.agents?.executionText(session.delegation) === text;
     const originalRequest = assigned ? this.agents.requestFor(session.delegation) : null;
     const routingText = originalRequest?.text || text;
@@ -1306,7 +1364,8 @@ class Controller extends EventEmitter {
       // The bot's own context size, tokens, time and cost from its last turn (controller/usage-meter.cjs).
       + (!visualize ? usageMeterNote(session) : '')
       // Files the user put back with /undo since the bot's last turn.
-      + this.takeUndoNote(session);
+      + this.takeUndoNote(session)
+      + (spoken ? SPOKEN_NOTE : '');
     session.pendingMessage = {
       ...(contextText || effortNote ? { contextText: effortNote + contextText } : {}),
       id: clientId, clientId, type: 'userMessage', pending: true, createdAt: Date.now(),
@@ -1719,7 +1778,7 @@ class Controller extends EventEmitter {
     const currentDeliveryId = session.pendingMessage?.deliveryId || null;
     const from = session[lastKey] ? session.items.findIndex(i => i.id === session[lastKey]) + 1 : 0;
     const seenHistory = new Set(session[historyKey] || []);
-    const history = session.items.filter((item, index) => (index >= from || (item.delegatedFrom && !seenHistory.has(item.id))) &&
+    const history = session.items.filter((item, index) => (index >= from || ((item.delegatedFrom || item.liveVoice) && !seenHistory.has(item.id))) &&
       !(currentDeliveryId && item.type === 'agentResult' && item.deliveryId === currentDeliveryId));
     const contextText = session.pendingMessage?.contextText || '';
     const numbered = this.jevImageAssist() ? imageNumbers(session) : null;
@@ -2035,7 +2094,7 @@ class Controller extends EventEmitter {
         session[lastKey] = session.items.at(-1)?.id;
         session[backend + 'TurnEndedAt'] = Date.now();
         if (!noTools) session[backend + 'InstructionHash'] = instructionHash;
-        session[historyKey] = [...new Set([...seenHistory, ...history.filter(item => item.delegatedFrom).map(item => item.id)])];
+        session[historyKey] = [...new Set([...seenHistory, ...history.filter(item => item.delegatedFrom || item.liveVoice).map(item => item.id)])];
       }
       else if ((outcome.status === 'interrupted' || outcome.limit || outcome.preserveSession) && session[sessionKey]) {
         // A usage limit or Stop ends the turn, not the CLI's session, which it saved. Dropping the link made the next turn
@@ -2197,7 +2256,7 @@ class Controller extends EventEmitter {
           this.changed();
         };
         const sent = this.forModel(session, session.routes?.at(-1), message.text, message.images);
-        await this.liveInput({ ...message, ...sent, text: this.stepNote(session, message) + sent.text }, { steer: action === 'steer' && !!this.liveInputCaps?.liveSteer, written });
+        await this.liveInput({ ...message, ...sent, text: (message.spoken ? SPOKEN_NOTE : '') + this.stepNote(session, message) + sent.text }, { steer: action === 'steer' && !!this.liveInputCaps?.liveSteer, written });
         this.recordLiveMessage(session, message, activeTask);
         delete session.items.find(entry => entry.clientId === message.id)?.pendingDelivery;
       } else if (action === 'steer' && session.activeProvider === 'claude-cli' && !this.isCoordinator()) {
@@ -2211,7 +2270,7 @@ class Controller extends EventEmitter {
         const sent = this.forModel(session, session.routes?.at(-1), message.text, message.images);
         await this.client.call('turn/steer', {
           threadId: session.threadId, expectedTurnId: turnId, clientUserMessageId: message.id,
-          input: [{ type: 'text', text: this.stepNote(session, message) + sent.text, text_elements: [] }, ...sent.images.map(url => ({ type: 'image', url }))],
+          input: [{ type: 'text', text: (message.spoken ? SPOKEN_NOTE : '') + this.stepNote(session, message) + sent.text, text_elements: [] }, ...sent.images.map(url => ({ type: 'image', url }))],
         });
         if (!session.items.some(i => i.clientId === message.id)) {
           session.items.push({

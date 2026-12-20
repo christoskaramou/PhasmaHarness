@@ -12,7 +12,7 @@
   function renderDictation() {
     if (record && record.state === 'listening' && record.sessionId !== selectedId) stopForNavigation();
     const busy = record && record.state !== 'idle';
-    button.disabled = submitting || readingImages || changingPermissions || !info?.supported || record?.state === 'transcribing';
+    button.disabled = submitting || readingImages || changingPermissions || !info?.supported || record?.state === 'transcribing' || !!window.HarnessVoice?.active();
     button.setAttribute('aria-pressed', String(!!busy));
     const firstUse = info?.firstUse ? ` · first use downloads a ${info.download} speech model` : '';
     button.title = busy ? 'Stop dictation' : info?.supported ? `Dictate locally with Whisper · ${info.language}${firstUse}`
@@ -25,29 +25,38 @@
     status.textContent = busy ? progress || ({ listening, stopping: 'Finishing…', transcribing: 'Writing it down…' }[record.state] || '') : '';
   }
 
-  // The microphone at its own rate, turned into 16 kHz mono by the PCM worklet; blocks collect until Stop.
-  async function startCapture() {
+  // The microphone at its own rate, turned into 16 kHz mono by the PCM worklet, which hands over its blocks one by one.
+  // Voice mode (ui/voice.js) listens the same way.
+  async function openMicrophone(onBlock) {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
     try {
       const context = new AudioContext();
       await context.audioWorklet.addModule('pcm-capture.js');
       const node = new AudioWorkletNode(context, 'pcm-capture');
-      const blocks = [];
-      node.port.onmessage = event => blocks.push(event.data);
+      node.port.onmessage = event => onBlock(event.data);
       context.createMediaStreamSource(stream).connect(node);
       node.connect(context.destination);
       await context.resume();
-      return { stream, context, blocks, limit: setTimeout(stopForNavigation, MAX_MS) };
+      return { stream, context, close() {
+        stream.getTracks().forEach(track => track.stop());
+        context.close().catch(() => {});
+      } };
     } catch (error) {
       stream.getTracks().forEach(track => track.stop());
       throw error;
     }
   }
 
+  // Blocks collect until Stop.
+  async function startCapture() {
+    const blocks = [];
+    const microphone = await openMicrophone(block => blocks.push(block));
+    return { microphone, blocks, limit: setTimeout(stopForNavigation, MAX_MS) };
+  }
+
   function closeCapture(current) {
     clearTimeout(current.limit);
-    current.stream.getTracks().forEach(track => track.stop());
-    current.context.close().catch(() => {});
+    current.microphone.close();
   }
 
   // Ends the recording and returns its samples as one 16-bit PCM buffer, cut to five minutes so blocks still arriving
@@ -68,19 +77,24 @@
     return pcm.buffer;
   }
 
+  // Words join the draft of the chat they were said in, also when another chat is open by now.
+  function addWords(sessionId, text) {
+    const here = draftKey() === sessionId;
+    const before = here ? $('#prompt').value : drafts.get(sessionId) || '';
+    const after = before + (before && !/\s$/.test(before) ? ' ' : '') + text;
+    drafts.set(sessionId, after);
+    if (here) { $('#prompt').value = after; updatePreview(); }
+    if (after.length > $('#prompt').maxLength)
+      notify(new Error('Your dictation reached the message limit. All words are kept in its draft; shorten it before sending.'));
+  }
+
   function receive(event) {
     if (!record || event.id !== record.id) return;
     if (event.sessionId !== record.sessionId) return;
     if (event.type === 'text') {
       if (!Number.isInteger(event.sequence) || event.sequence <= record.sequence || typeof event.text !== 'string') return;
       record.sequence = event.sequence;
-      const here = draftKey() === event.sessionId;
-      const before = here ? $('#prompt').value : drafts.get(event.sessionId) || '';
-      const after = before + (before && !/\s$/.test(before) ? ' ' : '') + event.text;
-      drafts.set(event.sessionId, after);
-      if (here) { $('#prompt').value = after; updatePreview(); }
-      if (after.length > $('#prompt').maxLength)
-        notify(new Error('Your dictation reached the message limit. All words are kept in its draft; shorten it before sending.'));
+      addWords(event.sessionId, event.text);
     } else if (event.type === 'state') {
       record.progress = event.progress || null;
       // Main asks for the audio when the window is hidden or loses focus.
@@ -161,7 +175,7 @@
   document.addEventListener('focusin', event => {
     if (event.target.closest('dialog')) stopForNavigation();
   });
-  window.HarnessDictation = { render: renderDictation, finish, stopForNavigation, active: () => !!record && record.state !== 'idle' };
+  window.HarnessDictation = { render: renderDictation, openMicrophone, addWords, finish, stopForNavigation, active: () => !!record && record.state !== 'idle' };
   api.onVoice(receive);
   api.voiceInfo().then(value => { info = value; renderDictation(); }).catch(error => {
     info = { supported: false, reason: error.message }; renderDictation();

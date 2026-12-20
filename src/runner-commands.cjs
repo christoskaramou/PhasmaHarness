@@ -1,15 +1,15 @@
 function assertRunnerOpen(agents, name) {
-  if (agents.closing && !['bootstrap', 'runnerInfo', 'stop', 'voiceStop', 'stopArtifactRun', 'stopDownloads', 'diagnostics', 'updateStatus'].includes(name))
+  if (agents.closing && !['bootstrap', 'runnerInfo', 'stop', 'voiceStop', 'voiceLiveStop', 'stopArtifactRun', 'stopDownloads', 'diagnostics', 'updateStatus'].includes(name))
     throw new Error('The runner is stopping or updating. Reopen Harness when it finishes.');
 }
 
 // You watch a sub-bot's chat; its work comes from the bot that made it.
 const WATCH_ONLY = 'This bot works for the bot that made it; only that bot gives it work.';
 
-function registerRunnerCommands(handle, { runner, ask, normalizeImage, openFolder, stopDownloads, linkShell }) {
+function registerRunnerCommands(handle, { runner, ask, normalizeImage, openFolder, stopDownloads, linkShell, voiceOwner = () => 'desktop' }) {
   const { controller, agents, documents, updater } = runner;
   const register = handle;
-  const chatMutations = new Set(['create', 'permissions', 'rename', 'setGoal', 'requestReview', 'visualize', 'archive', 'deleteSession', 'queuedMessage', 'compact', 'clearConversation']);
+  const chatMutations = new Set(['create', 'permissions', 'rename', 'setGoal', 'requestReview', 'visualize', 'archive', 'deleteSession', 'queuedMessage', 'compact', 'clearConversation', 'undoTurn', 'trustWorkspace']);
   handle = (name, handler) => register(name, (...args) => {
     if (chatMutations.has(name)) {
       const agentId = name === 'create' ? args[2] : name === 'clearConversation' ? args[0]
@@ -59,6 +59,37 @@ function registerRunnerCommands(handle, { runner, ask, normalizeImage, openFolde
   handle('renameHub', name => agents.renameHub(name));
   handle('saveGroup', value => agents.saveGroup(value));
   handle('readDocument', value => documents.read(value));
+  // Voice mode: this computer listens and speaks, also for a phone, which records and plays. The desktop window's own
+  // recordings are in main.cjs; a phone hands over one utterance at a time (voiceHear).
+  handle('voiceInfo', () => runner.voice.info());
+  handle('voicePrepare', () => runner.voice.warm());
+  handle('voiceHear', (audio, options) => runner.voice.hear(audio, { words: options?.words, language: options?.language }));
+  handle('voicePlan', value => runner.liveVoice.plan({ agentId: value?.agentId, sessionId: value?.sessionId, mode: value?.mode }));
+  handle('voiceLiveStatus', () => runner.liveVoice.status());
+  handle('voiceLiveStart', value => {
+    if (!value || typeof value !== 'object' || Array.isArray(value) || typeof value.sessionId !== 'string' || !value.sessionId)
+      throw new Error('Choose an active chat.');
+    const worker = agents.owner(value.sessionId);
+    if (agents.isSubBot(agents.profile(worker.agentId)))
+      throw new Error(WATCH_ONLY);
+    const session = worker.session(value.sessionId);
+    if (session.archived)
+      throw new Error('Choose an active chat.');
+    return runner.liveVoice.start({
+      id: value.id,
+      agentId: value.agentId,
+      sessionId: session.id,
+      mode: value.mode,
+      language: value.language,
+      voice: value.voice,
+      owner: voiceOwner(),
+    });
+  });
+  handle('voiceLiveAudio', (id, audio) => runner.liveVoice.sendAudio(id, audio, { owner: voiceOwner() }));
+  handle('voiceLiveStop', id => runner.liveVoice.stop(id, { owner: voiceOwner() }));
+  handle('speechInfo', () => runner.speech.info());
+  handle('speechPrepare', () => runner.speech.prepare());
+  handle('speechSay', value => runner.speech.say(value));
   handle('deleteAgent', id => agents.deleteAgent(id));
   // shortcut: chat links resolve against the selected chat's workspace, so a relative path in a worker's result shown in Hub
   // resolves against Hub's; pass the result's agent if that turns out to matter.
@@ -125,7 +156,7 @@ function registerRunnerCommands(handle, { runner, ask, normalizeImage, openFolde
       assertRunnerOpen(agents, 'send');
       if (agents.owner(message.id) !== worker) throw new Error('This chat changed before submission. Open it again.');
       // A routine marker comes only from the scheduler, never from the UI.
-      return worker.send({ ...message, images: normalized, routineRun: null });
+      return worker.send({ ...message, images: normalized, routineRun: null, spoken: message.spoken === true });
     } finally { preparing.delete(request); }
   });
   handle('stop', id => {

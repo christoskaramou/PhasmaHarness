@@ -51,6 +51,8 @@
     { id: 'attach', text: 'Paste images or files into the message box, or use +, to attach PDFs, Word files, code or images (up to four per message).' },
     { id: 'dictation', when: desktop,
       text: 'Press the microphone to dictate in English or Greek. Start talking when it says "Listening…"; your words appear after you stop.' },
+    { id: 'voice-mode',
+      text: 'Press the sound-wave button beside Send to talk with a chat: it sends what you say when you stop talking and reads its replies aloud. Talk over a reply to stop it.' },
     { id: 'suggestions', when: () => state.settings.replySuggestions !== false,
       text: 'When grey text appears after an answer, press → to take it as your next message.' },
     { id: 'routines', text: 'Ask a bot to do something on a schedule, for example "every weekday at 8:00, summarise new commits". It runs in that chat as a routine; it can also run once, or after each new commit.' },

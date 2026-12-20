@@ -980,8 +980,10 @@ async function selectAgent(id, groupId = null, record = true) {
     }
   }
   window.HarnessDictation?.stopForNavigation();
+  const nextId = groupId || fleetState.agentStates?.[id]?.conversationId || null;
+  if (id !== selectedAgent || nextId !== selectedId) window.HarnessVoice?.end();
   drafts.set(draftKey(), $('#prompt').value);
-  selectedAgent = id; selectedId = groupId || fleetState.agentStates?.[id]?.conversationId || null; draftAccess = null; shownRequest = null;
+  selectedAgent = id; selectedId = nextId; draftAccess = null; shownRequest = null;
   sentHistory = null; sentHistoryIndex = -1;
   $('#prompt').value = drafts.get(draftKey()) || '';
   applyState(fleetState);
@@ -1007,6 +1009,8 @@ function showPhoneChat() {
 }
 
 $('#phone-back').onclick = () => {
+  window.HarnessDictation?.stopForNavigation();
+  window.HarnessVoice?.end();
   if (phoneChatEntry)
     history.back();
   else
@@ -1014,8 +1018,11 @@ $('#phone-back').onclick = () => {
 };
 addEventListener('popstate', () => {
   phoneChatEntry = false;
-  if (phoneLayout.matches)
+  if (phoneLayout.matches) {
+    window.HarnessDictation?.stopForNavigation();
+    window.HarnessVoice?.end();
     document.body.classList.add('phone-list');
+  }
 });
 if (phoneLayout.matches)
   document.body.classList.add('phone-list');
@@ -1954,8 +1961,20 @@ $('#agent-cards').onclick = agentAction;
 const agentMenu = $('#agent-menu');
 let agentMenuOpener;
 function closeAgentMenu(restoreFocus = false) {
-  agentMenu.hidePopover();
+  if (agentMenu.matches(':popover-open')) agentMenu.hidePopover();
   if (restoreFocus) agentMenuOpener?.focus();
+}
+function canClearAgent(id) {
+  const profile = (state.agents || [{ id: 'main' }]).find(agent => agent.id === id);
+  return !!profile && !isSubBot(profile);
+}
+function clearAgentDisabled(id) {
+  const profile = state.agents?.find(agent => agent.id === id);
+  const worker = fleetState?.agentStates?.[id] || (id === selectedAgent ? state : null);
+  const execution = fleetState?.executionStates?.[id];
+  const conversationId = worker?.conversationId ?? (id === selectedAgent && !current()?.group ? selectedId : null);
+  return !conversationId || !!profile?.busy || !!worker?.requests?.length || !!execution?.busy || !!execution?.requests?.length
+    || deletingAgent || (id === selectedAgent && (submitting || readingImages || changingPermissions));
 }
 // An Auto effort mode's label: its model, then Auto effort.
 function autoEffortLabel(mode) {
@@ -1984,7 +2003,7 @@ function confirmGroupDelete(session) {
 
 function agentContextMenu(event) {
   const entry = event.target.closest('.agent-nav, .agent-card');
-  // Group rows carry their own options; bot rows mirror their Overview card's actions.
+  // Group rows carry their own options; bot rows mirror their Overview card's actions plus Clear chat.
   const group = entry?.dataset.group;
   const id = group ? null : entry?.dataset.agent || entry?.querySelector('button[data-agent]')?.dataset.agent;
   if (!id && !group) return;
@@ -1994,9 +2013,13 @@ function agentContextMenu(event) {
     ? [{ action: 'open' }, { action: 'edit' }, { action: 'delete', disabled: replying }]
     : [...$('#agent-cards').querySelectorAll('button[data-agent]')].filter(button => button.dataset.agent === id)
       .map(button => ({ action: button.dataset.action, disabled: button.disabled }));
+  if (!group && canClearAgent(id)) {
+    const insertAt = actions.findIndex(item => item.action === 'delete' || item.action === 'stop');
+    actions.splice(insertAt < 0 ? actions.length : insertAt, 0, { action: 'clear', disabled: clearAgentDisabled(id) });
+  }
   closeAgentMenu();
   agentMenuOpener = entry.matches('button') ? entry : entry.querySelector('button[data-agent]');
-  const labels = { open: 'Open', alerts: 'Notifications', log: 'Open activity log', rename: 'Rename', edit: 'Edit', stop: 'Stop', delete: 'Delete' };
+  const labels = { open: 'Open', alerts: 'Notifications', log: 'Open activity log', rename: 'Rename', edit: 'Edit', clear: 'Clear chat', stop: 'Stop', delete: 'Delete' };
   agentMenu.replaceChildren(...actions.map(({ action, disabled }) => {
     const item = element('button', 'agent-menu-item', labels[action]);
     item.type = 'button'; item.tabIndex = -1; item.setAttribute('role', 'menuitem');
@@ -2028,9 +2051,28 @@ agentMenu.addEventListener('click', event => {
     else selectAgent('main', session.id).catch(notify);
     return;
   }
+  if (item.dataset.action === 'clear') {
+    closeAgentMenu(true);
+    clearConversation(item.dataset.agent).catch(notify);
+    return;
+  }
   const target = [...$('#agent-cards').querySelectorAll('button[data-agent]')].find(button => button.dataset.agent === item.dataset.agent && button.dataset.action === item.dataset.action && !button.disabled);
   closeAgentMenu(true); target?.click();
 });
+// Manual popover: on Linux Chromium fires contextmenu on right mouse-down, so popover="auto" light-dismisses
+// the menu on the matching right mouse-up unless the pointer moved onto the menu first.
+document.addEventListener('pointerdown', event => {
+  if (agentMenu.matches(':popover-open') && !agentMenu.contains(event.target)) closeAgentMenu();
+}, true);
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && agentMenu.matches(':popover-open')) {
+    event.preventDefault(); event.stopPropagation(); closeAgentMenu(true);
+  }
+}, true);
+document.addEventListener('beforetoggle', event => {
+  if (event.newState === 'open' && event.target !== agentMenu && event.target !== savedPopup && agentMenu.matches(':popover-open')) closeAgentMenu();
+}, true);
+agentMenu.addEventListener('contextmenu', event => event.preventDefault());
 agentMenu.addEventListener('keydown', event => {
   const items = [...agentMenu.querySelectorAll('button:not(:disabled)')];
   const index = items.indexOf(document.activeElement);
@@ -4431,6 +4473,7 @@ function renderMessages(session, { scroll = true } = {}) {
 async function selectSession(id) {
   if (submitting || readingImages || changingPermissions) return;
   window.HarnessDictation?.stopForNavigation();
+  if (id !== selectedId) window.HarnessVoice?.end();
   sentHistory = null; sentHistoryIndex = -1;
   drafts.set(draftKey(), $('#prompt').value);
   selectedId = id; $('#prompt').value = drafts.get(draftKey()) || '';
@@ -4445,6 +4488,7 @@ let attachButtonState = null;
 let sendButtonIconReady = false;
 function renderSendButton() {
   window.HarnessDictation?.render();
+  window.HarnessVoice?.render();
   const hasDraft = !!$('#prompt').value.trim() || attachedImages().length > 0 || attachedFiles().length > 0;
   const busyHere = !!selectedId && (state?.busy === selectedId || !!current()?.groupTurn);
   const attach = $('#attach-files');
@@ -4613,17 +4657,31 @@ function missingMessage(text) {
 function slashCommand(text) {
   return text.trim() === '/' ? 'help' : text.trim().match(/^\/([a-z][\w-]*)(?:\s|$)/i)?.[1].toLowerCase();
 }
-async function clearConversation() {
-  const agentId = selectedAgent, key = draftKey();
-  const groupId = current()?.group ? selectedId : undefined;
+async function clearConversation(targetAgentId = null) {
+  const fromMenu = targetAgentId !== null;
+  const agentId = fromMenu ? targetAgentId : selectedAgent;
+  const groupId = !fromMenu && current()?.group ? selectedId : undefined;
+  const worker = fleetState?.agentStates?.[agentId] || (agentId === selectedAgent ? state : null);
+  const newKey = agentId === 'main' ? 'new' : `new:${agentId}`;
+  const key = groupId || worker?.conversationId || (fromMenu ? newKey : draftKey());
   const result = await api.clearConversation(agentId, groupId);
   if (!result.cleared) return false;
-  drafts.delete(key); imageDrafts.delete(key); fileDrafts.delete(key);
-  // The fresh chat starts empty; a group keeps its draft key for the old chat, so runCommand would not empty the box.
-  $('#prompt').value = '';
-  sentHistory = null; sentHistoryIndex = -1; draftAccess = null;
-  if (groupId) selectedId = result.sessionId;
-  applyState(result.state); renderImages(); updatePreview();
+  const keys = new Set([key, ...(groupId ? [] : [newKey]), ...(result.sessionId ? [result.sessionId] : [])]);
+  const clearDrafts = () => {
+    for (const draft of keys) { drafts.delete(draft); imageDrafts.delete(draft); fileDrafts.delete(draft); }
+  };
+  const viewingCleared = groupId ? (!fromMenu || selectedId === groupId) : (selectedAgent === agentId && !current()?.group);
+  if (viewingCleared) {
+    window.HarnessVoice?.end();
+    // The fresh chat starts empty; a group keeps its draft key for the old chat, so runCommand would not empty the box.
+    $('#prompt').value = '';
+    sentHistory = null; sentHistoryIndex = -1; draftAccess = null;
+    if (groupId) selectedId = result.sessionId;
+  }
+  clearDrafts();
+  applyState(result.state);
+  clearDrafts();
+  if (viewingCleared) { renderImages(); updatePreview(); }
 }
 const COMMANDS = {
   help: { description: 'Show available commands.', run: () => $('#commands-dialog').showModal() },
@@ -4631,7 +4689,7 @@ const COMMANDS = {
     if (!selectedId) throw new Error('Start a conversation before compacting.');
     return api.compact(selectedId);
   } },
-  clear: { description: 'Start fresh after confirmation; archive the current chat locally.', run: clearConversation },
+  clear: { description: 'Start fresh after confirmation; archive the current chat locally.', run: () => clearConversation() },
   stop: { description: 'Stop this agent and the sub-bots working for it.', run: async () => {
     const working = !$('#working').hidden;
     const result = await stopBot();
@@ -5601,7 +5659,7 @@ $('#composer').addEventListener('submit', async event => {
     // Not awaited: a Claude or Cursor send resolves only when its turn ends, which kept the composer locked. The main
     // process marks the session busy before it yields, so the next message sent meanwhile is queued, not doubled.
     const id = selectedId;
-    api.send({ id, text, images, files, mode: currentMode(), task: 'on' }).catch(error => restoreDraft(id, text, images, error, files));
+    api.send({ id, text, images, files, mode: currentMode(), task: 'on', spoken: !!window.HarnessVoice?.active() }).catch(error => restoreDraft(id, text, images, error, files));
   } catch (error) { restoreDraft(selectedId, text, images, error, files); }
   finally { submitting = false; render(); }
 });
@@ -5964,6 +6022,14 @@ $('#settings').onclick = async () => {
   $('#settings-chat-steps').value = state.settings.hideSteps === false ? 'off' : 'on';
   $('#settings-cold-start-minutes').value = state.settings.coldStartMinutes ?? 30;
   $('#settings-cold-start-percent').value = state.settings.coldStartPercent ?? 60;
+  const voiceEngine = state.settings.voiceEngine;
+  $('#settings-voice-engine').value = (voiceEngine === 'instant' || voiceEngine === 'auto') ? 'instant' : 'local';
+  $('#settings-voice-live-provider').value = state.settings.voiceLiveProvider === 'openai' ? 'openai' : 'gemini';
+  $('#settings-voice-gemini-name').value = state.settings.voiceGeminiVoice || 'Puck';
+  $('#settings-voice-openai-name').value = state.settings.voiceOpenaiVoice || 'marin';
+  syncVoiceInstantVisibility();
+  $('#voice-key-gemini').value = '';
+  $('#voice-key-openai').value = '';
   $('#settings-show-tips').value = state.settings.showTips === false ? 'off' : 'on';
   for (const [id, key] of Object.entries(ON_SWITCHES))
     $(`#${id}`).value = state.settings[key] === false ? 'off' : 'on';
@@ -5979,7 +6045,116 @@ $('#settings').onclick = async () => {
   if (!$('#panel-connectors').hidden) HarnessConnectors.show();
   loadRunnerSettings();
   loadRemoteSettings();
+  loadVoiceSettings();
 };
+
+function syncVoiceInstantVisibility() {
+  const instant = $('#settings-voice-engine').value === 'instant';
+  const provider = $('#settings-voice-live-provider').value;
+  $('#voice-instant-options').hidden = !instant;
+  $('#voice-gemini-group').hidden = !instant || provider !== 'gemini';
+  $('#voice-openai-group').hidden = !instant || provider !== 'openai';
+}
+
+function renderVoiceKeyStatus(status) {
+  const keys = status?.keys || {};
+  for (const provider of ['gemini', 'openai']) {
+    const entry = keys[provider] || {};
+    $(`#voice-key-${provider}-status`).textContent = entry.source === 'voice' ? 'Saved'
+      : entry.configured ? 'Using provider key'
+      : 'Not set';
+    $(`#voice-key-${provider}-remove`).disabled = entry.source !== 'voice';
+  }
+}
+
+async function loadVoiceSettings() {
+  $('#voice-key-gemini-row').hidden = !!api.remote;
+  $('#voice-key-openai-row').hidden = !!api.remote;
+  const status = typeof api.voiceLiveStatus === 'function'
+    ? await api.voiceLiveStatus().catch(() => null)
+    : null;
+  if (!state.settings.voiceEngine && !$('#settings-voice-engine').dataset.saving) {
+    $('#settings-voice-engine').value = 'local';
+  }
+  if ((!state.settings.voiceLiveProvider || state.settings.voiceLiveProvider === 'auto') && !$('#settings-voice-live-provider').dataset.saving) {
+    const hasGemini = !!status?.keys?.gemini?.configured;
+    const hasOpenai = !!status?.keys?.openai?.configured;
+    $('#settings-voice-live-provider').value = hasOpenai && !hasGemini ? 'openai' : 'gemini';
+  }
+  syncVoiceInstantVisibility();
+  if (!api.remote) renderVoiceKeyStatus(status);
+}
+
+$('#settings-voice-engine').onchange = async () => {
+  const control = $('#settings-voice-engine');
+  syncVoiceInstantVisibility();
+  if (control.dataset.saving) return;
+  await saveSetting(control, 'voiceEngine', control.value);
+  syncVoiceInstantVisibility();
+  window.HarnessVoice?.refresh?.();
+};
+
+$('#settings-voice-live-provider').onchange = async () => {
+  const control = $('#settings-voice-live-provider');
+  syncVoiceInstantVisibility();
+  if (control.dataset.saving) return;
+  await saveSetting(control, 'voiceLiveProvider', control.value);
+  syncVoiceInstantVisibility();
+  window.HarnessVoice?.refresh?.();
+};
+
+for (const [id, key] of [
+  ['settings-voice-gemini-name', 'voiceGeminiVoice'],
+  ['settings-voice-openai-name', 'voiceOpenaiVoice'],
+]) {
+  $(`#${id}`).onchange = async () => {
+    const control = $(`#${id}`);
+    if (control.dataset.saving) return;
+    await saveSetting(control, key, control.value);
+    window.HarnessVoice?.refresh?.();
+  };
+}
+
+for (const provider of ['gemini', 'openai']) {
+  $(`#voice-key-${provider}-save`).onclick = async () => {
+    const input = $(`#voice-key-${provider}`);
+    const saveButton = $(`#voice-key-${provider}-save`);
+    const removeButton = $(`#voice-key-${provider}-remove`);
+    const key = input.value.trim();
+    if (!key) { input.focus(); return; }
+    input.value = '';
+    saveButton.disabled = removeButton.disabled = true;
+    try {
+      const status = await api.voiceKey(provider, key);
+      renderVoiceKeyStatus(status);
+      showSaved($('#settings-dialog'));
+      window.HarnessVoice?.refresh?.();
+    } catch (error) {
+      notify(error);
+      await loadVoiceSettings();
+    } finally {
+      saveButton.disabled = false;
+    }
+  };
+  $(`#voice-key-${provider}-remove`).onclick = async () => {
+    const input = $(`#voice-key-${provider}`);
+    const saveButton = $(`#voice-key-${provider}-save`);
+    const removeButton = $(`#voice-key-${provider}-remove`);
+    input.value = '';
+    saveButton.disabled = removeButton.disabled = true;
+    try {
+      const status = await api.voiceKey(provider, null);
+      renderVoiceKeyStatus(status);
+      showSaved($('#settings-dialog'));
+      window.HarnessVoice?.refresh?.();
+    } catch (error) {
+      notify(error);
+      await loadVoiceSettings();
+    } finally {
+      saveButton.disabled = false;
+    }
+  };
+}
 
 async function loadRunnerSettings() {
   const control = $('#settings-runner-start');
@@ -6201,9 +6376,11 @@ async function saveSetting(control, key, value, agentId = selectedAgent) {
   } catch (error) {
     if (agentId === selectedAgent) {
       const saved = ((key === 'workspace' || key === 'access') ? current()?.[key] ?? state.settings[key] : state.settings[key])
-        ?? { effortCap: 'high', contextRanking: 'local', toolSelection: 'off',
- showTips: true, hideSteps: true, ...Object.fromEntries(Object.values(ON_SWITCHES).map(name => [name, true])) }[key];
-      control.value = typeof value === 'boolean' ? (saved ? 'on' : 'off') : String(saved ?? '');
+        ?? { effortCap: 'high', contextRanking: 'local', toolSelection: 'off', voiceEngine: 'local',
+          voiceLiveProvider: 'gemini', voiceGeminiVoice: 'Puck', voiceOpenaiVoice: 'marin',
+          showTips: true, hideSteps: true, ...Object.fromEntries(Object.values(ON_SWITCHES).map(name => [name, true])) }[key];
+      const normalized = key === 'voiceEngine' && saved === 'auto' ? 'instant' : saved;
+      control.value = typeof value === 'boolean' ? (normalized ? 'on' : 'off') : String(normalized ?? '');
       control.onchange?.();
     }
     $('#settings-save-status').textContent = 'Change could not be saved.';

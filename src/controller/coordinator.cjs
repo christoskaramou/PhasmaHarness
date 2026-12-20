@@ -8,6 +8,7 @@ const { hubEffortAllowed, EFFORT_ORDER } = require('../routing/effort-cap.cjs');
 const { parseAutoEffort, autoEffortMode } = require('../../ui/agent-state.js');
 const { capabilities } = require('../providers/capabilities.cjs');
 const { asksForStronger } = require('../routing/smart-router.cjs');
+const { SPOKEN_NOTE } = require('../speech.cjs');
 
 // History summaries: Codex and the CLIs run frontier models with large contexts, so they take ~32k-token chunks, four at a
 // time; API and local models keep 16k-character chunks (a local model may have a small context). A 1.5M-character chat
@@ -432,7 +433,7 @@ module.exports = {
   },
 
   // effort: as coordinatorChoice takes it (undefined: nothing read the message).
-  async sendCoordinator(session, { text, images, fileMessage, mode, agentReply, agentReplyCancelled, agentResult, agentMail, routineRun = null, effort = undefined }) {
+  async sendCoordinator(session, { text, images, fileMessage, mode, agentReply, agentReplyCancelled, agentResult, agentMail, routineRun = null, effort = undefined, spoken = false }) {
     const abort = new AbortController(), turnId = randomUUID();
     let reviewingResult = false, resultMessage;
     this.coordinatorAbort = abort; this.smartRouter.abort = abort; this.busy = session.id; this.activeTurns.set(session.id, turnId);
@@ -483,7 +484,7 @@ module.exports = {
       if (session.group) context.group = { name: session.title, owner: this.agents.hubName(), members: groupChats.members(this.agents, session),
         note: 'Answer as the Hub unless a task needs a helper. Group membership grants no additional access. Do not broadcast messages to every member.' };
       context.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
-      if (effortNote) context.harnessNote = effortNote;
+      if (effortNote || spoken) context.harnessNote = [effortNote, spoken ? SPOKEN_NOTE.trim() : null].filter(Boolean).join('\n');
       // The chat's /goal, like a worker's (controller.send): only with the user's own turns.
       if (session.goal && !agentReply && !agentMail && !agentResult && !routineRun)
         context.pinnedGoal = { goal: session.goal, note: 'Standing context the user pinned with /goal: work toward it, but the current request takes priority. Do not restate the goal.' };

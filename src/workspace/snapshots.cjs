@@ -25,6 +25,22 @@ function cleanEnv() {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
 }
 
+// True if any existing segment between root and full (inclusive) is a symbolic link, or any existing parent is not a directory.
+function hasSymlinkPath(root, full) {
+  const rel = path.relative(root, full);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return true;
+  const parts = rel.split(path.sep);
+  let cursor = root;
+  for (let i = 0; i < parts.length; i++) {
+    cursor = path.join(cursor, parts[i]);
+    let stat;
+    try { stat = fs.lstatSync(cursor); } catch { return false; }
+    if (stat.isSymbolicLink()) return true;
+    if (i < parts.length - 1 && !stat.isDirectory()) return true;
+  }
+  return false;
+}
+
 class Snapshots {
   constructor(directory) {
     this.directory = directory;
@@ -73,7 +89,7 @@ class Snapshots {
     let files = 0, bytes = 0;
     for (const file of fresh) {
       let size;
-      try { size = fs.statSync(path.join(repo.root, file)).size; } catch { continue; }
+      try { size = fs.lstatSync(path.join(repo.root, file)).size; } catch { continue; }
       if (size > MAX_FILE_BYTES) large.push(file);
       else { files++; bytes += size; }
     }
@@ -145,11 +161,16 @@ class Snapshots {
       const restored = [], removed = [], skipped = [];
       for (const change of changes) {
         const full = path.resolve(repo.root, change.path);
-        if (path.relative(repo.root, full).startsWith('..') || path.isAbsolute(path.relative(repo.root, full))) { skipped.push(change.path); continue; }
+        const rel = path.relative(repo.root, full);
+        if (rel.startsWith('..') || path.isAbsolute(rel) || hasSymlinkPath(repo.root, full)) { skipped.push(change.path); continue; }
         if (change.before === NONE) { fs.rmSync(full, { force: true }); removed.push(change.path); continue; }
         if (change.beforeMode === '120000' || change.beforeMode === '160000') { skipped.push(change.path); continue; }
         const bytes = await this.git(repo, ['cat-file', 'blob', change.before], { buffer: true });
-        fs.mkdirSync(path.dirname(full), { recursive: true });
+        const parent = path.dirname(full);
+        fs.mkdirSync(parent, { recursive: true });
+        const realParent = fs.realpathSync(parent);
+        const parentRel = path.relative(repo.root, realParent);
+        if (parentRel.startsWith('..') || path.isAbsolute(parentRel)) { skipped.push(change.path); continue; }
         fs.writeFileSync(full, bytes);
         if (process.platform !== 'win32') fs.chmodSync(full, change.beforeMode === '100755' ? 0o755 : 0o644);
         restored.push(change.path);

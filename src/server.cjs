@@ -60,13 +60,15 @@ async function startServer({ data, port, origin }) {
       ask: request => requests.getStore()?.ask(request) || Promise.resolve(false),
       normalizeImage: (url, signal) => runner.documents.image(url, signal),
       openFolder: async () => { throw new Error('Download the artifact to open it on this device.'); },
-      stopDownloads: () => remote?.stopDownloads() });
+      stopDownloads: () => remote?.stopDownloads(),
+      voiceOwner: () => requests.getStore()?.client || 'desktop' });
     commands.set('appInfo', () => ({ version: require('../package.json').version, packaged: false }));
     commands.set('runnerInfo', () => ({ status: 'Ready', autostart: { supported: false, enabled: true } }));
     remote = new RemoteRunner({ key: configuration.key(), sessions: value.sessions,
       saveSessions: sessions => configuration.save({ sessions }), snapshot: () => runner.agents.snapshot(),
       artifactDownload: (args, signal) => runner.agents.artifactDownload(args, signal),
-      invoke: (name, args, ask) => requests.run({ ask }, async () => {
+      onDisconnect: key => runner.liveVoice?.stop(undefined, { owner: key }),
+      invoke: (name, args, ask, client) => requests.run({ ask, client }, async () => {
         assertRunnerOpen(runner.agents, name);
         const handler = commands.get(name);
         if (!handler) throw new Error('Use the runner host for this action.');
@@ -75,6 +77,8 @@ async function startServer({ data, port, origin }) {
       }) });
     runner.agents.on('state', state => remote.broadcast('state', state));
     runner.updater.on('state', state => remote.broadcast('update', state));
+    runner.speech.on('event', event => remote.broadcast('voice', event));
+    runner.liveVoice?.on('event', event => remote.broadcast('voice', event));
     await remote.listen(value);
     await runner.initialize();
     configuration.save({ enabled: true, port: value.port, origin: value.origin });

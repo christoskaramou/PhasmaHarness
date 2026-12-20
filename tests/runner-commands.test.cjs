@@ -154,7 +154,7 @@ test('a sub-bot’s chat is watched: sending, the queue, access and new chats ar
   assert.throws(() => commands.get('queuedMessage')('chat', 'message', 'steer'), watchOnly);
   assert.throws(() => commands.get('permissions')('chat', 'danger-full-access'), watchOnly);
   assert.throws(() => commands.get('create')('C:/project', 'danger-full-access', 'sub'), watchOnly);
-  for (const name of ['compact', 'rename', 'archive', 'deleteSession', 'clearConversation'])
+  for (const name of ['compact', 'rename', 'archive', 'deleteSession', 'clearConversation', 'undoTurn', 'trustWorkspace'])
     assert.throws(() => commands.get(name)(name === 'clearConversation' ? 'sub' : 'chat'), watchOnly, name);
   await commands.get('answer')('chat', { id: 'request', decision: 'accept' }, 'sub');
   assert.equal(answered.length, 1, 'approval answers reach the sub-bot');
@@ -171,4 +171,49 @@ test('routineList shows Hub every routine and a bot only its own', () => {
   f.agents.routines = new Routines(f.agents);
   assert.deepEqual(f.call('routineList', 'main').map(r => r.id).sort(), ['a', 'b', 'c']);
   assert.deepEqual(f.call('routineList', 'bot').map(r => [r.id, r.trigger]), [['b', 'daily at 21:00 (UTC)']]);
+});
+
+test('voiceLiveStart, voiceLiveAudio, and voiceLiveStop pass server-side voiceOwner and ignore forged client owner fields', () => {
+  const started = [], audioSent = [], stopped = [];
+  let currentOwner = 'sess-1/client-a';
+  const session = { id: 'chat-1', archived: false };
+  const worker = { agentId: 'main', session: id => { assert.equal(id, 'chat-1'); return session; } };
+  const agents = { closing: false, owner: () => worker, profile: () => null, isSubBot: () => false };
+  const liveVoice = {
+    start: options => { started.push(options); return { fallback: false, id: options.id }; },
+    sendAudio: (id, audio, options) => { audioSent.push([id, audio, options]); return { sent: true }; },
+    stop: (id, options) => { stopped.push([id, options]); return { stopped: true }; },
+  };
+  const commands = new Map();
+  registerRunnerCommands((name, handler) => commands.set(name, handler), {
+    runner: { agents, controller: {}, updater: { state: { status: 'idle' } }, liveVoice },
+    voiceOwner: () => currentOwner,
+  });
+
+  commands.get('voiceLiveStart')({
+    id: 'call-1', agentId: 'main', sessionId: 'chat-1', mode: 'auto', language: 'en', voice: 'Puck',
+    owner: 'desktop', // forged by remote client; must be ignored
+  });
+  assert.equal(started.length, 1);
+  assert.equal(started[0].owner, 'sess-1/client-a');
+  assert.equal(started[0].sessionId, 'chat-1');
+
+  const chunk = new Uint8Array([1, 2, 3, 4]);
+  commands.get('voiceLiveAudio')('call-1', chunk);
+  assert.deepEqual(audioSent, [['call-1', chunk, { owner: 'sess-1/client-a' }]]);
+
+  commands.get('voiceLiveStop')('call-1');
+  assert.deepEqual(stopped, [['call-1', { owner: 'sess-1/client-a' }]]);
+
+  // Default voiceOwner falls back to 'desktop' when omitted.
+  const desktopCommands = new Map();
+  registerRunnerCommands((name, handler) => desktopCommands.set(name, handler), {
+    runner: { agents, controller: {}, updater: { state: { status: 'idle' } }, liveVoice },
+  });
+  desktopCommands.get('voiceLiveStart')({ id: 'call-2', sessionId: 'chat-1', owner: 'forged/remote' });
+  desktopCommands.get('voiceLiveAudio')('call-2', chunk);
+  desktopCommands.get('voiceLiveStop')('call-2');
+  assert.equal(started[1].owner, 'desktop');
+  assert.deepEqual(audioSent[1], ['call-2', chunk, { owner: 'desktop' }]);
+  assert.deepEqual(stopped[1], ['call-2', { owner: 'desktop' }]);
 });

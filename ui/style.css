@@ -2616,6 +2616,26 @@ select:focus-visible {
   margin-top:8px
 }
 
+#panel-general .provider-options {
+  display:block;
+  margin:10px 0 14px;
+  padding:12px;
+  background:transparent;
+  border-color:var(--border)
+}
+
+#panel-general .provider-options label {
+  margin:0 0 10px
+}
+
+#panel-general .provider-options .jev-actions {
+  margin-bottom:10px
+}
+
+#panel-general .provider-options .jev-actions:last-child {
+  margin-bottom:0
+}
+
 #renew-models {
   padding:4px 10px;
   font-size:calc(12px * var(--font-scale,1))
@@ -4159,7 +4179,8 @@ body:has(#job-dialog[open]) main {
   max-height: 30dvh;
 }
 :root .dictation-button[aria-pressed="true"] { color: var(--accent); }
-.dictation-status { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.dictation-status { font-size: calc(12px * var(--font-scale, 1)); color: var(--muted); white-space: nowrap; }
+.dictation-status select { margin-left: 8px; padding: 2px 4px; font-size: inherit; color: var(--muted); background: var(--bg); }
 
 #remote-settings { margin: 16px 0; }
 #remote-settings label { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-top: 12px; }
@@ -4224,6 +4245,7 @@ body:has(#job-dialog[open]) main {
   .composer-controls { gap: 4px; flex-shrink: 1; }
   .composer-bottom .icon-button { min-height: 40px; }
   #permissions { max-width: 90px; }
+  .dictation-status { left: 0; white-space: normal; text-align: right; }
   #messages { margin: 12px auto 0; }
   .messages { padding: 0 12px; }
   .welcome { margin: 32px auto 20px; }
@@ -4261,7 +4283,7 @@ main > header {
   --composer-control-size: 40px;
 }
 
-#attach-files, #usage-widget-toggle, #context-meter, #dictate, #send, #stop {
+#attach-files, #usage-widget-toggle, #context-meter, #dictate, #talk, #send, #stop {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -4357,7 +4379,7 @@ main > header {
 
 .composer-bottom {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) repeat(5, auto);
+  grid-template-columns: auto minmax(0, 1fr) repeat(6, auto);
   align-items: end;
 }
 
@@ -4369,8 +4391,9 @@ main > header {
 .composer textarea { grid-column: 2; width: 100%; align-self: center; }
 .composer-bottom > .usage-widget-wrap { grid-column: 3; flex: none; }
 #dictate { grid-column: 5; }
-#send { grid-column: 6; }
-#stop { grid-column: 7; }
+#talk { grid-column: 6; }
+#send { grid-column: 7; }
+#stop { grid-column: 8; }
 
 .composer-expanded .composer-bottom > * {
   grid-row: 2;
@@ -4387,7 +4410,7 @@ main > header {
   height: .75em;
 }
 
-.composer-access svg, #usage-widget-toggle svg, .context-ring, #dictate svg, #send svg, #stop svg {
+.composer-access svg, #usage-widget-toggle svg, .context-ring, #dictate svg, #talk svg, #send svg, #stop svg {
   width: 15px;
   height: 15px;
 }
@@ -4405,7 +4428,7 @@ main > header {
   align-items: center;
 }
 
-.composer-access, #usage-widget-toggle, #context-meter, #dictate, #send, #stop {
+.composer-access, #usage-widget-toggle, #context-meter, #dictate, #talk, #send, #stop {
   width: var(--composer-small-control-size);
   height: var(--composer-small-control-size);
   min-height: var(--composer-small-control-size);
@@ -4425,8 +4448,8 @@ main > header {
   flex: none;
 }
 
-/* Keep each icon button's hit/hover area separate while matching visible gaps between usage, context, microphone and Send. */
-#usage-widget-toggle, #context-meter, #dictate {
+/* Keep each icon button's hit/hover area separate while matching visible gaps between usage, context, microphone, voice and Send. */
+#usage-widget-toggle, #context-meter, #dictate, #talk {
   width: var(--composer-icon-button-width);
 }
 
@@ -4607,12 +4630,12 @@ main > header {
   }
 }
 
-/* Its own column between the microphone and Send, on touch screens only, so the desktop row keeps its columns. */
+/* Its own column before Send, on touch screens only, so the desktop row keeps its columns. */
 @media (pointer: coarse) {
-  .composer-bottom { grid-template-columns: auto minmax(0, 1fr) repeat(6, auto); }
-  #suggestion-accept { grid-column: 6; }
-  #send { grid-column: 7; }
-  #stop { grid-column: 8; }
+  .composer-bottom { grid-template-columns: auto minmax(0, 1fr) repeat(7, auto); }
+  #suggestion-accept { grid-column: 7; }
+  #send { grid-column: 8; }
+  #stop { grid-column: 9; }
 }
 
 /* A tip on the new-chat screen (ui/tips.js). */

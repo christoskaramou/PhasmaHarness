@@ -53,9 +53,61 @@ app.whenReady().then(async () => {
     window.webContents.send('voice', { ...request, type: 'state', state: 'listening' });
     return { ...request, state: 'listening' };
   });
-  ipcMain.handle('voiceStop', (_event, id) => ({ id, state: 'idle' }));
+  const voiceStops = [];
+  ipcMain.handle('voiceStop', (_event, id) => { voiceStops.push(id); return { id, state: 'idle' }; });
+  // Voice mode: what each utterance is heard as, and the sentences read aloud (a second of silence each).
+  const heard = [], utterances = [], said = [];
+  ipcMain.handle('speechInfo', () => ({ supported: true, voices: ['M1', 'F1'] }));
+  ipcMain.handle('speechPrepare', () => {});
+  ipcMain.handle('speechSay', (_event, value) => { said.push(value); return { pcm: new Int16Array(44100), sampleRate: 44100 }; });
+  const liveKeys = { gemini: null, openai: null };
+  let livePlanOverride = null;
+  const liveStarts = [], liveAudioChunks = [], liveStops = [];
+  let holdLiveStart = false, releaseLiveStart = null;
+  let holdLiveAudio = false, releaseLiveAudio = null, failLiveAudio = false;
+  const liveStatusSnapshot = () => {
+    const raw = controller.data.settings.voiceEngine;
+    const setting = (raw === 'instant' || raw === 'auto') ? 'instant' : 'local';
+    return {
+      setting,
+      liveProvider: controller.data.settings.voiceLiveProvider === 'openai' ? 'openai' : 'gemini',
+      liveScope: controller.data.settings.voiceLiveScope || 'all',
+      selectedVoice: {
+        gemini: controller.data.settings.voiceGeminiVoice || 'Puck',
+        openai: controller.data.settings.voiceOpenaiVoice || 'marin',
+      },
+      keys: {
+        gemini: { configured: !!liveKeys.gemini, source: liveKeys.gemini ? 'voice' : null },
+        openai: { configured: !!liveKeys.openai, source: liveKeys.openai ? 'voice' : null },
+      },
+      voices: { gemini: ['Puck', 'Charon', 'Kore', 'Fenrir', 'Aoede'], openai: ['marin', 'cedar', 'alloy'] },
+    };
+  };
+  ipcMain.handle('voiceLiveStatus', () => liveStatusSnapshot());
+  ipcMain.handle('voicePlan', () => livePlanOverride || { engine: 'local', label: 'Voice Mode', provider: null, ...liveStatusSnapshot() });
+  ipcMain.handle('voiceLiveStart', async (_event, request) => {
+    liveStarts.push(request);
+    if (holdLiveStart) await new Promise(resolve => { releaseLiveStart = resolve; });
+    if (!livePlanOverride || livePlanOverride.engine === 'local') return { fallback: true, engine: 'local', label: 'Voice Mode', reason: null };
+    return { fallback: false, id: request.id, engine: livePlanOverride.engine, label: livePlanOverride.label, voice: 'Puck', sampleRate: 24000 };
+  });
+  ipcMain.handle('voiceLiveAudio', async (_event, id, audio) => {
+    liveAudioChunks.push({ id, bytes: audio?.byteLength || 0 });
+    if (holdLiveAudio) {
+      holdLiveAudio = false;
+      await new Promise(resolve => { releaseLiveAudio = resolve; });
+    }
+    if (failLiveAudio) throw new Error('Simulated live audio network error');
+    return { sent: true };
+  });
+  ipcMain.handle('voiceLiveStop', (_event, id) => { liveStops.push(id); return { active: false }; });
+  ipcMain.handle('voiceKey', (_event, provider, key) => {
+    if (provider !== 'gemini' && provider !== 'openai') throw new Error('Choose Gemini or OpenAI.');
+    liveKeys[provider] = key === null ? null : String(key).trim();
+    return liveStatusSnapshot();
+  });
   // The page's recorded audio arrives here on Stop; the words come back once the test releases them.
-  ipcMain.handle('voiceTranscribe', (_event, id, audio) => new Promise(resolve => {
+  ipcMain.handle('voiceTranscribe', (_event, id, audio, options) => voiceRequest.live ? (utterances.push({ bytes: audio.byteLength, ...options }), { id, state: 'listening', text: heard.shift() || '' }) : new Promise(resolve => {
     assert.equal(id, voiceRequest.id);
     voiceAudio = audio;
     finishVoice = text => {
@@ -250,12 +302,12 @@ app.whenReady().then(async () => {
       const scrolls = prompt.scrollHeight > prompt.clientHeight;
       prompt.value = 'short'; resizeComposer();
       const shrunk = prompt.getBoundingClientRect().height;
-      const controls = ['#attach-files', '.composer-access', '#usage-widget-toggle', '#dictate', '#context-meter', '#send']
+      const controls = ['#attach-files', '.composer-access', '#usage-widget-toggle', '#dictate', '#talk', '#context-meter', '#send']
         .map(selector => document.querySelector(selector).getBoundingClientRect());
       const centers = controls.map(rect => rect.top + rect.height / 2);
       const inputRect = prompt.getBoundingClientRect();
       centers.push(inputRect.top + inputRect.height / 2);
-      const order = ['#attach-files', '.composer-access', '#prompt', '.usage-widget-wrap', '.context-meter-wrap', '#dictate', '#send']
+      const order = ['#attach-files', '.composer-access', '#prompt', '.usage-widget-wrap', '.context-meter-wrap', '#dictate', '#talk', '#send']
         .map(selector => document.querySelector(selector).getBoundingClientRect());
       const ordered = order.every((rect, i) => !i || rect.left >= order[i - 1].right - 1);
       const access = document.querySelector('#permissions');
@@ -275,7 +327,7 @@ app.whenReady().then(async () => {
       const bareShield = parseFloat(shield.borderTopWidth) === 0 && shield.backgroundColor === 'rgba(0, 0, 0, 0)';
       prompt.value = 'short'; resizeComposer();
       const collapsed = !document.querySelector('#composer').classList.contains('composer-expanded');
-      const icons = ['#attach-files svg', '#dictate svg', '#send svg'].map(selector => {
+      const icons = ['#attach-files svg', '#dictate svg', '#talk svg', '#send svg'].map(selector => {
         const icon = document.querySelector(selector);
         const rect = icon.getBoundingClientRect();
         const button = icon.closest('button').getBoundingClientRect();
@@ -532,6 +584,211 @@ app.whenReady().then(async () => {
   assert.equal(await window.webContents.executeJavaScript('drafts.get(' + JSON.stringify(voiceSource) + ')'), 'words for the original chat');
   await window.webContents.executeJavaScript('selectedId = ' + JSON.stringify(voiceSource) + '; drafts.delete(selectedId); document.querySelector("#prompt").value = ""; render(); updatePreview();');
   console.log(`Local dictation records audio in the page (${audioBytes} bytes), final-word Send, duplicate Send guard and original-chat drafts passed`);
+  phase = 'voice mode checks'; deadline.refresh();
+  {
+    const run = code => window.webContents.executeJavaScript(code);
+    const seen = async (condition, what) => {
+      for (let i = 0; i < 250; i++) { if (await run(condition)) return; await new Promise(resolve => setTimeout(resolve, 20)); }
+      assert.fail(`${what}: ${await run('document.querySelector("#voice-status").textContent')}`);
+    };
+    const status = text => seen(`document.querySelector('#voice-status span').textContent.startsWith(${JSON.stringify(text)})`, text);
+    // The same tone, which the test turns on and off: the user talking.
+    await run(`navigator.mediaDevices.getUserMedia = async () => {
+      const context = new AudioContext();
+      const tone = context.createOscillator();
+      window.talking = context.createGain();
+      window.talking.gain.value = 0;
+      const output = context.createMediaStreamDestination();
+      tone.connect(window.talking).connect(output);
+      tone.start();
+      return output.stream;
+    }; true`);
+    const talk = async words => {
+      if (words !== null) heard.push(words);
+      await run('talking.gain.value = 0.5; true');
+      await status('Hearing you');
+      await run('talking.gain.value = 0; true');
+    };
+    await run('document.querySelector("#talk").click(); true');
+    await status('Listening');
+    assert.equal(voiceRequest.live, true);
+    assert.equal(await run('document.querySelector("#dictate").disabled'), true, 'dictation waits for the end of voice mode');
+    const count = sent.length, session = controller.session(voiceRequest.sessionId);
+    await talk('/what is a wave');
+    await until(() => sent.length === count + 1, 'what was said is sent once the user stops talking');
+    assert.deepEqual([sent.at(-1).text, sent.at(-1).spoken, sent.at(-1).id], ['what is a wave', true, session.id], 'as words, never as a command');
+    assert.ok(utterances[0].bytes > 1000 && utterances[0].language === 'en', JSON.stringify(utterances));
+    assert.equal(await run('document.querySelector("#prompt").value'), '');
+
+    const items = session.items, show = () => { controller.changed(session); window.webContents.send('state', controller.snapshot()); };
+    const reply = text => { session.items = [...session.items, { id: randomUUID(), type: 'agentMessage', phase: 'final_answer', createdAt: Date.now(), text }]; show(); };
+    reply('It is a **group** of threads. They run together.\n\n```\ncode. here\n```\nThat is all. One more. And another.\n\n[task: done]');
+    await status('Speaking');
+    await until(() => said.length >= 2, 'the next sentence is prepared while one plays');
+    assert.deepEqual(said.slice(0, 2), [{ text: 'It is a group of threads.', voice: 'M1' }, { text: 'They run together.', voice: 'M1' }]);
+    await talk('');
+    await status('Speaking');
+    await until(() => said.some(value => value.text === 'That is all.'), 'a noise only pauses the reply');
+    const spoken = said.length;
+    await talk('stop, shorter');
+    await until(() => sent.length === count + 2, 'talking over the reply sends the words');
+    await status('Listening');
+    assert.equal(said.some(value => value.text === 'And another.'), false, 'and drops the rest of it');
+    assert.ok(said.length <= spoken + 1);
+    reply('Sure.');
+    await until(() => said.at(-1).text === 'Sure.', 'the next reply is read again');
+
+    const stopped = voiceRequest.id;
+    await run('document.querySelector("#talk").click(); true');
+    await until(() => voiceStops.includes(stopped), 'ending voice mode ends the recording');
+    assert.deepEqual(await run('[document.querySelector("#voice-status").hidden, document.querySelector("#dictate").disabled]'), [true, false]);
+    session.items = items; show();
+    voiceRequest = null;
+    await run('document.querySelector("#talk").click(); true');
+    await status('Listening');
+    await run('selectSession(null)');
+    await until(() => voiceStops.includes(voiceRequest.id), 'switching chats ends voice mode');
+    await run('selectedId = ' + JSON.stringify(voiceSource) + '; drafts.delete(selectedId); document.querySelector("#prompt").value = ""; render(); updatePreview();');
+    for (const exitEvent of ['pagehide', 'beforeunload']) {
+      voiceRequest = null;
+      await run('document.querySelector("#talk").click(); true');
+      await status('Listening');
+      await run(`window.dispatchEvent(new Event(${JSON.stringify(exitEvent)})); true`);
+      await until(() => voiceStops.includes(voiceRequest.id), `${exitEvent} ends voice mode on app exit`);
+      assert.deepEqual(await run('[HarnessVoice.active(), document.querySelector("#voice-status").hidden]'), [false, true], `${exitEvent} turns off voice mode`);
+    }
+    // Layer 2 provider-native live voice upgrades behind #talk, streams audio, handles barge-in, and falls back in-place to Layer 1.
+    liveKeys.gemini = 'test-gemini-key';
+    livePlanOverride = { engine: 'gemini-live', label: 'Gemini Live', provider: 'gemini', ...liveStatusSnapshot() };
+    // Slow handshake shows Connecting… and clicking #talk cancels immediately.
+    holdLiveStart = true;
+    releaseLiveStart = null;
+    await run('document.querySelector("#talk").click(); true');
+    await until(() => liveStarts.length === 1 && !!releaseLiveStart, 'voiceLiveStart handshake is in flight');
+    await status('Connecting to Gemini Live…');
+    assert.deepEqual(
+      await run('[document.querySelector("#talk").disabled, document.querySelector("#talk").classList.contains("active"), document.querySelector("#talk").getAttribute("aria-pressed"), document.querySelector("#talk").title, HarnessVoice.active(), document.querySelector("#voice-status").hidden]'),
+      [false, true, 'true', 'Cancel voice connection', true, false],
+      '#talk stays enabled as cancel during slow handshake',
+    );
+    const cancelledId = liveStarts[0].id;
+    await run('document.querySelector("#talk").click(); true');
+    await until(() => liveStops.includes(cancelledId), 'clicking #talk while connecting invokes voiceLiveStop immediately');
+    assert.deepEqual(
+      await run('[document.querySelector("#talk").disabled, document.querySelector("#talk").classList.contains("active"), document.querySelector("#talk").getAttribute("aria-pressed"), HarnessVoice.active(), document.querySelector("#voice-status").hidden, submitting]'),
+      [false, false, 'false', false, true, false],
+      'cancelling during handshake restores idle state immediately',
+    );
+    holdLiveStart = false;
+    const finishCancelledStart = releaseLiveStart;
+    releaseLiveStart = null;
+    finishCancelledStart();
+    await new Promise(resolve => setTimeout(resolve, 40));
+    assert.deepEqual(
+      await run('[HarnessVoice.active(), document.querySelector("#voice-status").hidden]'),
+      [false, true],
+      'late voiceLiveStart resolution after cancel does not activate voice mode',
+    );
+    liveStarts.length = 0;
+    voiceRequest = null;
+    await run('document.querySelector("#talk").click(); true');
+    await status('Gemini Live · Listening');
+    assert.equal(liveStarts.length, 1, 'Gemini Live session starts when planned');
+    assert.equal(voiceRequest, null, 'Layer 2 does not open local Whisper while active');
+    assert.equal(await run('document.querySelectorAll("#voice-status select")[1].hidden'), true, 'local Supertonic voice picker stays hidden in Layer 2');
+    await until(() => liveAudioChunks.length > 0 && liveAudioChunks[0].bytes === 3840, 'Layer 2 streams ~120 ms 16 kHz PCM chunks');
+    const liveId = liveStarts[0].id;
+    window.webContents.send('voice', { type: 'liveState', id: liveId, engine: 'gemini-live', label: 'Gemini Live', state: 'speaking' });
+    window.webContents.send('voice', { type: 'liveAudio', id: liveId, pcmBase64: Buffer.from(new Int16Array(2400).buffer).toString('base64'), sampleRate: 24000 });
+    await status('Gemini Live · Speaking');
+    window.webContents.send('voice', { type: 'liveInterrupt', id: liveId });
+    window.webContents.send('voice', { type: 'liveFallback', id: liveId, engine: 'gemini-live', label: 'Gemini Live', reason: 'Rate limit exceeded' });
+    await until(() => voiceRequest && voiceRequest.id === liveId && voiceRequest.live === true, 'mid-session liveFallback switches in-place to Layer 1 local voice');
+    await status('Switched to Voice Mode');
+    assert.equal(await run('document.querySelectorAll("#voice-status select")[1].hidden'), false, 'local voice picker returns after fallback');
+    await run('document.querySelector("#talk").click(); true');
+    await until(() => voiceStops.includes(liveId), 'stopping after fallback stops Layer 1 recording');
+    // Queued live audio chunks coalesce during a slow POST, and 3 consecutive upload errors trigger fallback instead of sticking.
+    liveAudioChunks.length = 0;
+    voiceRequest = null;
+    holdLiveAudio = true;
+    releaseLiveAudio = null;
+    await run('document.querySelector("#talk").click(); true');
+    await status('Gemini Live · Listening');
+    await until(() => liveAudioChunks.length === 1 && !!releaseLiveAudio, 'first live audio POST is held in flight');
+    await new Promise(resolve => setTimeout(resolve, 500));
+    const finishHeldAudio = releaseLiveAudio;
+    releaseLiveAudio = null;
+    finishHeldAudio();
+    await until(() => liveAudioChunks.length >= 2, 'queued live audio chunks drain in the next POST');
+    assert.ok(
+      liveAudioChunks[1].bytes > 3840 && liveAudioChunks[1].bytes % 3840 === 0 && liveAudioChunks[1].bytes <= 60000,
+      `queued audio chunks coalesce into a single POST (${liveAudioChunks[1].bytes} bytes)`,
+    );
+    const failingLiveId = liveStarts.at(-1).id;
+    const chunksBeforeFail = liveAudioChunks.length;
+    failLiveAudio = true;
+    await until(() => liveAudioChunks.length >= chunksBeforeFail + 3, 'three consecutive failing voiceLiveAudio uploads occur');
+    await until(() => voiceRequest && voiceRequest.id === failingLiveId && voiceRequest.live === true, 'three consecutive voiceLiveAudio failures trigger fallback to local Voice Mode');
+    await status('Switched to Voice Mode');
+    assert.equal(liveStops.includes(failingLiveId), true, 'audio-failure fallback stops the dropped live session');
+    failLiveAudio = false;
+    await run('document.querySelector("#talk").click(); true');
+    await until(() => voiceStops.includes(failingLiveId), 'stopping after audio-failure fallback stops Layer 1 recording');
+    livePlanOverride = null;
+    // Settings -> General Voice selector defaults unset voiceEngine to "local" even when a key exists, and toggles Instant options/keys.
+    await run('document.querySelector("#settings").click(); true');
+    await seen('document.querySelector("#settings-dialog").open', 'settings dialog opens for voice checks');
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.deepEqual(
+      await run('[document.querySelector("#settings-voice-engine").value, document.querySelector("#voice-instant-options").hidden]'),
+      ['local', true],
+      'Use Voice Mode remains the default even when a provider key is present',
+    );
+    assert.ok(
+      await run('document.querySelector("#voice-engine-detail").textContent.includes("Google (Gemini Live) or OpenAI (OpenAI Realtime) under your API key’s pricing")'),
+      'voice settings hint discloses cloud audio/context transmission and billing',
+    );
+    liveKeys.gemini = null;
+    await run('(() => { const sel = document.querySelector("#settings-voice-engine"); sel.value = "instant"; sel.dispatchEvent(new Event("change")); return true; })()');
+    await until(() => controller.data.settings.voiceEngine === 'instant', 'Use Instant Speech-to-Speech persists');
+    await seen('!document.querySelector("#settings-voice-engine").disabled && !document.querySelector("#voice-instant-options").hidden', 'Instant Speech-to-Speech reveals options and keys');
+    assert.deepEqual(
+      await run('[document.querySelector("#settings-voice-live-provider").value, document.querySelector("#voice-gemini-group").hidden, document.querySelector("#voice-openai-group").hidden]'),
+      ['gemini', false, true],
+      'Gemini Live selection shows only Gemini voice and key',
+    );
+    const instantStack = await run(`(() => {
+      const a = document.querySelector('#settings-voice-live-provider').getBoundingClientRect();
+      const b = document.querySelector('#settings-voice-gemini-name').getBoundingClientRect();
+      return { stacked: b.top > a.bottom - 1 && a.width > 120 && b.width > 120 };
+    })()`);
+    assert.equal(instantStack.stacked, true, 'Instant Speech-to-Speech controls stack vertically in General settings');
+    assert.deepEqual(
+      await run('[...document.querySelector("#settings-voice-live-provider").options].map(o => o.value)'),
+      ['gemini', 'openai'],
+      'Provider dropdown offers only Gemini Live and OpenAI Realtime',
+    );
+    await run('(() => { const el = document.querySelector("#settings-voice-live-provider"); el.value = "openai"; el.dispatchEvent(new Event("change")); return true; })()');
+    await until(() => controller.data.settings.voiceLiveProvider === 'openai', 'voiceLiveProvider switches to openai');
+    await seen('!document.querySelector("#settings-voice-live-provider").disabled && document.querySelector("#voice-gemini-group").hidden && !document.querySelector("#voice-openai-group").hidden', 'OpenAI selection shows only OpenAI voice and key');
+    await run('(() => { const el = document.querySelector("#settings-voice-live-provider"); el.value = "gemini"; el.dispatchEvent(new Event("change")); return true; })()');
+    await until(() => controller.data.settings.voiceLiveProvider === 'gemini', 'voiceLiveProvider restores to gemini');
+    await seen('!document.querySelector("#settings-voice-live-provider").disabled && !document.querySelector("#voice-gemini-group").hidden && document.querySelector("#voice-openai-group").hidden', 'Gemini selection hides OpenAI again');
+    await run('(() => { const el = document.querySelector("#voice-key-gemini"); el.value = "AIzaTestSmokeKey123"; document.querySelector("#voice-key-gemini-save").click(); return true; })()');
+    await seen('document.querySelector("#voice-key-gemini-status").textContent === "Saved"', 'saving Gemini voice key updates status');
+    assert.equal(liveKeys.gemini, 'AIzaTestSmokeKey123');
+    await run('document.querySelector("#voice-key-gemini-remove").click(); true');
+    await seen('document.querySelector("#voice-key-gemini-status").textContent === "Not set"', 'removing Gemini voice key updates status');
+    assert.equal(liveKeys.gemini, null);
+    await run('(() => { const sel = document.querySelector("#settings-voice-engine"); sel.value = "local"; sel.dispatchEvent(new Event("change")); return true; })()');
+    await until(() => controller.data.settings.voiceEngine === 'local', 'switching back to Use Voice Mode persists');
+    await seen('!document.querySelector("#settings-voice-engine").disabled && document.querySelector("#voice-instant-options").hidden', 'Use Voice Mode hides Instant options again');
+    await run('document.querySelector("#settings-dialog .close-dialog").click(); true');
+    await seen('!document.querySelector("#settings-dialog").open', 'settings dialog closes cleanly');
+    console.log('Voice mode sends what was said, reads replies sentence by sentence, pauses for a noise, stops when talked over, and upgrades/falls back across Layer 2 passed');
+  }
+  deadline.refresh();
   phase = 'composer checks';
   let before = sent.length;
   await submit('test message');
@@ -2321,7 +2578,7 @@ app.whenReady().then(async () => {
       inBounds: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight };
   })()`);
   assert.equal(menuView.open, true);
-  assert.deepEqual(menuView.labels, ['Open', 'Notifications', 'Open activity log', 'Edit', 'Delete']);
+  assert.deepEqual(menuView.labels, ['Open', 'Notifications', 'Open activity log', 'Edit', 'Clear chat', 'Delete']);
   assert.equal(menuView.color, await window.webContents.executeJavaScript('getComputedStyle(document.querySelector("#delete-confirm")).color'),
     'Delete retains the theme danger color');
   assert.equal(menuView.inBounds, true, 'menu stays visible near window edges');
@@ -2336,6 +2593,62 @@ app.whenReady().then(async () => {
   assert.equal(await window.webContents.executeJavaScript('document.querySelector("#agent-dialog").dataset.agentId'), profile.id);
   assert.equal(await window.webContents.executeJavaScript('selectedAgent'), 'main', 'Right-click does not switch conversations');
   await window.webContents.executeJavaScript('document.querySelector("#agent-dialog").close(); true');
+  // On Linux, Chromium fires contextmenu on right mouse-down; releasing right mouse-up at the same spot (over the
+  // rounded corner or outside a clamped menu) must keep the menu open instead of light-dismissing it.
+  await window.webContents.executeJavaScript(`(() => {
+    window.__linuxCtxSuppress = e => { if (e.isTrusted) { e.preventDefault(); e.stopImmediatePropagation(); } };
+    window.__linuxCtxDown = e => {
+      if (e.button !== 2 || document.querySelector('#agent-menu').contains(e.target)) return;
+      const entry = e.target.closest('.agent-nav, .agent-card');
+      if (entry) entry.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: e.clientX, clientY: e.clientY, button: 2 }));
+    };
+    document.addEventListener('contextmenu', window.__linuxCtxSuppress, true);
+    document.addEventListener('mousedown', window.__linuxCtxDown);
+    return true;
+  })()`);
+  try {
+    const rowPoint = selector => window.webContents.executeJavaScript(`(() => {
+      const box = document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+      return { x: Math.round(box.left + box.width / 2), y: Math.round(box.top + box.height / 2) };
+    })()`);
+    const linuxRightClick = async point => {
+      window.webContents.sendInputEvent({ type: 'mouseDown', x: point.x, y: point.y, button: 'right', clickCount: 1 });
+      await new Promise(resolve => setTimeout(resolve, 30));
+      window.webContents.sendInputEvent({ type: 'mouseUp', x: point.x, y: point.y, button: 'right', clickCount: 1 });
+      await new Promise(resolve => setTimeout(resolve, 30));
+    };
+    await linuxRightClick(await rowPoint(`#agent-list [data-agent="${profile.id}"]`));
+    assert.deepEqual(await window.webContents.executeJavaScript(`(() => {
+      const menu = document.querySelector('#agent-menu');
+      return { open: menu.matches(':popover-open'), agent: menu.querySelector('button')?.dataset.agent || null };
+    })()`), { open: true, agent: profile.id }, 'Linux right-click stays open after releasing right mouse button at the same point');
+    await linuxRightClick(await rowPoint('#main-agent-list .agent-nav'));
+    assert.deepEqual(await window.webContents.executeJavaScript(`(() => {
+      const menu = document.querySelector('#agent-menu');
+      return { open: menu.matches(':popover-open'), agent: menu.querySelector('button')?.dataset.agent || null };
+    })()`), { open: true, agent: 'main' }, 'Linux right-click on another bot switches menus and stays open');
+    const outsidePoint = await rowPoint('#conversation');
+    window.webContents.sendInputEvent({ type: 'mouseDown', x: outsidePoint.x, y: outsidePoint.y, button: 'left', clickCount: 1 });
+    window.webContents.sendInputEvent({ type: 'mouseUp', x: outsidePoint.x, y: outsidePoint.y, button: 'left', clickCount: 1 });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.equal(await window.webContents.executeJavaScript('document.querySelector("#agent-menu").matches(":popover-open")'), false, 'left-click outside closes the bot menu');
+    await window.webContents.executeJavaScript('document.querySelector("#agents-overview").click(); true');
+    await linuxRightClick(await rowPoint(`#agent-cards [data-agent="${profile.id}"][data-action="open"]`));
+    assert.equal(await window.webContents.executeJavaScript('document.querySelector("#agent-menu").matches(":popover-open")'), true, 'Linux right-click works inside Overview dialog');
+    window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Escape' });
+    window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Escape' });
+    await new Promise(resolve => setTimeout(resolve, 30));
+    assert.deepEqual(await window.webContents.executeJavaScript('[document.querySelector("#agent-menu").matches(":popover-open"), document.querySelector("#agents-dialog").open]'),
+      [false, true], 'Escape closes the bot menu without closing the Overview dialog');
+    await window.webContents.executeJavaScript('document.querySelector("#agents-dialog").close(); true');
+  } finally {
+    await window.webContents.executeJavaScript(`(() => {
+      document.removeEventListener('contextmenu', window.__linuxCtxSuppress, true);
+      document.removeEventListener('mousedown', window.__linuxCtxDown);
+      delete window.__linuxCtxSuppress; delete window.__linuxCtxDown;
+      return true;
+    })()`);
+  }
   // The bot's bell is plain grey with no count (the user found them aggressive); it opens its notifications, coloured by
   // severity, and does not switch conversations.
   assert.deepEqual(await window.webContents.executeJavaScript(`(() => {
@@ -2443,6 +2756,7 @@ app.whenReady().then(async () => {
   await window.webContents.executeJavaScript('selectAgent("main")');
   await window.webContents.executeJavaScript('document.querySelector("#main-agent-list .agent-nav").dispatchEvent(new KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true })); true');
   assert.equal(await window.webContents.executeJavaScript('document.querySelector("#agent-menu").matches(":popover-open")'), true);
+  assert.equal(await window.webContents.executeJavaScript('!!document.querySelector("#agent-menu [data-action=clear]")'), true, 'Main has a Clear chat menu option');
   assert.equal(await window.webContents.executeJavaScript('!!document.querySelector("#agent-menu [data-action=delete]")'), false, 'Main has no Delete menu option');
   await window.webContents.executeJavaScript('document.querySelector("#agent-menu").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); true');
   assert.equal(await window.webContents.executeJavaScript('document.activeElement.dataset.agent'), 'main', 'Escape returns focus to the agent');
@@ -2473,6 +2787,16 @@ app.whenReady().then(async () => {
   assert.equal(await window.webContents.executeJavaScript('document.querySelector("#prompt").value'), 'Researcher draft');
   assert.equal(await window.webContents.executeJavaScript('attachedImages().length'), 1);
   await window.webContents.executeJavaScript('imageDrafts.delete(draftKey()); document.querySelector("#prompt").value = ""; true');
+  voiceRequest = null;
+  await window.webContents.executeJavaScript('document.querySelector("#talk").click(); true');
+  for (let i = 0; i < 100 && !await window.webContents.executeJavaScript('document.querySelector("#voice-status span").textContent.startsWith("Listening")'); i++)
+    await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(await window.webContents.executeJavaScript('HarnessVoice.active()'), true, 'voice mode starts on the named bot');
+  await window.webContents.executeJavaScript('selectAgent("main")');
+  await until(() => voiceStops.includes(voiceRequest.id), 'swapping bot chats ends voice mode');
+  assert.deepEqual(await window.webContents.executeJavaScript('[HarnessVoice.active(), document.querySelector("#voice-status").hidden]'),
+    [false, true], 'swapping bot chats turns live voice mode off');
+  await window.webContents.executeJavaScript('selectAgent(' + JSON.stringify(profile.id) + ')');
   const worker = agents.controller(profile.id), workerSession = agents.conversation(worker, true);
   worker.busy = workerSession.id; workerSession.status = 'running';
   await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); true');
@@ -2498,6 +2822,7 @@ app.whenReady().then(async () => {
 
   console.log('Options inside click, outside click and Escape dismissal passed');
   await window.webContents.executeJavaScript('document.querySelector(\'#agent-list [data-agent="' + profile.id + '"]\').dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); true');
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#agent-menu [data-action=clear]").disabled'), true, 'Busy agents cannot be cleared from the menu');
   assert.equal(await window.webContents.executeJavaScript('document.querySelector("#agent-menu [data-action=delete]").disabled'), true, 'Busy agents cannot be deleted from the menu');
   assert.equal(await window.webContents.executeJavaScript('document.querySelector("#agent-menu [data-action=edit]").disabled'), false, 'Busy agents can be edited from the menu; the edit applies when they are done');
   await window.webContents.executeJavaScript('document.querySelector("#agent-menu [data-action=stop]").click(); true');
@@ -2641,7 +2966,10 @@ app.whenReady().then(async () => {
     const deleteNote = [document.querySelector('#delete-subbots').hidden, document.querySelector('#delete-subbots').textContent];
     document.querySelector('#delete-dialog').close();
     document.querySelector('#agents-dialog').close();
-    return { nested, composer, modelCommand, card, deleteNote };
+    document.querySelector('#agent-list [data-agent=${JSON.stringify(reviewer.id)}]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    const subBotHasClear = !!document.querySelector('#agent-menu [data-action=clear]');
+    document.querySelector('#agent-menu').hidePopover();
+    return { nested, composer, modelCommand, card, deleteNote, subBotHasClear };
   })()`);
   assert.deepEqual(subBotView, {
     nested: true,
@@ -2649,7 +2977,8 @@ app.whenReady().then(async () => {
     modelCommand: "This bot follows Researcher's model and settings.",
     card: ['open', 'alerts', 'log', 'delete'],
     deleteNote: [false, 'The bots it made go with it: Reviewer.'],
-  }, 'a sub-bot is nested, read only, not editable, and deleted with its creator');
+    subBotHasClear: false,
+  }, 'a sub-bot is nested, read only, not editable, not clearable, and deleted with its creator');
   // They show only while their creator or one of them is selected; the creator counts them.
   const listed = () => window.webContents.executeJavaScript(`[[...document.querySelectorAll('#agent-list .agent-nav')].some(row => row.dataset.agent === ${JSON.stringify(reviewer.id)}),
     document.querySelector('#agent-list .agent-nav[data-agent=${JSON.stringify(researcher.id)}] .agent-subbots')?.textContent || null]`);
@@ -3545,6 +3874,50 @@ app.whenReady().then(async () => {
   assert.equal(sent.length, sentBeforeCommands + 1, 'an unknown slash command is sent as a message');
   assert.match(JSON.stringify(sent.at(-1)), /\/not-a-command and some text/);
   console.log('Slash commands, selected-agent targeting and confirmed clear passed');
+  // Right-click Clear chat works for another bot without switching chats or touching the open draft, disables when
+  // a bot has no conversation yet, and clears the selected bot's draft when targeting it.
+  const noChatBot = agents.primary.data.agents.find(agent => agent.id !== commandAgent && !agents.isSubBot(agent) && !agents.conversation(agents.controller(agent.id)));
+  assert.ok(noChatBot, 'a bot with no conversation is available for menu clear checks');
+  await window.webContents.executeJavaScript(`document.querySelector('#agent-list [data-agent=${JSON.stringify(noChatBot.id)}]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })); true`);
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#agent-menu [data-action=clear]").disabled'), true, 'a bot without a conversation disables Clear chat');
+  await window.webContents.executeJavaScript('document.querySelector("#agent-menu").hidePopover(); true');
+  const otherClearBot = agents.primary.data.agents.find(agent => agent.id !== commandAgent && agent.id !== noChatBot.id && !agents.isSubBot(agent));
+  const otherClearChat = agents.conversation(agents.controller(otherClearBot.id), true);
+  otherClearChat.items.push({ id: 'other-clear-history', type: 'agentMessage', text: 'History on another bot.' });
+  await window.webContents.executeJavaScript(`applyState(${JSON.stringify(agents.snapshot())});
+    drafts.set(${JSON.stringify(otherClearChat.id)}, 'Unsent draft on other bot');
+    imageDrafts.set(${JSON.stringify(otherClearChat.id)}, ['data:image/png;base64,']);
+    document.querySelector('#prompt').value = 'Keep selected bot draft'; true`);
+  const selectedBeforeMenuClear = await window.webContents.executeJavaScript('selectedId');
+  await window.webContents.executeJavaScript(`document.querySelector('#agent-list [data-agent=${JSON.stringify(otherClearBot.id)}]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    document.querySelector('#agent-menu [data-action=clear]').click(); true`);
+  await waitForDialog();
+  assert.match(await window.webContents.executeJavaScript('document.querySelector("#confirmation-description").textContent'),
+    new RegExp(otherClearBot.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), 'right-click Clear chat names the clicked bot');
+  await window.webContents.executeJavaScript('document.querySelector(".confirmation-cancel").click(); true');
+  for (let i = 0; i < 100 && await window.webContents.executeJavaScript('!!document.querySelector(".confirmation-dialog[open]")'); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(await window.webContents.executeJavaScript('!!document.querySelector(".confirmation-dialog[open]")'), false, 'cancelled menu clear dialog closes');
+  assert.equal(agents.conversation(agents.controller(otherClearBot.id)).id, otherClearChat.id, 'cancelling menu clear keeps the other bot chat');
+  await window.webContents.executeJavaScript(`document.querySelector('#agent-list [data-agent=${JSON.stringify(otherClearBot.id)}]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    document.querySelector('#agent-menu [data-action=clear]').click(); true`);
+  await waitForDialog();
+  await window.webContents.executeJavaScript('document.querySelector(".confirmation-accept").click(); true');
+  for (let i = 0; i < 100 && await window.webContents.executeJavaScript(`fleetState.agentStates[${JSON.stringify(otherClearBot.id)}].conversationId`) === otherClearChat.id; i++)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  assert.notEqual(agents.conversation(agents.controller(otherClearBot.id)).id, otherClearChat.id, 'confirming menu clear starts a fresh chat for the clicked bot');
+  assert.deepEqual(await window.webContents.executeJavaScript(`({
+    selectedAgent, selectedId, prompt: document.querySelector('#prompt').value,
+    otherDraft: drafts.has(${JSON.stringify(otherClearChat.id)}), otherImg: imageDrafts.has(${JSON.stringify(otherClearChat.id)})
+  })`), { selectedAgent: commandAgent, selectedId: selectedBeforeMenuClear, prompt: 'Keep selected bot draft', otherDraft: false, otherImg: false },
+    'clearing another bot from its menu drops its saved drafts without switching chats or clearing the active draft');
+  await window.webContents.executeJavaScript(`document.querySelector('#agent-list [data-agent=${JSON.stringify(commandAgent)}]').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+    document.querySelector('#agent-menu [data-action=clear]').click(); true`);
+  await waitForDialog();
+  await window.webContents.executeJavaScript('document.querySelector(".confirmation-accept").click(); true');
+  for (let i = 0; i < 100 && await window.webContents.executeJavaScript('selectedId') === selectedBeforeMenuClear; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.notEqual(await window.webContents.executeJavaScript('selectedId'), selectedBeforeMenuClear, 'clearing the selected bot from its menu opens its fresh chat');
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#prompt").value'), '', 'clearing the selected bot from its menu empties the composer');
+  console.log('Bot right-click Clear chat passed');
   // A finished turn with denied Claude tool calls shows a warning, not "Turn failed", and only while it is the latest turn.
   const deniedWarning = await window.webContents.executeJavaScript(`(() => {
     const chat = current(), saved = { status: chat.status, error: chat.error, warning: chat.warning, routes: chat.routes };
@@ -4644,6 +5017,33 @@ app.whenReady().then(async () => {
   await window.webContents.executeJavaScript(`selectAgent('main').then(() => { ${groupMenu('open')} })`);
   await window.webContents.executeJavaScript('new Promise(resolve => setTimeout(resolve, 40))');
   assert.equal(await window.webContents.executeJavaScript('selectedId'), group.id, 'Open in the group menu opens the group');
+  // While a group chat is open, right-click Clear chat on Hub clears Hub's direct chat without disturbing the group or its draft.
+  const hubBeforeGroupMenuClear = agents.conversation(controller, true).id;
+  const savedHubSessions = controller.data.sessions, savedHubSessionId = controller.data.agentSessionId;
+  const savedHubCleanup = new Set(controller.cleanupPending);
+  const savedSplitBusy = execution.busy, savedSplitDelivered = assignment.delegation?.delivered;
+  controller.cleanupPending.clear();
+  execution.busy = null;
+  if (assignment.delegation) assignment.delegation.delivered = true;
+  try {
+    await window.webContents.executeJavaScript(`document.querySelector('#main-agent-list .agent-nav').dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }));
+      document.querySelector('#agent-menu [data-action=clear]').click(); true`);
+    await waitForDialog();
+    await window.webContents.executeJavaScript('document.querySelector(".confirmation-accept").click(); true');
+    for (let i = 0; i < 100 && await window.webContents.executeJavaScript('fleetState.agentStates.main.conversationId') === hubBeforeGroupMenuClear; i++)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.notEqual(agents.conversation(controller).id, hubBeforeGroupMenuClear, 'right-click Clear chat on Hub clears Hub direct chat while viewing a group');
+    assert.deepEqual(await window.webContents.executeJavaScript('[selectedId, document.querySelector("#prompt").value]'),
+      [group.id, '@' + groupMember.name + ' Review this design'], 'clearing Hub while viewing a group keeps the group open and its draft intact');
+  } finally {
+    controller.data.sessions = savedHubSessions;
+    controller.data.agentSessionId = savedHubSessionId;
+    controller.cleanupPending.clear();
+    for (const id of savedHubCleanup) controller.cleanupPending.add(id);
+    execution.busy = savedSplitBusy;
+    if (assignment.delegation) assignment.delegation.delivered = savedSplitDelivered;
+    await publish();
+  }
   await window.webContents.executeJavaScript(`${groupMenu('edit')}
     document.querySelector('#group-name').value = 'Game team updated'; document.querySelector('#group-form').requestSubmit(); true`);
   await until(() => group.title === 'Game team updated', 'Enter in the name saves the group');
@@ -5185,7 +5585,7 @@ app.whenReady().then(async () => {
     assert.ok(Math.abs(window.webContents.getZoomFactor() - percent / 100) < .001);
     await window.webContents.executeJavaScript('new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))');
     const zoomLayout = await window.webContents.executeJavaScript(`(() => {
-      const icons = ['.composer-access svg', '#usage-widget-toggle svg', '.context-ring', '#dictate svg', '#send svg']
+      const icons = ['.composer-access svg', '#usage-widget-toggle svg', '.context-ring', '#dictate svg', '#talk svg', '#send svg']
         .map(selector => document.querySelector(selector).getBoundingClientRect().width);
       const send = document.querySelector('#send').getBoundingClientRect();
       const usageBtn = document.querySelector('#usage-widget-toggle').getBoundingClientRect();
@@ -5195,12 +5595,15 @@ app.whenReady().then(async () => {
       const ring = document.querySelector('.context-ring').getBoundingClientRect();
       const usageIcon = document.querySelector('#usage-widget-toggle svg').getBoundingClientRect();
       const microphone = document.querySelector('#dictate svg').getBoundingClientRect();
+      const talkBtn = document.querySelector('#talk').getBoundingClientRect();
+      const talk = document.querySelector('#talk svg').getBoundingClientRect();
       const attach = document.querySelector('#attach-files').getBoundingClientRect();
       const shield = document.querySelector('.composer-access').getBoundingClientRect();
-      const rightGapDifference = Math.abs((microphone.left - ring.right) - (send.left - microphone.right));
+      const rightGapDifference = Math.max(Math.abs((microphone.left - ring.right) - (send.left - talk.right)),
+        Math.abs((microphone.left - ring.right) - (talk.left - microphone.right)));
       const usageGapDifference = Math.abs((ring.left - usageIcon.right) - (microphone.left - ring.right));
       const hoverAreasSeparate = usageBtn.right < contextWrap.left - 1 && usageBtn.right < contextBtn.left - 1
-        && contextBtn.right < dictateBtn.left - 1 && dictateBtn.right < send.left - 1
+        && contextBtn.right < dictateBtn.left - 1 && dictateBtn.right <= talkBtn.left + 1 && talkBtn.right < send.left - 1
         && Math.abs(contextWrap.left - contextBtn.left) < 1 && Math.abs(contextWrap.right - contextBtn.right) < 1;
       const leftGap = shield.left - attach.right;
       const sizeRatio = send.width / attach.width;
@@ -5212,7 +5615,7 @@ app.whenReady().then(async () => {
     assert.ok(zoomLayout.icons.every(size => Math.abs(size - 15) < .1), 'other composer icons have equal CSS size at every zoom: ' + JSON.stringify(zoomLayout));
     assert.ok(Math.abs(zoomLayout.plus - zoomLayout.plusFont * .75) < .1, 'plus icon is 25% smaller');
     assert.equal(zoomLayout.fits, true, 'composer controls remain inside the zoomed window');
-    assert.ok(zoomLayout.rightGapDifference < 1, 'visible gaps between context ring, microphone and Send are equal');
+    assert.ok(zoomLayout.rightGapDifference < 1, 'visible gaps between context ring, microphone, voice mode and Send are equal');
     assert.ok(zoomLayout.usageGapDifference < 1, 'visible gap between usage icon and context ring matches context/microphone/Send: ' + JSON.stringify(zoomLayout));
     assert.equal(zoomLayout.hoverAreasSeparate, true, 'composer button hover areas stay separate without overlapping neighbors: ' + JSON.stringify(zoomLayout));
     assert.ok(Math.abs(zoomLayout.leftGap) < 1, 'shield sits next to plus without extra gap');

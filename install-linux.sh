@@ -107,6 +107,8 @@ echo "Skipped Git: $(git --version | sed 's/^git version //') is already install
 cd "$folder"
 export npm_config_cache="$folder/installers/npm-cache"
 export ELECTRON_CACHE="$folder/installers/electron-cache"
+# Voice mode's library runs on the CPU here; without this it downloads NVIDIA's CUDA files.
+export ONNXRUNTIME_NODE_INSTALL=skip
 providers='Codex, Claude, Cursor, DeepSeek, Muse or Antigravity, or add an API provider (OpenRouter, LM Studio or any OpenAI-compatible endpoint); any one of these is enough. Jev is optional: its key adds Jev routing and Jev image assist.'
 # Image attachments and Jev image assist decode and resize images with this native library.
 check_images() {

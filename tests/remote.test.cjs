@@ -497,6 +497,34 @@ test('remote document bytes keep their type and provider authentication errors c
   assert.equal((await f.request('/api/status', undefined, token)).status, 200);
 });
 
+test('voice mode sounds keep their samples both ways, only to a signed-in browser, and the voice download shows there', async t => {
+  let heard;
+  const pcm = new Int16Array([9, 0, -1, 32767, -32768]).subarray(1);
+  const f = await fixture(t, async (method, args) => {
+    if (method === 'voiceHear') { heard = args; return { text: 'hello' }; }
+    if (method === 'speechSay') return { pcm, sampleRate: 24000 };
+    return null;
+  });
+  const token = await f.pair(), client = randomUUID(), audio = Buffer.from(new Int16Array([1, -2, 300]).buffer);
+  for (const method of ['voiceHear', 'speechSay']) assert.equal((await f.call(null, client, method, ['AAAA'])).status, 401);
+  const options = { words: 'GTAO', language: 'en' };
+  assert.deepEqual(await (await f.call(token, client, 'voiceHear', [audio.toString('base64'), options])).json(), { result: { text: 'hello' } });
+  assert.ok(heard[0] instanceof Uint8Array);
+  assert.deepEqual([Buffer.from(heard[0]), heard[1]], [audio, options]);
+  for (const bad of [null, '#', { length: 1 }, 'A'.repeat(14 * 1024 * 1024 + 4)]) assert.equal((await f.call(token, client, 'voiceHear', [bad])).status, 400);
+  const { result } = await (await f.call(token, client, 'speechSay', [{ text: 'Hello.', voice: 'M1' }])).json();
+  assert.equal(result.sampleRate, 24000);
+  assert.deepEqual(Buffer.from(result.pcm, 'base64'), Buffer.from(new Int16Array([0, -1, 32767, -32768]).buffer), 'only this sentence, not the memory around it');
+  // The desktop window's own recordings stay out of reach.
+  for (const method of ['voiceStart', 'voiceTranscribe', 'voiceStop']) assert.equal((await f.call(token, client, method)).status, 403);
+
+  const events = await stream(f, token, client);
+  t.after(() => events.close());
+  assert.equal((await events.next()).type, 'state');
+  f.remote.broadcast('voice', { type: 'speech', percent: 40 });
+  assert.deepEqual(await events.next(), { type: 'voice', value: { type: 'speech', percent: 40 } });
+});
+
 // saved: the session ticket already on this device (local) or kept by the tab before tickets were per device (session).
 function browserView(responses, saved = { local: 'saved-ticket', session: null }) {
   const timers = [], elements = [], requests = [];
@@ -514,10 +542,10 @@ function browserView(responses, saved = { local: 'saved-ticket', session: null }
   const context = {
     window: { addEventListener() {} }, crypto, TextDecoder, URLSearchParams, AbortController, console, navigator: {},
     document: { body: { classList: { add() {} }, append() {} }, createElement: node },
-    localStorage, sessionStorage,
+    localStorage, sessionStorage, atob, btoa,
     location: { hash: '', pathname: '/ui/index.html', search: '' }, history: { replaceState() {} },
     setTimeout: callback => timers.push(callback),
-    fetch: async url => { requests.push(url); return responses.shift()(); },
+    fetch: async (url, options) => { requests.push(url); return responses.shift()(options); },
   };
   require('node:vm').runInNewContext(fs.readFileSync(path.join(__dirname, '../ui/remote-api.js'), 'utf8'), context);
   const [notice, login] = elements;
@@ -574,6 +602,28 @@ test('the browser view joins a state sent as parts before handing it on', async 
   view.window.router.onState(state => states.push(state));
   await view.settle();
   assert.equal(JSON.stringify(states), JSON.stringify([value]));
+});
+
+test('the browser view sends what was said and gets playable sound, also when the connection drops for a moment', async () => {
+  const reply = body => () => ({ ok: true, status: 200, json: async () => body }), bodies = [];
+  const answer = result => options => { bodies.push(JSON.parse(options.body)); return reply({ result })(); };
+  const lost = () => { throw new TypeError('Failed to fetch'); };
+  const view = browserView([reply({ connected: true }), () => ({ ok: true, status: 200, body: { getReader: () => ({ read: () => new Promise(() => {}) }) } }),
+    lost, answer({ text: 'hello' }), answer({ pcm: Buffer.from(new Int16Array([5, -6]).buffer).toString('base64'), sampleRate: 44100 }), lost, lost]);
+  await view.settle();
+  const { router } = view.window;
+  const words = router.voiceTranscribe('unused', new Int16Array([1, -2, 300]).buffer, { language: 'en' });
+  await view.settle();
+  view.timers.shift()();
+  assert.equal((await words).text, 'hello', 'asked again after the lost connection');
+  assert.deepEqual([bodies[0].method, bodies[0].args[1]], ['voiceHear', { language: 'en' }]);
+  assert.deepEqual(Buffer.from(bodies[0].args[0], 'base64'), Buffer.from(new Int16Array([1, -2, 300]).buffer));
+  const sound = await router.speechSay({ text: 'Hello.', voice: 'M1' });
+  assert.deepEqual([[...sound.pcm], sound.sampleRate], [[5, -6], 44100]);
+  const gone = assert.rejects(router.speechSay({ text: 'Hello.', voice: 'M1' }), /Connection interrupted/);
+  await view.settle();
+  view.timers.shift()();
+  await gone;
 });
 
 test('the browser view keeps its session through a network blip and shows runner refusals instead of looping', async () => {
@@ -833,4 +883,331 @@ test('the browser view shows a steady large-history notice only during initial l
   await view.settle();
   assert.equal(view.notice.hidden, true, 'notice never reappears after initial load');
   assert.equal(states.length, 2);
+});
+
+test('remote speechSay downsamples 44.1 kHz PCM to 22.05 kHz, live voice SSE preserves FIFO order and purges audio on interrupt, and voiceKey is host-only', async t => {
+  const { EventEmitter } = require('node:events');
+  const receivedAudio = [];
+  const rawPcm = new Int16Array([99, 100, 300, -400, -200, 32767, 32767]).subarray(1);
+  const f = await fixture(t, async (method, args) => {
+    if (method === 'speechSay') return { pcm: rawPcm, sampleRate: 44100 };
+    if (method === 'voiceLiveAudio') { receivedAudio.push(args); return { sent: true, bytes: args[1].byteLength }; }
+    return { ok: true };
+  });
+  const token = await f.pair(), client = randomUUID();
+
+  // 44.1 kHz speechSay downsamples 2:1 to 22.05 kHz before base64 encoding.
+  const speechResp = await f.call(token, client, 'speechSay', [{ text: 'Hello.', voice: 'M1' }]);
+  assert.equal(speechResp.status, 200);
+  const speech = (await speechResp.json()).result;
+  assert.equal(speech.sampleRate, 22050);
+  const decodedBytes = Buffer.from(speech.pcm, 'base64');
+  const samples = new Int16Array(decodedBytes.buffer, decodedBytes.byteOffset, decodedBytes.byteLength / 2);
+  assert.equal(samples.length, rawPcm.length / 2);
+  assert.deepEqual([...samples], [200, -300, 32767]);
+
+  // voiceKey is desktop host-only and rejected over remote access.
+  assert.equal((await f.call(token, client, 'voiceKey', ['gemini', 'secret-key'])).status, 403);
+  assert.equal((await f.call(token, client, 'voiceKey', ['openai', null])).status, 403);
+
+  // voiceLiveAudio decodes valid base64 audio to Uint8Array and rejects invalid/oversized chunks.
+  const liveChunk = Buffer.from(new Int16Array([10, -20, 30, -40]).buffer);
+  const liveId = randomUUID();
+  const audioResp = await f.call(token, client, 'voiceLiveAudio', [liveId, liveChunk.toString('base64')]);
+  assert.equal(audioResp.status, 200);
+  assert.equal(receivedAudio.length, 1);
+  assert.equal(receivedAudio[0][0], liveId);
+  assert.ok(receivedAudio[0][1] instanceof Uint8Array);
+  assert.deepEqual(Buffer.from(receivedAudio[0][1]), liveChunk);
+  for (const bad of [null, '#', 'A'.repeat(96 * 1024 + 4)])
+    assert.equal((await f.call(token, client, 'voiceLiveAudio', [liveId, bad])).status, 400);
+
+  // Rapid liveAudio SSE broadcasts arrive in FIFO order without overwriting, and liveInterrupt purges queued liveAudio.
+  const writes = [];
+  const res = Object.assign(new EventEmitter(), {
+    acceptsGzip: false,
+    destroyed: false,
+    writeHead() {},
+    setTimeout() {},
+    write(chunk) { writes.push(chunk); return false; },
+    end() { this.ended = true; },
+    destroy() { this.destroyed = true; },
+  });
+  const sseSession = { id: randomUUID(), expires: Date.now() + 60000 };
+  const sseView = randomUUID();
+  const sseKey = sseSession.id + '/' + sseView;
+  f.remote.events({}, res, sseSession, sseView);
+  const entry = f.remote.clients.get(sseKey);
+  t.after(() => f.remote.disconnect(sseKey, entry));
+  assert.equal(entry.blocked, true, 'initial state write triggers backpressure');
+
+  // While blocked, queue 4 rapid liveAudio chunks in order.
+  for (let seq = 1; seq <= 4; seq++)
+    f.remote.broadcast('voice', { type: 'liveAudio', id: liveId, seq, pcmBase64: 'AAAA', sampleRate: 24000 });
+  assert.equal(entry.voiceQueue.length, 4);
+
+  while (entry.blocked || entry.streaming) res.emit('drain');
+  const parseVoiceEvents = text => text.split('\n\n').filter(Boolean)
+    .map(frame => ({ type: /^event: (.+)$/m.exec(frame)?.[1], value: JSON.parse(frame.slice(frame.indexOf('data: ') + 6)) }))
+    .filter(ev => ev.type === 'voice')
+    .map(ev => ev.value);
+
+  const fifo = parseVoiceEvents(writes.join(''));
+  assert.deepEqual(fifo.map(ev => ev.seq), [1, 2, 3, 4], 'rapid liveAudio chunks preserve FIFO order without overwriting');
+
+  // Queue state + liveState + liveAudio chunks while blocked, then send liveInterrupt to purge queued liveAudio.
+  writes.length = 0;
+  entry.blocked = true;
+  f.remote.broadcast('state', { jobs: ['after-voice'] });
+  f.remote.broadcast('voice', { type: 'liveState', id: liveId, state: 'speaking' });
+  f.remote.broadcast('voice', { type: 'liveAudio', id: liveId, seq: 10, pcmBase64: 'AAAA', sampleRate: 24000 });
+  f.remote.broadcast('voice', { type: 'liveAudio', id: liveId, seq: 11, pcmBase64: 'AAAA', sampleRate: 24000 });
+  f.remote.broadcast('voice', { type: 'liveInterrupt', id: liveId });
+  assert.deepEqual(entry.voiceQueue.map(ev => ev.type), ['liveState', 'liveInterrupt'], 'liveInterrupt purges queued liveAudio while keeping liveState');
+
+  entry.blocked = false;
+  f.remote.pump(entry);
+  while (entry.blocked || entry.streaming) res.emit('drain');
+  const drainedFrames = writes.join('').split('\n\n').filter(Boolean)
+    .map(frame => ({ type: /^event: (.+)$/m.exec(frame)?.[1], value: JSON.parse(frame.slice(frame.indexOf('data: ') + 6)) }));
+  assert.deepEqual(drainedFrames.map(ev => ev.type === 'voice' ? ev.value.type : ev.type), ['liveState', 'liveInterrupt', 'state'],
+    'live voice events drain ahead of pending state without dropped control frames');
+});
+
+test('remote live voice routes only to the owning client, bounds SSE queue by 1 MB instead of 64 items, passes client to invoke, and notifies onDisconnect', async t => {
+  const { EventEmitter } = require('node:events');
+  const { MAX_VOICE_QUEUE_BYTES } = require('../src/remote.cjs');
+  const invokedClients = [];
+  const disconnected = [];
+  const key = randomBytes(32).toString('base64url');
+  const remote = new RemoteRunner({
+    key,
+    snapshot: () => ({ ok: true }),
+    onDisconnect: clientKey => disconnected.push(clientKey),
+    invoke: async (method, args, _ask, client) => {
+      invokedClients.push({ method, client });
+      return { ok: true };
+    },
+  });
+  await remote.listen({ port: 0 });
+  const origin = remote.info().origin;
+  t.after(() => remote.close());
+
+  const makeMockSse = () => {
+    const writes = [];
+    const res = Object.assign(new EventEmitter(), {
+      acceptsGzip: false,
+      destroyed: false,
+      writeHead() {},
+      setTimeout() {},
+      write(chunk) { writes.push(chunk); return false; },
+      end() { this.ended = true; },
+      destroy() { this.destroyed = true; },
+    });
+    return { res, writes };
+  };
+
+  const sessA = { id: randomUUID(), expires: Date.now() + 60000 };
+  const viewA = randomUUID();
+  const keyA = sessA.id + '/' + viewA;
+  const mockA = makeMockSse();
+  remote.events({}, mockA.res, sessA, viewA);
+  const clientA = remote.clients.get(keyA);
+
+  const sessB = { id: randomUUID(), expires: Date.now() + 60000 };
+  const viewB = randomUUID();
+  const keyB = sessB.id + '/' + viewB;
+  const mockB = makeMockSse();
+  remote.events({}, mockB.res, sessB, viewB);
+  const clientB = remote.clients.get(keyB);
+
+  // Drain initial states, then block both clients to inspect queued voice events cleanly.
+  while (clientA.blocked || clientA.streaming) mockA.res.emit('drain');
+  while (clientB.blocked || clientB.streaming) mockB.res.emit('drain');
+  mockA.writes.length = 0;
+  mockB.writes.length = 0;
+  clientA.blocked = true;
+  clientB.blocked = true;
+
+  const liveId = randomUUID();
+  // Owner-scoped live voice events go ONLY to clientA; desktop events go to no remote browser.
+  remote.broadcast('voice', { type: 'liveState', id: liveId, state: 'listening', owner: keyA });
+  remote.broadcast('voice', { type: 'liveAudio', id: liveId, seq: 1, pcmBase64: 'AAAA', sampleRate: 24000, owner: keyA });
+  remote.broadcast('voice', { type: 'liveAudio', id: liveId, seq: 2, pcmBase64: 'BBBB', sampleRate: 24000, owner: 'desktop' });
+  remote.broadcast('voice', { type: 'liveTranscript', id: liveId, role: 'assistant', text: 'desktop only', owner: 'desktop' });
+
+  assert.equal(clientA.voiceQueue.length, 2, 'owning client receives its liveState and liveAudio');
+  assert.equal(clientB.voiceQueue.length, 0, 'second browser receives zero live events for another owner');
+
+  // Drain clientA to reset before byte-bound test.
+  clientA.blocked = false;
+  remote.pump(clientA);
+  while (clientA.blocked || clientA.streaming) mockA.res.emit('drain');
+  assert.equal(clientA.voiceBytes, 0, 'voiceBytes returns to zero after draining');
+
+  // Long reply: >200 liveAudio chunks totaling < 1 MB must NOT drop chunks at the old 64-item limit.
+  clientA.blocked = true;
+  const smallChunk = 'A'.repeat(2048); // 2 KB base64 each -> 220 chunks = 440 KB < 1 MB
+  for (let seq = 1; seq <= 220; seq++) {
+    remote.broadcast('voice', { type: 'liveAudio', id: liveId, seq, pcmBase64: smallChunk, sampleRate: 24000, owner: keyA });
+  }
+  assert.equal(clientA.voiceQueue.length, 220, 'all 220 chunks under 1 MB are preserved');
+  assert.equal(clientA.voiceBytes, 220 * 2048);
+
+  // Exceeding 1 MB drops oldest liveAudio while preserving liveState and liveFallback control frames.
+  remote.broadcast('voice', { type: 'liveState', id: liveId, state: 'speaking', owner: keyA });
+  const bigChunk = 'B'.repeat(64 * 1024); // 64 KB each
+  for (let seq = 221; seq <= 240; seq++) {
+    remote.broadcast('voice', { type: 'liveAudio', id: liveId, seq, pcmBase64: bigChunk, sampleRate: 24000, owner: keyA });
+  }
+  remote.broadcast('voice', { type: 'liveFallback', id: liveId, reason: 'done', owner: keyA });
+  assert.ok(clientA.voiceBytes <= MAX_VOICE_QUEUE_BYTES, 'voiceBytes stays within 1 MB cap');
+  assert.ok(clientA.voiceQueue.some(ev => ev.type === 'liveState'), 'liveState is preserved during audio eviction');
+  assert.ok(clientA.voiceQueue.some(ev => ev.type === 'liveFallback'), 'liveFallback is preserved during audio eviction');
+  const audioSeqs = clientA.voiceQueue.filter(ev => ev.type === 'liveAudio').map(ev => ev.seq);
+  assert.ok(audioSeqs[0] > 1, 'oldest liveAudio chunks were evicted first');
+  assert.equal(audioSeqs.at(-1), 240, 'newest liveAudio chunk is kept');
+
+  // Disconnecting immediately fires onDisconnect once per client.
+  remote.disconnect(keyA, clientA, { immediate: true });
+  remote.disconnect(keyA, clientA, { immediate: true });
+  assert.deepEqual(disconnected, [keyA]);
+
+  // Pair a real browser session, verify /api/call passes `session.id + '/' + client` as 4th invoke arg, and /api/logout fires onDisconnect.
+  const pairResp = await fetch(`${origin}/api/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: origin },
+    body: JSON.stringify({ key }),
+  });
+  const { token } = await pairResp.json();
+  const payload = JSON.parse(Buffer.from(token.split('.')[0], 'base64url').toString('utf8'));
+  const viewC = randomUUID();
+  const keyC = payload.id + '/' + viewC;
+
+  const callResp = await fetch(`${origin}/api/call`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: origin, Authorization: 'Bearer ' + token },
+    body: JSON.stringify({ client: viewC, method: 'voiceLiveStatus', args: [] }),
+  });
+  assert.equal(callResp.status, 200);
+  assert.deepEqual(invokedClients, [{ method: 'voiceLiveStatus', client: keyC }]);
+
+  const mockC = makeMockSse();
+  remote.events({}, mockC.res, payload, viewC);
+  const logoutResp = await fetch(`${origin}/api/logout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: origin, Authorization: 'Bearer ' + token },
+    body: JSON.stringify({}),
+  });
+  assert.equal(logoutResp.status, 200);
+  assert.deepEqual(disconnected, [keyA, keyC]);
+  remote.disconnect(keyB, clientB, { immediate: true });
+  assert.deepEqual(disconnected, [keyA, keyC, keyB]);
+});
+
+test('remote SSE disconnect grace period suppresses onDisconnect on reconnect, fires after timeout, and flushes immediately on logout', async t => {
+  const { EventEmitter } = require('node:events');
+  const disconnected = [];
+  const key = randomBytes(32).toString('base64url');
+  const remote = new RemoteRunner({
+    key,
+    disconnectGraceMs: 80,
+    snapshot: () => ({ ok: true }),
+    onDisconnect: clientKey => disconnected.push(clientKey),
+    invoke: async () => ({ ok: true }),
+  });
+  await remote.listen({ port: 0 });
+  const origin = remote.info().origin;
+  t.after(() => remote.close());
+
+  const makeMockSse = () => Object.assign(new EventEmitter(), {
+    acceptsGzip: false,
+    destroyed: false,
+    writeHead() {},
+    setTimeout() {},
+    write() { return true; },
+    end() { this.ended = true; },
+    destroy() { this.destroyed = true; },
+  });
+
+  const pair = async () => {
+    const resp = await fetch(`${origin}/api/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: origin },
+      body: JSON.stringify({ key }),
+    });
+    const { token } = await resp.json();
+    const session = JSON.parse(Buffer.from(token.split('.')[0], 'base64url').toString('utf8'));
+    return { token, session };
+  };
+
+  // 1. Replacing an active SSE stream with the same client id never fires onDisconnect.
+  const first = await pair();
+  const viewA = randomUUID();
+  const keyA = first.session.id + '/' + viewA;
+  const streamA1 = makeMockSse();
+  remote.events({}, streamA1, first.session, viewA);
+  const streamA2 = makeMockSse();
+  remote.events({}, streamA2, first.session, viewA);
+  streamA1.emit('close');
+  assert.deepEqual(disconnected, [], 'replacing an active stream does not trigger onDisconnect');
+
+  // 2. Closing a stream and reconnecting within disconnectGraceMs cancels the grace timer.
+  streamA2.emit('close');
+  assert.deepEqual(disconnected, [], 'transient close does not fire onDisconnect immediately');
+  await new Promise(resolve => setTimeout(resolve, 25));
+  const streamA3 = makeMockSse();
+  remote.events({}, streamA3, first.session, viewA);
+  await new Promise(resolve => setTimeout(resolve, 110));
+  assert.deepEqual(disconnected, [], 'reconnecting within disconnectGraceMs cancels onDisconnect');
+
+  // 3. Unrecovered SSE close fires onDisconnect once after disconnectGraceMs.
+  streamA3.emit('close');
+  assert.deepEqual(disconnected, [], 'still within grace window right after close');
+  await new Promise(resolve => setTimeout(resolve, 120));
+  assert.deepEqual(disconnected, [keyA], 'unrecovered close fires onDisconnect after disconnectGraceMs');
+
+  // 4. Explicit /api/logout fires onDisconnect immediately without waiting for disconnectGraceMs,
+  //    for both active SSE streams and clients already waiting in the grace period.
+  const slowRemote = new RemoteRunner({
+    key,
+    disconnectGraceMs: 5000,
+    snapshot: () => ({ ok: true }),
+    onDisconnect: clientKey => disconnected.push(clientKey),
+    invoke: async () => ({ ok: true }),
+  });
+  await slowRemote.listen({ port: 0 });
+  const slowOrigin = slowRemote.info().origin;
+  t.after(() => slowRemote.close());
+
+  const pairSlow = await fetch(`${slowOrigin}/api/pair`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: slowOrigin },
+    body: JSON.stringify({ key }),
+  });
+  const { token: slowToken } = await pairSlow.json();
+  const slowSession = JSON.parse(Buffer.from(slowToken.split('.')[0], 'base64url').toString('utf8'));
+  const activeView = randomUUID();
+  const graceView = randomUUID();
+  const activeKey = slowSession.id + '/' + activeView;
+  const graceKey = slowSession.id + '/' + graceView;
+
+  const activeStream = makeMockSse();
+  const graceStream = makeMockSse();
+  slowRemote.events({}, activeStream, slowSession, activeView);
+  slowRemote.events({}, graceStream, slowSession, graceView);
+  graceStream.emit('close');
+  assert.equal(slowRemote.disconnectTimers.has(graceKey), true, 'dropped client has a pending grace timer');
+  assert.deepEqual(disconnected, [keyA]);
+
+  const logoutStarted = Date.now();
+  const logoutResp = await fetch(`${slowOrigin}/api/logout`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: slowOrigin, Authorization: 'Bearer ' + slowToken },
+    body: JSON.stringify({}),
+  });
+  assert.equal(logoutResp.status, 200);
+  assert.ok(Date.now() - logoutStarted < 2000, 'logout completes immediately without waiting for disconnectGraceMs');
+  assert.deepEqual(disconnected, [keyA, activeKey, graceKey], 'logout immediately fires onDisconnect for active and grace-pending clients');
+  assert.equal(slowRemote.disconnectTimers.size, 0, 'logout clears pending disconnect timers');
 });

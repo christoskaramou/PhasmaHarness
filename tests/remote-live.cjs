@@ -68,6 +68,15 @@ if (wrapper) {
     };
     await this.bridge.start(); this.connection = 'ready'; this.changed();
   };
+  // Voice mode without its models: what each utterance is heard as, and the sentences read aloud (a second of silence each).
+  const { Dictation } = require('../src/dictation.cjs'), { Speech } = require('../src/speech.cjs');
+  const heard = [], utterances = [], said = [];
+  Dictation.prototype.info = async () => ({ supported: true, language: 'fixture', firstUse: false });
+  Dictation.prototype.warm = async () => {};
+  Dictation.prototype.hear = async (audio, options) => { utterances.push({ bytes: audio.byteLength, ...options }); return { text: heard.shift() }; };
+  Speech.prototype.info = () => ({ supported: true, voices: ['M1', 'F1'] });
+  Speech.prototype.prepare = async () => {};
+  Speech.prototype.say = async value => { said.push(value.text); return { pcm: new Int16Array(44100), sampleRate: 44100 }; };
   const main = require('../src/main.cjs');
   let phase = 'runner startup';
   const deadline = setTimeout(() => { console.error('Remote UI check timed out during ' + phase); app.exit(1); }, 60000);
@@ -223,10 +232,68 @@ if (wrapper) {
     fs.writeFileSync(path.resolve(__dirname, '../.scratch/remote-phone-layout.json'), JSON.stringify(layout, null, 2));
     assert.ok(layout.body <= layout.width + 1, 'the phone page has no horizontal overflow');
     assert.ok(layout.prompt.width >= 220, 'the phone composer retains usable space');
+    phase = 'phone voice mode';
+    const voiceStatus = text => until(() => phone.webContents.executeJavaScript(`document.querySelector('#voice-status span').textContent.startsWith(${JSON.stringify(text)})`));
+    // The phone's microphone is a tone the test turns on and off; its clock is five minutes ahead of the runner's.
+    await phone.webContents.executeJavaScript(`{ const now = Date.now; Date.now = () => now() + 300000; }
+      navigator.mediaDevices.getUserMedia = async () => {
+        const context = new AudioContext(), tone = context.createOscillator(), output = context.createMediaStreamDestination();
+        window.talking = context.createGain(); window.talking.gain.value = 0;
+        tone.connect(window.talking).connect(output); tone.start();
+        window.__micTracks = [...(window.__micTracks || []), ...output.stream.getTracks()];
+        return output.stream;
+      };
+      document.querySelector('#prompt').value = ''; document.querySelector('#talk').click(); true`);
+    await voiceStatus('Listening');
+    const messages = session.items.filter(item => item.type === 'userMessage').length;
+    heard.push('what is a wave');
+    await phone.webContents.executeJavaScript('talking.gain.value = 0.5; true');
+    await voiceStatus('Hearing you');
+    await phone.webContents.executeJavaScript('talking.gain.value = 0; true');
+    await until(() => session.items.filter(item => item.type === 'userMessage').length === messages + 1 && c.busy === session.id);
+    assert.ok(utterances[0].bytes > 1000 && utterances[0].language === 'en', JSON.stringify(utterances));
+    session.items.push({ id: randomUUID(), type: 'agentMessage', phase: 'final_answer', localOnly: true, createdAt: Date.now(), text: 'A **group** of threads. They run together.' });
+    c.changed();
+    await voiceStatus('Speaking');
+    await until(() => said.length === 2);
+    assert.deepEqual(said, ['A group of threads.', 'They run together.'], 'only the new reply is read, whatever the phone clock says');
+    const voiceLayout = await phone.webContents.executeJavaScript(`({ width: innerWidth, body: document.body.scrollWidth,
+      prompt: document.querySelector('#prompt').getBoundingClientRect().width, status: document.querySelector('#voice-status').getBoundingClientRect().toJSON(),
+      button: document.querySelector('#talk').getBoundingClientRect().toJSON(), microphone: document.querySelector('#dictate').getClientRects().length })`);
+    fs.writeFileSync(path.resolve(__dirname, '../.scratch/remote-phone-voice.png'), (await phone.webContents.capturePage()).toPNG());
+    assert.ok(voiceLayout.body <= voiceLayout.width + 1 && voiceLayout.status.left >= 0 && voiceLayout.status.right <= voiceLayout.width, 'voice mode fits the phone: ' + JSON.stringify(voiceLayout));
+    assert.ok(voiceLayout.button.height >= 40 && voiceLayout.microphone === 0, JSON.stringify(voiceLayout));
+    await phone.webContents.executeJavaScript('document.querySelector("#talk").click(); true');
+    await until(() => phone.webContents.executeJavaScript('document.querySelector("#voice-status").hidden'));
+    await phone.webContents.executeJavaScript(`window.router.stop(${JSON.stringify(session.id)})`);
+    await until(() => !c.busy);
+    // Returning to the phone bot list, hiding/exiting the phone app, or disconnecting ends live voice mode and closes the mic.
+    await phone.webContents.executeJavaScript('document.querySelector("#talk").click(); true');
+    await voiceStatus('Listening');
+    await phone.webContents.executeJavaScript('document.querySelector("#phone-back").click(); true');
+    await until(() => phone.webContents.executeJavaScript('document.body.classList.contains("phone-list") && !HarnessVoice.active()'));
+    assert.deepEqual(await phone.webContents.executeJavaScript('[document.querySelector("#voice-status").hidden, window.__micTracks.at(-1).readyState]'),
+      [true, 'ended'], 'going back to the phone bot list ends voice mode and releases the mic');
+    await phone.webContents.executeJavaScript('document.querySelector("#main-agent-list .agent-nav-hub").click(); true');
+    await until(() => phone.webContents.executeJavaScript('!document.body.classList.contains("phone-list")'));
+    await phone.webContents.executeJavaScript('document.querySelector("#talk").click(); true');
+    await voiceStatus('Listening');
+    await phone.webContents.executeJavaScript(`(() => {
+      Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+      try { document.dispatchEvent(new Event('visibilitychange')); }
+      finally { delete document.hidden; }
+      return true;
+    })()`);
+    assert.deepEqual(await phone.webContents.executeJavaScript('[HarnessVoice.active(), document.querySelector("#voice-status").hidden, window.__micTracks.at(-1).readyState]'),
+      [false, true, 'ended'], 'hiding/exiting the phone app ends voice mode and releases the mic');
+    await phone.webContents.executeJavaScript('document.querySelector("#talk").click(); true');
+    await voiceStatus('Listening');
     assert.deepEqual(errors, [], 'the browser UI has no renderer errors');
     phase = 'phone logout';
     await phone.webContents.executeJavaScript('window.router.disconnect()');
     await until(() => phone.webContents.executeJavaScript('!document.querySelector(".remote-login").hidden'));
+    assert.deepEqual(await phone.webContents.executeJavaScript('[HarnessVoice.active(), window.__micTracks.at(-1).readyState]'),
+      [false, 'ended'], 'disconnecting ends voice mode and releases the mic');
     assert.equal(c.busy, null);
     const oldKey = new URLSearchParams(new URL(info.connectionURL).hash.slice(1)).get('key');
     const reset = await desktop.webContents.executeJavaScript('window.router.remoteResetLink()');
@@ -242,7 +309,7 @@ if (wrapper) {
     app.once('will-quit', () => {
       clearTimeout(deadline);
       if (c.agents.downloads.busy) { console.error('Browser cleanup failure skipped runner shutdown.'); app.exit(1); return; }
-      console.log('Remote UI passed: authenticated phone, saved submission, independent Stop, ZIP download with assets, hidden desktop, scoped confirmation, logout and Quit despite browser cleanup failure.');
+      console.log('Remote UI passed: authenticated phone, voice mode, saved submission, independent Stop, ZIP download with assets, hidden desktop, scoped confirmation, logout and Quit despite browser cleanup failure.');
     });
     app.quit();
   }).catch(error => { clearTimeout(deadline); console.error(error.stack); app.exit(1); });

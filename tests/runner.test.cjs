@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
-const { RunnerWindow, userBotActivity, pendingApprovals, autostart, loginOptions, hasPendingWork, backupStores } = require('../src/runner.cjs');
+const { RunnerWindow, createLiveVoiceBridge, dispatchLiveVoiceTask, userBotActivity, pendingApprovals, autostart, loginOptions, hasPendingWork, backupStores } = require('../src/runner.cjs');
 
 function fixture(settingsFile, { botActivity = null, approvals = null, focused = false, visible = true, minimized = false, notifySupported = true } = {}) {
   let quitting = false, status = 'Ready', startup = false;
@@ -639,4 +639,494 @@ test('desktop notifications setting persists alongside On Exit and gates OS toas
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
+});
+
+function liveVoiceBridgeFixture({ useActiveGetter = true } = {}) {
+  const mainSession = { id: 's-main', threadId: 't-main', status: 'completed', error: null, queuePaused: false, queue: [], items: [] };
+  const otherSession = { id: 's-other', threadId: 't-other', status: 'completed', error: null, queuePaused: false, queue: [], items: [] };
+  const subSession = { id: 's-sub', threadId: 't-sub', status: 'completed', error: null, queuePaused: false, queue: [], items: [], delegation: null };
+  const unrelatedSubSession = { id: 's-unrel', threadId: 't-unrel', status: 'completed', error: null, queuePaused: false, queue: [], items: [], delegation: null };
+  const makeWorker = (agentId, sessions, extra = {}) => ({
+    agentId,
+    busy: null,
+    activeTurns: new Map(),
+    requests: new Map(),
+    data: { sessions },
+    session(id) {
+      const found = this.data.sessions.find(s => s.id === id);
+      if (!found) throw new Error('Session not found');
+      return found;
+    },
+    ...extra,
+  });
+  const main = makeWorker('main', [mainSession, otherSession]);
+  const sub = makeWorker('w1', [subSession, unrelatedSubSession]);
+  const names = { main: 'Hub', w1: 'Worker' };
+  const agents = Object.assign(new EventEmitter(), {
+    controllers: new Map([['main', main], ['w1', sub]]),
+    groupRuns: new Map(),
+    allControllers: () => [main, sub],
+    owner(sessionId) {
+      for (const worker of [main, sub]) {
+        if (worker.data.sessions.some(s => s.id === sessionId)) return worker;
+      }
+      throw new Error('Unknown session');
+    },
+    agentName: id => names[id] || id,
+    isMainBot: controller => controller === main,
+    canStartReply: () => true,
+  });
+  const updates = [];
+  const liveVoice = new EventEmitter();
+  liveVoice.session = null;
+  if (useActiveGetter) {
+    Object.defineProperty(liveVoice, 'activeSessionId', {
+      configurable: true,
+      get() { return this.session && !this.session.closing ? this.session.sessionId : null; },
+    });
+  }
+  liveVoice.notifyUpdate = payload => updates.push(payload);
+  const bridge = createLiveVoiceBridge({ agents, liveVoice });
+  return { agents, liveVoice, bridge, updates, main, sub, mainSession, otherSession, subSession, unrelatedSubSession };
+}
+
+test('live voice bridge ignores pre-existing history and approvals when a call starts', () => {
+  const { agents, liveVoice, bridge, updates, main, mainSession } = liveVoiceBridgeFixture();
+  try {
+    mainSession.items.push({ id: 'old-msg', type: 'agentMessage', text: 'Earlier reply before call.' });
+    main.requests.set('req-old', { id: 'req-old', method: 'commandExecution/requestApproval', params: { threadId: 't-main', reason: 'Old approval' } });
+
+    liveVoice.session = { id: 'call-1', sessionId: 's-main', closing: false };
+    liveVoice.emit('event', { type: 'liveState', id: 'call-1', state: 'listening' });
+    agents.emit('state');
+    assert.deepEqual(updates, [], 'pre-existing messages and approvals must not be re-announced');
+
+    // Ending and starting a new live call re-baselines cleanly.
+    liveVoice.session = null;
+    liveVoice.emit('event', { type: 'liveState', id: 'call-1', state: 'idle' });
+    mainSession.items.push({ id: 'between-calls', type: 'agentMessage', text: 'Posted while voice was off.' });
+    liveVoice.session = { id: 'call-2', sessionId: 's-main', closing: false };
+    liveVoice.emit('event', { type: 'liveState', id: 'call-2', state: 'listening' });
+    agents.emit('state');
+    assert.deepEqual(updates, [], 'messages posted between calls are baselined and not re-narrated');
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test('live voice bridge narrates owning bot and delegated sub-bot approvals once without duplicates', () => {
+  const { agents, liveVoice, bridge, updates, main, sub, subSession } = liveVoiceBridgeFixture();
+  try {
+    liveVoice.session = { id: 'call-1', sessionId: 's-main', closing: false };
+    liveVoice.emit('event', { type: 'liveState', id: 'call-1', state: 'listening' });
+
+    // Owning bot approval matching session threadId is narrated; other threadId on same bot is ignored.
+    main.requests.set('req-other', { id: 'req-other', method: 'fileChange/requestApproval', params: { threadId: 't-other', reason: 'Other chat edit' } });
+    main.requests.set('req-1', { id: 'req-1', method: 'commandExecution/requestApproval', params: { threadId: 't-main', reason: '  Run   npm test?  ' } });
+    agents.emit('state');
+    agents.emit('state'); // still pending -> must not re-announce
+    assert.deepEqual(updates, [{
+      sessionId: 's-main',
+      kind: 'approval',
+      botName: 'Hub',
+      detail: 'Run npm test?',
+    }]);
+
+    // Delegated sub-bot approval matching linked session is narrated (with method fallback); unrelated sub-bot thread is ignored.
+    subSession.delegation = { id: 'job-1', source: 's-main', delivered: false };
+    sub.requests.set('sub-unrel', { id: 'sub-unrel', method: 'fileChange/requestApproval', params: { threadId: 't-unrel' } });
+    sub.requests.set('sub-1', { id: 'sub-1', method: 'fileChange/requestApproval', params: { threadId: 't-sub' } });
+    agents.emit('state');
+    agents.emit('state');
+    assert.deepEqual(updates.slice(1), [{
+      sessionId: 's-main',
+      kind: 'approval',
+      botName: 'Worker',
+      detail: 'edit files',
+    }]);
+
+    // Command execution fallback without reason includes command snippet, router/tool and default fallbacks work too.
+    main.requests.set('req-cmd', { id: 'req-cmd', method: 'item/commandExecution/requestApproval', params: { threadId: 't-main', command: 'git status' } });
+    main.requests.set('req-tool', { id: 'req-tool', method: 'router/tool/requestApproval', params: {} });
+    main.requests.set('req-def', { id: 'req-def', method: 'custom/approval', params: {} });
+    agents.emit('state');
+    assert.deepEqual(updates.slice(2).map(u => u.detail), ['run a command: git status', 'use a tool', 'continue']);
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test('live voice bridge narrates bot completion and ignores liveVoice and internal messages', () => {
+  const { agents, liveVoice, bridge, updates, main, mainSession } = liveVoiceBridgeFixture();
+  try {
+    liveVoice.session = { id: 'call-1', sessionId: 's-main', closing: false };
+    liveVoice.emit('event', { type: 'liveState', id: 'call-1', state: 'listening' });
+
+    // Live-voice transcript turn alone never triggers a completion update.
+    mainSession.items.push({ id: 'lv-1', type: 'agentMessage', liveVoice: true, text: 'Sure, checking now.' });
+    agents.emit('state');
+    assert.deepEqual(updates, []);
+
+    // Workspace bot starts and finishes a turn, with an internal and a liveVoice message appended after its real reply.
+    main.busy = 's-main';
+    agents.emit('state');
+    mainSession.items.push({ id: 'bot-1', type: 'agentMessage', text: 'All 12 tests passed.' });
+    mainSession.items.push({ id: 'int-1', type: 'agentMessage', internal: true, text: 'Internal note.' });
+    mainSession.items.push({ id: 'lv-2', type: 'agentMessage', liveVoice: true, text: 'Live transcript.' });
+    main.busy = null;
+    mainSession.status = 'completed';
+    agents.emit('state');
+    agents.emit('state'); // repeated state event must not duplicate
+    assert.deepEqual(updates, [{
+      sessionId: 's-main',
+      kind: 'completed',
+      botName: 'Hub',
+      text: 'All 12 tests passed.',
+    }]);
+
+    // A liveVoice-only turn while briefly active does not loop back as a bot completion.
+    main.busy = 's-main';
+    agents.emit('state');
+    mainSession.items.push({ id: 'lv-3', type: 'agentMessage', liveVoice: true, text: 'Spoken reply.' });
+    main.busy = null;
+    agents.emit('state');
+    assert.equal(updates.length, 1);
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test('live voice bridge waits for delegated sub-bot work and narrates once the main bot finishes', () => {
+  const { agents, liveVoice, bridge, updates, main, sub, mainSession, subSession } = liveVoiceBridgeFixture();
+  try {
+    liveVoice.session = { id: 'call-1', sessionId: 's-main', closing: false };
+    liveVoice.emit('event', { type: 'liveState', id: 'call-1', state: 'listening' });
+
+    main.busy = 's-main';
+    agents.emit('state');
+    mainSession.items.push({ id: 'mid-1', type: 'agentMessage', text: 'Delegating to Worker now.' });
+    subSession.delegation = { id: 'job-1', source: 's-main', delivered: false };
+    sub.busy = 's-sub';
+    main.busy = null; // main pauses while sub-bot runs
+    agents.emit('state');
+    assert.deepEqual(updates, [], 'must not prematurely narrate while delegated sub-bot is still running');
+
+    // Sub-bot finishes and queues reply for main bot.
+    mainSession.queue.push({ id: 'reply-1', agentReply: true });
+    sub.busy = null;
+    subSession.delegation.delivered = true;
+    agents.emit('state');
+    assert.deepEqual(updates, [], 'must not narrate while reply is queued for main bot');
+
+    // Main bot processes reply and posts final answer.
+    mainSession.queue.length = 0;
+    main.busy = 's-main';
+    agents.emit('state');
+    mainSession.items.push({ id: 'final-1', type: 'agentMessage', text: 'Refactor complete and verified.' });
+    main.busy = null;
+    mainSession.status = 'completed';
+    agents.emit('state');
+    assert.deepEqual(updates, [{
+      sessionId: 's-main',
+      kind: 'completed',
+      botName: 'Hub',
+      text: 'Refactor complete and verified.',
+    }]);
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test('live voice bridge narrates needs-input, failed, and budget pauses, and stays silent on manual Stop', () => {
+  const { agents, liveVoice, bridge, updates, main, mainSession } = liveVoiceBridgeFixture();
+  try {
+    liveVoice.session = { id: 'call-1', sessionId: 's-main', closing: false };
+    liveVoice.emit('event', { type: 'liveState', id: 'call-1', state: 'listening' });
+
+    // needs-input
+    main.busy = 's-main';
+    agents.emit('state');
+    mainSession.items.push({ id: 'q-1', type: 'agentMessage', text: 'Should I keep the legacy export?' });
+    mainSession.job = { status: 'needs-input' };
+    main.busy = null;
+    agents.emit('state');
+    assert.deepEqual(updates[0], {
+      sessionId: 's-main',
+      kind: 'needs-input',
+      botName: 'Hub',
+      text: 'Should I keep the legacy export?',
+    });
+
+    // failed
+    mainSession.job = null;
+    main.busy = 's-main';
+    agents.emit('state');
+    main.busy = null;
+    mainSession.status = 'failed';
+    mainSession.error = 'Usage limit reached.';
+    agents.emit('state');
+    assert.deepEqual(updates[1], {
+      sessionId: 's-main',
+      kind: 'failed',
+      botName: 'Hub',
+      detail: 'Usage limit reached.',
+    });
+
+    // manual Stop -> silent
+    mainSession.status = 'running';
+    mainSession.error = null;
+    mainSession.queuePaused = false;
+    main.busy = 's-main';
+    agents.emit('state');
+    main.busy = null;
+    mainSession.status = 'interrupted';
+    mainSession.queuePaused = true;
+    mainSession.items.push({ id: 'stop-1', type: 'agentMessage', text: 'Partial stopped output.' });
+    agents.emit('state');
+    assert.equal(updates.length, 2, 'manual stop must stay silent');
+
+    // budget pause without a new bot message -> failed detail
+    mainSession.status = 'running';
+    mainSession.queuePaused = false;
+    main.busy = 's-main';
+    agents.emit('state');
+    main.busy = null;
+    mainSession.status = 'interrupted';
+    mainSession.queuePaused = true;
+    mainSession.queuePauseBudgetId = 'budget-1';
+    agents.emit('state');
+    assert.deepEqual(updates[2], {
+      sessionId: 's-main',
+      kind: 'failed',
+      botName: 'Hub',
+      detail: 'Paused at its time budget.',
+    });
+  } finally {
+    bridge.dispose();
+  }
+});
+
+test('live voice bridge handles fast synchronous noteDispatch completion, session fallback, and clean dispose', () => {
+  const { agents, liveVoice, bridge, updates, mainSession } = liveVoiceBridgeFixture({ useActiveGetter: false });
+  assert.equal(agents.listenerCount('state'), 1);
+  assert.equal(liveVoice.listenerCount('event'), 1);
+
+  // Stub without activeSessionId getter uses liveVoice.session.sessionId fallback.
+  liveVoice.session = { id: 'call-fast', sessionId: 's-main', closing: false };
+  bridge.noteDispatch('s-main');
+  mainSession.items.push({ id: 'fast-1', type: 'agentMessage', text: 'Quick synchronous reply.' });
+  bridge.sync();
+  assert.deepEqual(updates, [{
+    sessionId: 's-main',
+    kind: 'completed',
+    botName: 'Hub',
+    text: 'Quick synchronous reply.',
+  }]);
+
+  // Fallback event resets state when session closes.
+  liveVoice.session = { id: 'call-fast', sessionId: 's-main', closing: true };
+  liveVoice.emit('event', { type: 'liveFallback', id: 'call-fast' });
+
+  bridge.dispose();
+  assert.equal(agents.listenerCount('state'), 0);
+  assert.equal(liveVoice.listenerCount('event'), 0);
+
+  // Further events after dispose do nothing.
+  liveVoice.session = { id: 'call-after', sessionId: 's-main', closing: false };
+  mainSession.items.push({ id: 'after-1', type: 'agentMessage', text: 'Should not be narrated.' });
+  agents.emit('state');
+  assert.equal(updates.length, 1);
+});
+
+test('dispatchLiveVoiceTask returns immediately for slow turns, surfaces fast rejections and queues, and reports late failures', async () => {
+  const makeFixture = (sendImpl, { archived = false, subBot = false } = {}) => {
+    const session = { id: 's-main', status: 'idle', error: null, archived };
+    const sent = [];
+    const worker = {
+      agentId: subBot ? 'sub-1' : 'main',
+      session(id) {
+        if (id !== session.id) throw new Error('Unknown session.');
+        return session;
+      },
+      send(payload) {
+        sent.push(payload);
+        return sendImpl(payload, session);
+      },
+    };
+    let synced = 0;
+    const agents = {
+      owner: id => { if (id !== session.id) throw new Error('Unknown session.'); return worker; },
+      profile: id => (id === 'sub-1' ? { id, createdBy: 'main' } : null),
+      isSubBot: profile => !!profile?.createdBy,
+      agentName: () => 'Hub',
+      sync: () => { synced++; },
+    };
+    const bridgeCalls = [];
+    const voiceBridge = {
+      noteDispatch: id => bridgeCalls.push(['noteDispatch', id]),
+      sync: () => bridgeCalls.push(['sync']),
+    };
+    const updates = [];
+    const liveVoice = {
+      activeSessionId: 's-main',
+      notifyUpdate: payload => updates.push(payload),
+    };
+    const warnings = [];
+    const log = { warn: (msg, meta) => warnings.push([msg, meta]) };
+    return { session, sent, worker, agents, voiceBridge, bridgeCalls, liveVoice, updates, warnings, log, getSynced: () => synced };
+  };
+
+  // 1. Slow CLI/API turn returns promptly without awaiting worker.send() completion, then syncs when done.
+  let resolveSlow;
+  const slow = makeFixture(() => new Promise(resolve => { resolveSlow = resolve; }));
+  const slowResult = await dispatchLiveVoiceTask({
+    agents: slow.agents, sessionId: 's-main', request: 'Run tests',
+    voiceBridge: slow.voiceBridge, liveVoice: slow.liveVoice, log: slow.log,
+  });
+  assert.deepEqual(slowResult, { ok: true, status: 'sent', summary: 'Sent to the workspace bot.' });
+  assert.deepEqual(slow.sent, [{ id: 's-main', text: 'Run tests', task: 'on', spoken: true }]);
+  assert.equal(slow.getSynced(), 1);
+  assert.deepEqual(slow.bridgeCalls, [['noteDispatch', 's-main'], ['sync']]);
+  resolveSlow({ ok: true });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(slow.bridgeCalls, [['noteDispatch', 's-main'], ['sync'], ['sync']]);
+  assert.deepEqual(slow.updates, []);
+
+  // 2. Microtask and synchronous validation rejections surface immediately to ask_bot.
+  const microReject = makeFixture(async () => { throw new Error('The queue is full'); });
+  await assert.rejects(
+    dispatchLiveVoiceTask({ agents: microReject.agents, sessionId: 's-main', request: 'More work', voiceBridge: microReject.voiceBridge, liveVoice: microReject.liveVoice, log: microReject.log }),
+    /The queue is full/,
+  );
+  assert.deepEqual(microReject.updates, []);
+  assert.deepEqual(microReject.warnings, []);
+
+  const syncThrow = makeFixture(() => { throw new Error('Another turn is running'); });
+  await assert.rejects(
+    dispatchLiveVoiceTask({ agents: syncThrow.agents, sessionId: 's-main', request: 'Overlap', voiceBridge: syncThrow.voiceBridge, liveVoice: syncThrow.liveVoice, log: syncThrow.log }),
+    /Another turn is running/,
+  );
+
+  // Sub-bot, archived, and closing-app dispatches are rejected before calling worker.send().
+  const closing = makeFixture(() => { throw new Error('should not send'); });
+  closing.agents.closing = true;
+  await assert.rejects(
+    dispatchLiveVoiceTask({ agents: closing.agents, sessionId: 's-main', request: 'Hi', voiceBridge: closing.voiceBridge, liveVoice: closing.liveVoice, log: closing.log }),
+    /^Error: The app is closing\.$/,
+  );
+  assert.equal(closing.sent.length, 0);
+
+  const sub = makeFixture(() => { throw new Error('should not send'); }, { subBot: true });
+  await assert.rejects(
+    dispatchLiveVoiceTask({ agents: sub.agents, sessionId: 's-main', request: 'Hi', voiceBridge: sub.voiceBridge, liveVoice: sub.liveVoice, log: sub.log }),
+    /only that bot gives it work/,
+  );
+  assert.equal(sub.sent.length, 0);
+
+  const archived = makeFixture(() => { throw new Error('should not send'); }, { archived: true });
+  await assert.rejects(
+    dispatchLiveVoiceTask({ agents: archived.agents, sessionId: 's-main', request: 'Hi', voiceBridge: archived.voiceBridge, liveVoice: archived.liveVoice, log: archived.log }),
+    /Choose an active chat/,
+  );
+  assert.equal(archived.sent.length, 0);
+
+  // 3. Immediate queued response returns status: 'queued'.
+  const queued = makeFixture(async () => ({ queued: true }));
+  const queuedResult = await dispatchLiveVoiceTask({
+    agents: queued.agents, sessionId: 's-main', request: 'Queue this',
+    voiceBridge: queued.voiceBridge, liveVoice: queued.liveVoice, log: queued.log,
+  });
+  assert.deepEqual(queuedResult, { ok: true, status: 'queued', summary: 'Queued for the workspace bot.' });
+
+  // 4. Late async rejection after dispatch returns logs a warning and notifies liveVoice without unhandledRejection.
+  let rejectLate;
+  const late = makeFixture(() => new Promise((_resolve, reject) => { rejectLate = reject; }));
+  let unhandled = null;
+  const onUnhandled = reason => { unhandled = reason; };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const lateResult = await dispatchLiveVoiceTask({
+      agents: late.agents, sessionId: 's-main', request: 'Slow fail',
+      voiceBridge: late.voiceBridge, liveVoice: late.liveVoice, log: late.log,
+    });
+    assert.equal(lateResult.status, 'sent');
+    rejectLate(new Error('Provider crashed mid-turn'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled, null, 'late send rejection must never become an unhandledRejection');
+    assert.equal(late.warnings.length, 1);
+    assert.equal(late.warnings[0][0], 'Live voice task failed');
+    assert.deepEqual(late.updates, [{
+      sessionId: 's-main',
+      kind: 'failed',
+      botName: 'Hub',
+      detail: 'Provider crashed mid-turn',
+    }]);
+
+    // If session already recorded failure state, late handler does not duplicate notifyUpdate.
+    let rejectAlreadyFailed;
+    const alreadyFailed = makeFixture(() => new Promise((_resolve, reject) => { rejectAlreadyFailed = reject; }));
+    await dispatchLiveVoiceTask({
+      agents: alreadyFailed.agents, sessionId: 's-main', request: 'Already failed',
+      voiceBridge: alreadyFailed.voiceBridge, liveVoice: alreadyFailed.liveVoice, log: alreadyFailed.log,
+    });
+    alreadyFailed.session.status = 'failed';
+    alreadyFailed.session.error = 'CLI exited 1';
+    rejectAlreadyFailed(new Error('CLI exited 1'));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(alreadyFailed.warnings.length, 1);
+    assert.deepEqual(alreadyFailed.updates, []);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('sendCLI hands off mid-turn liveVoice exchanges on the next CLI turn once without duplicating them later', async t => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-live-voice-handoff-'));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const file = path.join(directory, 'sessions.json');
+  const { Controller } = require('../src/controller.cjs');
+  const client = Object.assign(new EventEmitter(), { start: async () => {}, call: async () => ({}), close() {} });
+  const controller = new Controller(file, directory, client, { cancel() {}, close() {}, jev: null });
+  t.after(() => controller.close());
+
+  const session = controller.create(directory, 'workspace-write');
+  const prompts = [];
+  let turn = 0;
+  controller.claude.run = async ({ prompt, onEvent }) => {
+    turn++;
+    prompts.push(prompt);
+    onEvent({ type: 'system', session_id: 'cli-sess-voice' });
+    if (turn === 1) {
+      // Appended mid-turn before sendCLI appends its own answer and advances claudeLastItem.
+      controller.recordLiveVoiceTurn(session.id, {
+        engine: 'gemini',
+        label: 'Gemini Live',
+        userText: 'Mid-turn voice question about deploy',
+        assistantText: 'Mid-turn voice reply about staging',
+      });
+    }
+    return { result: `CLI reply ${turn}` };
+  };
+
+  const selected = { provider: 'claude-cli', model: 'claude-sonnet-4-6', label: 'Claude Sonnet' };
+  const runTurn = (id, text) => {
+    session.pendingMessage = { id, clientId: id, type: 'userMessage', pending: true, content: [{ type: 'text', text }] };
+    return controller.sendCLI(session, selected, text, [], id, null, null);
+  };
+
+  await runTurn('u1', 'First CLI turn');
+  const voiceItems = session.items.filter(item => item.liveVoice);
+  assert.equal(voiceItems.length, 2, 'recordLiveVoiceTurn appended user and assistant liveVoice items');
+  const lastIndex = session.items.findIndex(item => item.id === session.claudeLastItem);
+  assert.ok(lastIndex > session.items.indexOf(voiceItems[1]), 'claudeLastItem advanced past mid-turn liveVoice items');
+
+  await runTurn('u2', 'Second CLI turn');
+  assert.match(prompts[1], /Mid-turn voice question about deploy/, 'next CLI handoff includes mid-turn liveVoice user item');
+  assert.match(prompts[1], /Mid-turn voice reply about staging/, 'next CLI handoff includes mid-turn liveVoice assistant item');
+  assert.doesNotMatch(prompts[1], /CLI reply 1/, 'already-seen CLI reply before claudeLastItem is not re-sent');
+  assert.ok(voiceItems.every(item => (session.claudeDelegatedItems || []).includes(item.id)), 'seen liveVoice item ids are recorded in historyKey');
+
+  await runTurn('u3', 'Third CLI turn');
+  assert.doesNotMatch(prompts[2], /Mid-turn voice question about deploy/, 'already-handed-off liveVoice user item is not duplicated');
+  assert.doesNotMatch(prompts[2], /Mid-turn voice reply about staging/, 'already-handed-off liveVoice assistant item is not duplicated');
 });

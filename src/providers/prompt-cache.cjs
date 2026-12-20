@@ -1,5 +1,7 @@
 const { createHash } = require('node:crypto');
 
+const OPENROUTER_HOSTS = new Set(['openrouter.ai', 'us.openrouter.ai', 'eu.openrouter.ai']);
+
 // Only documented endpoint hints: arbitrary OpenAI-compatible servers need not accept these fields.
 function cacheRequest(baseUrl, body, sessionId) {
   const host = new URL(baseUrl).hostname;
@@ -7,7 +9,7 @@ function cacheRequest(baseUrl, body, sessionId) {
   const request = { ...body }, headers = {};
   if (host === 'api.openai.com' && key) request.prompt_cache_key = key;
   if (host === 'api.x.ai' && key) headers['x-grok-conv-id'] = key;
-  if (host === 'openrouter.ai') {
+  if (OPENROUTER_HOSTS.has(host)) {
     if (key) request.session_id = key;
     if (String(body.model).startsWith('anthropic/')) request.cache_control = { type: 'ephemeral' };
     // Only the documented Alibaba endpoints support explicit breakpoints (snapshot models do not).
@@ -29,7 +31,7 @@ function cacheRequest(baseUrl, body, sessionId) {
 // The explicit cache cacheRequest asks for on Anthropic models through OpenRouter. It lapses five minutes after its last
 // use, so ApiAgent.keepCacheWarm refreshes it while a long command runs.
 function expiringCache(baseUrl, model) {
-  try { return new URL(baseUrl).hostname === 'openrouter.ai' && String(model).startsWith('anthropic/'); }
+  try { return OPENROUTER_HOSTS.has(new URL(baseUrl).hostname) && String(model).startsWith('anthropic/'); }
   catch { return false; }
 }
 

@@ -86,6 +86,10 @@ Saved artifacts offer Download file or Download ZIP in the browser. A file must 
 
 On Windows, use the microphone beside the composer to dictate into your draft. Its tooltip shows the installed speech language. Send waits for the last recognized words; switching chats or hiding Harness stops dictation and keeps words in their original chat. Recordings stop after five minutes. Harness does not save microphone audio or use a transcription API. The button explains when local speech support is unavailable. Real microphone accuracy has not yet been checked.
 
+**Voice mode** (the sound-wave button beside Send) is a live conversation with the open chat. Harness listens, sends what you said when you stop talking, and reads the replies aloud sentence by sentence while they are written. Talk over a reply to stop it; a noise only pauses it. Code blocks and tables are left for the screen. Choose the language you speak (English, Greek or both) and the voice above the message box. It keeps listening while you work in another window, and ends when you press the button again, switch chats, or hide or close Harness. Everything runs on your computer. The first use downloads a 400 MB voice, [Supertonic 3](https://huggingface.co/Supertone/supertonic-3), whose OpenRAIL license limits what its speech may be used for. Headphones are the safest choice: with speakers the replies rely on echo cancellation, which has not been checked on real hardware.
+
+Voice mode also works in browser access, for example on a phone. The phone is only the microphone and the speaker: what you say goes to your computer over the private connection, is written down there, and the replies come back in the computer's voice. Allow the microphone when the browser asks. The screen stays on while you talk, and the replies use about 3.5 MB of data per minute of speech. Checked in a simulated phone; a real phone's microphone and speaker have not been.
+
 Use **+** to attach text/code, images, PDF or DOCX files. Documents are read locally as text; chips identify that layout, images and annotations are excluded. Up to four items attach at once, with a 64 KB text limit and a 10 MB source limit per document. PDFs support up to 200 pages. Scans need page images; protected or oversized documents show an error without truncating content or discarding the current draft. Original documents are not copied into agent workspaces.
 
 ## Requirements
@@ -129,6 +133,8 @@ Settings save as you change them; the footer **Close** only dismisses the window
 npm ci
 npm start
 ```
+
+On Linux x64, use `ONNXRUNTIME_NODE_INSTALL=skip npm ci`; otherwise voice mode's library also downloads NVIDIA CUDA files that Harness does not use.
 
 `Launch Phasma Harness.vbs` opens the app without a command window after dependencies are installed.
 

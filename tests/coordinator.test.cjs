@@ -1737,6 +1737,14 @@ test('Hub’s response schema is valid for strict structured outputs; an any-JSO
   assert.deepEqual(written.map(args => args.name), ['hideSteps', 'advisorModel', 'browserAccess']);
 });
 
+test('Hub is told when a message was sent in voice mode', async t => {
+  const { hub, session, calls, send } = await setup(t);
+  await hub.send({ id: session.id, text: 'How are the bots doing', spoken: true });
+  assert.match(JSON.parse(calls.at(-1).request.prompt).harnessNote, /live voice conversation/);
+  await send('Typed');
+  assert.equal(JSON.parse(calls.at(-1).request.prompt).harnessNote, undefined);
+});
+
 test('a Hub chat sends its /goal with user requests only, never with worker results', async t => {
   const { hub, session, calls, send } = await setup(t);
   hub.setGoal(session.id, 'Ship the parser');

@@ -7,6 +7,7 @@ const { promisify } = require('node:util');
 const zlib = require('node:zlib');
 const { randomBytes, randomUUID, createHmac, timingSafeEqual } = require('node:crypto');
 const { stateStream } = require('../ui/agent-state.js');
+const { downsampleHalf } = require('../ui/voice-core.js');
 
 const gzip = promisify(zlib.gzip);
 
@@ -14,6 +15,8 @@ const MAX_BODY = 16 * 1024 * 1024;
 const MAX_EVENT = 32 * 1024 * 1024;
 const EVENT_PART = 4 * 1024 * 1024;
 const WRITE_CHUNK = 64 * 1024;
+const MAX_VOICE_QUEUE_BYTES = 1024 * 1024;
+const MAX_VOICE_QUEUE_EVENTS = 2048;
 const SESSION_MS = 30 * 24 * 60 * 60 * 1000;
 const CLIENT_ID = /^[a-f0-9-]{36}$/;
 const REMOTE_METHODS = new Set([
@@ -24,12 +27,22 @@ const REMOTE_METHODS = new Set([
   'clearConversation', 'acknowledgeTask', 'applyCopy', 'undoComparison', 'undoRule', 'dreamNow', 'dismissSkillNotice', 'previewUndo', 'undoTurn', 'trustWorkspace', 'proposeWiki', 'answer', 'readDocument', 'answerConfirmation',
   'providerConnection', 'renewModels', 'providerModels', 'providerUsage',
   'connectorList', 'connectorSave', 'connectorAction', 'openFile', 'linkImage', 'routineList',
+  'voiceInfo', 'voicePrepare', 'voiceHear', 'voicePlan', 'voiceLiveStatus', 'voiceLiveStart', 'voiceLiveAudio', 'voiceLiveStop', 'speechInfo', 'speechPrepare', 'speechSay',
 ]);
+
+function voiceEventBytes(item) {
+  return item?.type === 'liveAudio' && typeof item.pcmBase64 === 'string' ? Buffer.byteLength(item.pcmBase64) : 0;
+}
 
 function failure(status, message) { return Object.assign(new Error(message), { status }); }
 function same(a, b) {
   const left = Buffer.from(String(a)), right = Buffer.from(String(b));
   return left.length === right.length && timingSafeEqual(left, right);
+}
+// Binary arguments travel as base64 text inside the JSON request; null when the text is not that, or is too long.
+function bytesOf(text, limit) {
+  return typeof text === 'string' && text.length <= limit && /^[A-Za-z0-9+/]*={0,2}$/.test(text)
+    ? new Uint8Array(Buffer.from(text, 'base64')) : null;
 }
 function originValue(value) {
   const url = new URL(value);
@@ -304,10 +317,12 @@ function* sseEventChunks(type, value, partLimit = EVENT_PART, writeChunk = WRITE
 }
 
 class RemoteRunner {
-  constructor({ key, invoke, snapshot, artifactDownload, sessions = [], saveSessions = () => {}, root = path.join(__dirname, '..') }) {
+  constructor({ key, invoke, snapshot, artifactDownload, onDisconnect = null, disconnectGraceMs = 10000, sessions = [], saveSessions = () => {}, root = path.join(__dirname, '..') }) {
     if (typeof key !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(key)) throw new Error('A private 32-byte remote key is required.');
     this.key = key; this.invoke = invoke; this.snapshot = snapshot; this.root = root;
-    this.artifactDownload = artifactDownload; this.downloads = new Map();
+    this.artifactDownload = artifactDownload; this.onDisconnect = onDisconnect; this.downloads = new Map();
+    this.disconnectGraceMs = typeof disconnectGraceMs === 'number' && Number.isFinite(disconnectGraceMs) && disconnectGraceMs >= 0 ? disconnectGraceMs : 10000;
+    this.disconnectTimers = new Map();
     if (!Array.isArray(sessions) || sessions.length > 64 || sessions.some(row => !Array.isArray(row) ||
         row.length !== 2 || typeof row[0] !== 'string' || !CLIENT_ID.test(row[0]) || !Number.isFinite(row[1])))
       throw new Error('The saved browser sessions are invalid.');
@@ -398,7 +413,8 @@ class RemoteRunner {
 
   async revokeSessions() {
     this.commitSessions(new Map());
-    for (const [key, client] of this.clients) this.disconnect(key, client);
+    for (const [key, client] of [...this.clients]) this.disconnect(key, client, { immediate: true });
+    this.flushDisconnectTimers();
     await this.stopDownloads();
   }
 
@@ -421,7 +437,8 @@ class RemoteRunner {
     if (url.pathname === '/api/logout' && req.method === 'POST') {
       await bodyJSON(req, 1024);
       const sessions = new Map(this.sessions); sessions.delete(session.id); this.commitSessions(sessions);
-      for (const [key, client] of this.clients) if (key.startsWith(session.id + '/')) this.disconnect(key, client);
+      for (const [key, client] of [...this.clients]) if (key.startsWith(session.id + '/')) this.disconnect(key, client, { immediate: true });
+      this.flushDisconnectTimers(session.id + '/');
       await this.stopDownloads(session.id);
       return this.json(res, 200, { connected: false });
     }
@@ -447,15 +464,32 @@ class RemoteRunner {
       this.answer(client, ...value.args); return this.json(res, 200, { result: null });
     }
     if (value.method === 'readDocument') {
-      const document = value.args[0];
-      if (value.args.length !== 1 || typeof document?.name !== 'string' || typeof document.base64 !== 'string' ||
-          document.base64.length > 14 * 1024 * 1024 || !/^[A-Za-z0-9+/]*={0,2}$/.test(document.base64))
+      const document = value.args[0], bytes = bytesOf(document?.base64, 14 * 1024 * 1024);
+      if (value.args.length !== 1 || typeof document?.name !== 'string' || !bytes)
         throw failure(400, 'Use a PDF or DOCX document under 10 MB.');
-      value.args = [{ name: document.name, bytes: new Uint8Array(Buffer.from(document.base64, 'base64')) }];
+      value.args = [{ name: document.name, bytes }];
+    }
+    if (value.method === 'voiceHear') {
+      const audio = bytesOf(value.args[0], 14 * 1024 * 1024);
+      if (!audio) throw failure(400, 'Send the recorded audio.');
+      value.args[0] = audio;
+    }
+    if (value.method === 'voiceLiveAudio') {
+      const audio = bytesOf(value.args[1], 96 * 1024);
+      if (!audio) throw failure(400, 'Send valid live audio.');
+      value.args[1] = audio;
     }
     let result;
-    try { result = await this.invoke(value.method, value.args, options => this.ask(client, options)); }
+    try { result = await this.invoke(value.method, value.args, options => this.ask(client, options), client); }
     catch (error) { throw failure(400, error.message || 'Runner command failed.'); }
+    // ponytail: plain 16-bit sound, about 3.5 MB compressed for a minute of talking. Compress it (Opus) if mobile data matters.
+    if (value.method === 'speechSay') {
+      if (result?.pcm && result.sampleRate >= 40000) {
+        const half = downsampleHalf(result.pcm);
+        result = { ...result, pcm: half, sampleRate: Math.floor(result.sampleRate / 2) };
+      }
+      result = { ...result, pcm: Buffer.from(result.pcm.buffer, result.pcm.byteOffset, result.pcm.byteLength).toString('base64') };
+    }
     return this.json(res, 200, { result: this.reply(this.clients.get(client), value, result) ?? null });
   }
 
@@ -549,7 +583,8 @@ class RemoteRunner {
     const key = session.id + '/' + id;
     const previous = this.clients.get(key);
     if (!previous && this.clients.size >= 8) throw failure(429, 'Too many connected browser views.');
-    if (previous) this.disconnect(key, previous);
+    this.clearDisconnectTimer(key);
+    if (previous) this.disconnect(key, previous, { replaced: true });
     // The first state is complete and records what this browser holds; later ones carry only the chats that changed.
     const stream = stateStream();
     // A gzip stream flushed after every chunk: compressed, yet each update still arrives at once with bounded buffering.
@@ -557,7 +592,7 @@ class RemoteRunner {
     const client = {
       key, res, out, expires: session.expires,
       blocked: false, streaming: null, pumping: false,
-      latest: new Map(), stream, pendingState: null,
+      latest: new Map(), voiceQueue: [], voiceBytes: 0, stream, pendingState: null,
     };
     this.clients.set(key, client);
     res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'keep-alive', 'X-Accel-Buffering': 'no',
@@ -568,7 +603,7 @@ class RemoteRunner {
       out.on('error', () => this.disconnect(key, client));
     }
     client.timer = setInterval(() => {
-      if (Date.now() >= client.expires) this.disconnect(key, client);
+      if (Date.now() >= client.expires) this.disconnect(key, client, { immediate: true });
       else if (!client.blocked && !client.streaming) client.blocked = !out.write(': heartbeat\n\n');
     }, 20000);
     client.timer.unref();
@@ -593,9 +628,13 @@ class RemoteRunner {
     client.pumping = true;
     try {
       while (!client.blocked && !client.res.destroyed && this.clients.get(client.key) === client) {
-        if (Date.now() >= client.expires) { this.disconnect(client.key, client); return; }
+        if (Date.now() >= client.expires) { this.disconnect(client.key, client, { immediate: true }); return; }
         if (!client.streaming) {
-          if (client.pendingState !== null) {
+          if (client.voiceQueue?.length) {
+            const item = client.voiceQueue.shift();
+            client.voiceBytes = Math.max(0, (client.voiceBytes || 0) - voiceEventBytes(item));
+            client.streaming = sseEventChunks('voice', item);
+          } else if (client.pendingState !== null) {
             const pending = client.pendingState;
             client.pendingState = null;
             client.streaming = sseEventChunks('state', client.stream.push(pending));
@@ -632,7 +671,7 @@ class RemoteRunner {
   // what was sent, so a state replaced before sending would leave the browser holding chats it never got.
   sendState(client, value) {
     if (client.res.destroyed || this.clients.get(client.key) !== client) return;
-    if (Date.now() >= client.expires) { this.disconnect(client.key, client); return; }
+    if (Date.now() >= client.expires) { this.disconnect(client.key, client, { immediate: true }); return; }
     client.pendingState = value;
     if (!client.blocked && !client.streaming) this.pump(client);
   }
@@ -649,7 +688,7 @@ class RemoteRunner {
 
   sendEvent(client, type, value, replaceable = false) {
     if (client.res.destroyed || this.clients.get(client.key) !== client) return;
-    if (Date.now() >= client.expires) { this.disconnect(client.key, client); return; }
+    if (Date.now() >= client.expires) { this.disconnect(client.key, client, { immediate: true }); return; }
     if (client.blocked || client.streaming) {
       if (replaceable) { client.latest.set(type, value); return; }
       throw failure(503, 'The browser connection is busy. Retry after it reconnects.');
@@ -659,7 +698,7 @@ class RemoteRunner {
   }
 
   broadcast(type, value) {
-    if (!['state', 'update'].includes(type)) throw new Error('Only runner state and update snapshots may be broadcast.');
+    if (!['state', 'update', 'voice'].includes(type)) throw new Error('Only runner state, update and voice snapshots may be broadcast.');
     if (!this.clients.size) return;
     if (type === 'state') {
       for (const [key, client] of [...this.clients]) {
@@ -668,6 +707,49 @@ class RemoteRunner {
         } catch {
           this.disconnect(key, client);
         }
+      }
+      return;
+    }
+
+    if (type === 'voice' && typeof value?.type === 'string' && value.type.startsWith('live')) {
+      const owner = typeof value.owner === 'string' && value.owner ? value.owner : null;
+      if (owner === 'desktop') return;
+      let targets;
+      if (owner) {
+        const target = this.clients.get(owner);
+        if (!target) return;
+        targets = [[owner, target]];
+      } else {
+        targets = [...this.clients];
+      }
+      const itemBytes = voiceEventBytes(value);
+      for (const [key, client] of targets) {
+        if (client.res.destroyed || this.clients.get(key) !== client) continue;
+        if (Date.now() >= client.expires) { this.disconnect(key, client, { immediate: true }); continue; }
+        client.voiceQueue ||= [];
+        if (typeof client.voiceBytes !== 'number') client.voiceBytes = 0;
+        if (value.type === 'liveInterrupt') {
+          const kept = [];
+          for (const item of client.voiceQueue) {
+            if (item?.type === 'liveAudio') client.voiceBytes = Math.max(0, client.voiceBytes - voiceEventBytes(item));
+            else kept.push(item);
+          }
+          client.voiceQueue = kept;
+        }
+        client.voiceQueue.push(value);
+        client.voiceBytes += itemBytes;
+        while (client.voiceBytes > MAX_VOICE_QUEUE_BYTES) {
+          const audioIndex = client.voiceQueue.findIndex(item => item?.type === 'liveAudio');
+          if (audioIndex < 0) { client.voiceBytes = 0; break; }
+          const [dropped] = client.voiceQueue.splice(audioIndex, 1);
+          client.voiceBytes = Math.max(0, client.voiceBytes - voiceEventBytes(dropped));
+        }
+        while (client.voiceQueue.length > MAX_VOICE_QUEUE_EVENTS) {
+          const dropIndex = client.voiceQueue.findIndex(item => item?.type === 'liveAudio' || item?.type === 'liveTranscript');
+          const [dropped] = client.voiceQueue.splice(dropIndex >= 0 ? dropIndex : 0, 1);
+          client.voiceBytes = Math.max(0, client.voiceBytes - voiceEventBytes(dropped));
+        }
+        if (!client.blocked && !client.streaming) this.pump(client);
       }
       return;
     }
@@ -701,13 +783,31 @@ class RemoteRunner {
     this.pending.delete(id); clearTimeout(pending.timer); pending.resolve(accepted);
   }
 
-  disconnect(key, client) {
+  clearDisconnectTimer(key) {
+    const timer = this.disconnectTimers.get(key);
+    if (!timer) return;
+    clearTimeout(timer);
+    this.disconnectTimers.delete(key);
+  }
+
+  flushDisconnectTimers(prefix = '') {
+    for (const [key, timer] of [...this.disconnectTimers]) {
+      if (prefix && !key.startsWith(prefix)) continue;
+      clearTimeout(timer);
+      this.disconnectTimers.delete(key);
+      if (!this.clients.has(key)) try { this.onDisconnect?.(key); } catch {}
+    }
+  }
+
+  disconnect(key, client, { immediate = false, replaced = false } = {}) {
     if (this.clients.get(key) !== client) return;
     const active = !!(client.blocked || client.streaming);
     const streaming = client.streaming;
     client.streaming = null;
     client.pendingState = null;
     client.latest.clear();
+    if (client.voiceQueue) client.voiceQueue.length = 0;
+    client.voiceBytes = 0;
     this.clients.delete(key);
     clearInterval(client.timer);
     try { streaming?.return?.(); } catch {}
@@ -719,6 +819,18 @@ class RemoteRunner {
       client.out.end();
     }
     for (const [id, pending] of this.pending) if (pending.client === key) this.settle(id, false);
+    if (replaced) return;
+    this.clearDisconnectTimer(key);
+    if (immediate || this.closing || this.disconnectGraceMs <= 0) {
+      try { this.onDisconnect?.(key); } catch {}
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (this.disconnectTimers.get(key) === timer) this.disconnectTimers.delete(key);
+      if (!this.clients.has(key)) try { this.onDisconnect?.(key); } catch {}
+    }, this.disconnectGraceMs);
+    timer.unref?.();
+    this.disconnectTimers.set(key, timer);
   }
 
   async asset(req, res, url) {
@@ -757,7 +869,8 @@ class RemoteRunner {
 
   async close() {
     this.closing = true;
-    for (const [key, client] of this.clients) this.disconnect(key, client);
+    for (const [key, client] of [...this.clients]) this.disconnect(key, client, { immediate: true });
+    this.flushDisconnectTimers();
     for (const id of this.pending.keys()) this.settle(id, false);
     const server = this.server;
     this.server = null;
@@ -767,4 +880,4 @@ class RemoteRunner {
   }
 }
 
-module.exports = { RemoteRunner, remoteKey, originValue, REMOTE_METHODS, EVENT_PART };
+module.exports = { RemoteRunner, remoteKey, originValue, REMOTE_METHODS, EVENT_PART, MAX_VOICE_QUEUE_BYTES };

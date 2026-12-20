@@ -7,7 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { Dictation, cleanText, microphoneAllowed, voiced } = require('../src/dictation.cjs');
 
-const model = content => ({ file: `${content}.bin`, bytes: Buffer.byteLength(content), sha256: crypto.createHash('sha256').update(content).digest('hex') });
+const model = content => ({ file: `${content}.bin`, url: `https://models.test/${content}.bin`, bytes: Buffer.byteLength(content), sha256: crypto.createHash('sha256').update(content).digest('hex') });
 const MODELS = { base: model('base-model'), small: model('small-model') };
 
 // A fake engine worker: "load" answers with the given GPU flag, "transcribe" with the given text.
@@ -110,6 +110,55 @@ test('Stop asks the page for its audio; without it in time, or when discarded, t
   await voice.stop(third.id, { discard: true });
   assert.equal(voice.snapshot().state, 'idle');
   await assert.rejects(voice.transcribe(third.id, speech()), /current dictation/);
+});
+
+test('a live recording stays open, returns each utterance and hints English terms only', async t => {
+  const { voice, children, events } = fixture(t);
+  voice.maxMs = 1; voice.stopMs = 1;
+  const source = { ...request(), live: true };
+  voice.start(source);
+  assert.equal(voice.live, true);
+  const words = 'GTAO, TLAS';
+  const first = await voice.transcribe(source.id, speech(), { language: 'en', words });
+  assert.deepEqual([first.text, first.state], ['Hello there', 'listening']);
+  assert.equal((await voice.transcribe(source.id, new Int16Array(16000).buffer, { words })).text, '', 'silence gives no words');
+  assert.equal((await voice.transcribe(source.id, speech(), { language: 'el', words })).text, 'Hello there');
+  assert.deepEqual(children[0].messages.filter(message => message.type === 'transcribe').map(message => [message.language, message.prompt]),
+    [['en', 'We are talking about GTAO, TLAS.'], ['el', undefined]]);
+  for (const options of [{ words: 'x'.repeat(401) }, { words: 'a\nb' }, { words: 5 }, { language: 'xx' }])
+    await assert.rejects(voice.transcribe(source.id, speech(), options), /valid text|Choose English/);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(voice.recording, true, 'no time limit ends it');
+  assert.equal(events.some(event => event.type === 'text'), false, 'its words are answers, not draft events');
+
+  await voice.stop(source.id, { discard: true });
+  assert.deepEqual([voice.live, voice.recording, voice.busy], [false, false, false]);
+  await assert.rejects(voice.transcribe(source.id, speech()), /current dictation/);
+});
+
+test('a phone gets its words without a recording, so dictation here stays free and a lost phone leaves nothing open', async t => {
+  const { voice, children, events } = fixture(t);
+  voice.idleMs = 20;
+  await voice.warm();
+  await until(() => !voice.worker);
+  assert.equal(children[0].dead, true, 'a phone that never says a word does not keep the model loaded');
+
+  const here = request();
+  voice.start(here);
+  assert.deepEqual(await voice.hear(new Uint8Array(speech()), { language: 'en', words: 'GTAO' }), { text: 'Hello there' });
+  assert.equal(children.at(-1).messages.at(-1).prompt, 'We are talking about GTAO.');
+  assert.equal(voice.snapshot().id, here.id, 'the recording on this computer goes on');
+  assert.deepEqual(await voice.hear(new Uint8Array(32000), {}), { text: '' }, 'silence gives no words');
+  assert.equal(events.some(event => event.type === 'text'), false, 'and none of it reaches the desktop draft');
+  await assert.rejects(voice.hear(new Uint8Array(3), {}), /not valid audio/);
+  await assert.rejects(voice.hear(new Uint8Array(speech()), { language: 'xx' }), /Choose English/);
+
+  await voice.stop(here.id, { discard: true });
+  await until(() => !voice.worker);
+  const missing = fixture(t, { engine: false });
+  await assert.rejects(missing.voice.hear(new Uint8Array(speech()), {}), /not available/);
+  await assert.rejects(missing.voice.warm(), /not available/);
+  assert.deepEqual(missing.fetches, [], 'and downloads nothing');
 });
 
 test('the pinned model downloads once and is checksum-checked; a GPU machine moves to the small model', async t => {

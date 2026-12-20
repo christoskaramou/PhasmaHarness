@@ -24,7 +24,16 @@ api.voiceInfo = () => ipcRenderer.invoke('voiceInfo');
 api.readDocument = value => ipcRenderer.invoke('readDocument', value);
 api.voiceStart = value => ipcRenderer.invoke('voiceStart', value);
 api.voiceStop = id => ipcRenderer.invoke('voiceStop', id);
-api.voiceTranscribe = (id, audio) => ipcRenderer.invoke('voiceTranscribe', id, audio);
+api.voiceTranscribe = (id, audio, options) => ipcRenderer.invoke('voiceTranscribe', id, audio, options);
+api.voicePlan = value => ipcRenderer.invoke('voicePlan', value);
+api.voiceLiveStatus = () => ipcRenderer.invoke('voiceLiveStatus');
+api.voiceLiveStart = value => ipcRenderer.invoke('voiceLiveStart', value);
+api.voiceLiveAudio = (id, audio) => ipcRenderer.invoke('voiceLiveAudio', id, audio);
+api.voiceLiveStop = id => ipcRenderer.invoke('voiceLiveStop', id);
+api.voiceKey = (provider, key) => ipcRenderer.invoke('voiceKey', provider, key);
+api.speechInfo = () => ipcRenderer.invoke('speechInfo');
+api.speechPrepare = () => ipcRenderer.invoke('speechPrepare');
+api.speechSay = value => ipcRenderer.invoke('speechSay', value);
 api.onVoice = callback => {
   const listener = (_event, value) => callback(value);
   ipcRenderer.on('voice', listener);

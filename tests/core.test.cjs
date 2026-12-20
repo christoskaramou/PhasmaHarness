@@ -841,6 +841,29 @@ test('/goal pins a goal that each turn includes until it is cleared', async t =>
   complete(controller, session, fake.turnIds.at(-1));
 });
 
+test('a message sent in voice mode asks for a spoken answer, also from the queue, and the chat does not show that', async t => {
+  const { controller, fake } = await setup(t);
+  const session = controller.create();
+  const inputs = () => fake.calls.filter(call => call.method === 'turn/start').map(call => call.params.input[0].text);
+  await controller.send({ id: session.id, text: 'What is a wave', mode: 'terra-light', task: 'off', spoken: true });
+  assert.match(inputs().at(-1), /live voice conversation[^]*read aloud[^]*What is a wave/);
+  await controller.send({ id: session.id, text: 'Say it again', mode: 'terra-light', task: 'off', spoken: true });
+  assert.equal(session.queue.length, 1);
+  complete(controller, session, fake.turnIds.at(-1));
+  await until(() => inputs().length === 2);
+  assert.match(inputs().at(-1), /live voice conversation[^]*Say it again/);
+  assert.equal(inputs().at(-1).match(/live voice conversation/g).length, 1);
+  await controller.send({ id: session.id, text: 'No, shorter', mode: 'terra-light', task: 'off', spoken: true });
+  await controller.queuedMessage(session.id, session.queue[0].id, 'steer');
+  assert.match(fake.calls.find(call => call.method === 'turn/steer').params.input[0].text, /live voice conversation[^]*No, shorter/, 'Send now too');
+  complete(controller, session, fake.turnIds.at(-1));
+  await controller.send({ id: session.id, text: 'Typed', mode: 'terra-light', task: 'off' });
+  assert.doesNotMatch(inputs().at(-1), /voice conversation/);
+  complete(controller, session, fake.turnIds.at(-1));
+  const shown = session.items.filter(item => item.type === 'userMessage').map(item => item.content[0].text);
+  assert.ok(shown.length && shown.every(text => !/voice conversation/.test(text)), JSON.stringify(shown));
+});
+
 test('/goal is not sent with bot replies, mail, delegated results or routine runs', async t => {
   const { controller, fake } = await setup(t);
   const session = controller.create();

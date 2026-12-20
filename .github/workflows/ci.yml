@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+# The voice of voice mode runs on the CPU; without this, its library downloads NVIDIA's CUDA files on Linux.
+env:
+  ONNXRUNTIME_NODE_INSTALL: skip
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true

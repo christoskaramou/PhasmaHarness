@@ -20,7 +20,7 @@ function loadNative() {
 const silence = seconds => new Int16Array(16000 * seconds).buffer;
 // Threads speed the CPU build up to about 16 on a desktop CPU; two stay free for the app.
 const threads = Math.max(1, Math.min(16, os.cpus().length - 2));
-const transcribe = (audio, language) => context.transcribeData(audio, { language, temperature: 0, maxThreads: threads }).promise;
+const transcribe = (audio, language, prompt) => context.transcribeData(audio, { language, temperature: 0, maxThreads: threads, ...(prompt ? { prompt } : {}) }).promise;
 
 // Loads a model and warms it: the first call compiles GPU pipelines (seconds), so it runs before the user stops talking.
 // A second second of silence that still takes over a second means no usable GPU (CPU build, or a software driver).
@@ -47,7 +47,7 @@ process.on('message', async message => {
     if (message.type === 'transcribe') {
       const pcm = message.pcm;
       const audio = pcm.buffer.slice(pcm.byteOffset, pcm.byteOffset + pcm.byteLength);
-      const result = await transcribe(audio, message.language);
+      const result = await transcribe(audio, message.language, message.prompt);
       process.send({ type: 'text', id: message.id, text: String(result.result || '') });
     }
   } catch (error) {

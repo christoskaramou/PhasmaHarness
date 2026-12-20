@@ -37,6 +37,7 @@
   }
 
   function credentials() {
+    window.HarnessVoice?.end();
     login.hidden = false;
     const form = login.querySelector('form'), input = login.querySelector('input');
     const message = login.querySelector('[role=alert]'), button = login.querySelector('button');
@@ -179,12 +180,13 @@
     'browseWorkspace', 'settings', 'create', 'permissions', 'load', 'image', 'stepDetail', 'rename',
     'archive', 'deleteSession', 'preview', 'send', 'stop', 'reviseJob', 'reconcileJob', 'jobBudget',
     'stopArtifactRun', 'artifactAction', 'stopDownloads', 'appInfo', 'runnerInfo', 'updateStatus', 'queuedMessage', 'backgroundTask', 'replySuggestion', 'suggestWiki', 'summarizeLast', 'adviseChat', 'setGoal', 'requestReview', 'visualize', 'compact',
-    'clearConversation', 'acknowledgeTask', 'applyCopy', 'undoComparison', 'undoRule', 'dreamNow', 'dismissSkillNotice', 'previewUndo', 'undoTurn', 'trustWorkspace', 'proposeWiki', 'answer', 'answerConfirmation', 'renewModels', 'providerModels', 'providerUsage', 'openFile', 'linkImage', 'routineList'])
+    'clearConversation', 'acknowledgeTask', 'applyCopy', 'undoComparison', 'undoRule', 'dreamNow', 'dismissSkillNotice', 'previewUndo', 'undoTurn', 'trustWorkspace', 'proposeWiki', 'answer', 'answerConfirmation', 'renewModels', 'providerModels', 'providerUsage', 'openFile', 'linkImage', 'routineList',
+    'voiceInfo', 'speechInfo', 'speechPrepare', 'voicePlan', 'voiceLiveStatus', 'voiceLiveStart', 'voiceLiveStop'])
     api[method] = (...args) => call(method, args);
   for (const method of ['nativeProviderAction',
     'runnerAutostart', 'runnerNotifications', 'quitRunner', 'restartRunner','exportConversation', 'cursorLogin',
     'cursorRefresh', 'cursorLogout', 'claudeLogin', 'claudeRefresh', 'claudeLogout', 'connectChatGPT', 'logoutChatGPT',
-    'installProvider', 'providerSettings', 'providerKey', 'localModel', 'jevSaveKey',
+    'installProvider', 'providerSettings', 'providerKey', 'voiceKey', 'localModel', 'jevSaveKey',
     'jevRemoveKey', 'jevTest', 'checks', 'phasmaGameChecks', 'diagnostics', 'openLogs', 'checkUpdates', 'installUpdate', 'chooseWorkspace',
     'remoteInfo', 'remoteStart', 'remoteStop', 'remoteDisconnectAll', 'remoteResetLink'])
     api[method] = async () => { throw new Error('Use the runner host for this action.'); };
@@ -217,10 +219,25 @@
     if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Only web links can be opened.');
     window.open(url.href, '_blank', 'noopener,noreferrer');
   };
-  api.voiceInfo = async () => ({ supported: false, reason: 'Local dictation is available in the desktop app.' });
-  api.voiceStart = async () => { throw new Error('Use local dictation in the desktop app.'); };
+  const toBase64 = bytes => {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+    return btoa(binary);
+  };
+  // Voice mode: this page records and plays, the runner listens and speaks. Both calls change nothing there, so they are
+  // asked once more after a lost connection, and a moment without signal does not cost what was said.
+  const twice = (method, args) => call(method, args).catch(() => new Promise(resolve => setTimeout(resolve, 1000)).then(() => call(method, args)));
+  // Loads the model meanwhile; what goes wrong with it comes back with the first words.
+  api.voiceStart = async () => { call('voicePrepare', []).catch(() => {}); };
   api.voiceStop = async () => null;
+  api.voiceTranscribe = (_id, audio, options) => twice('voiceHear', [toBase64(new Uint8Array(audio)), options]);
+  api.voiceLiveAudio = (id, audio) => call('voiceLiveAudio', [id, toBase64(new Uint8Array(audio))]);
+  api.speechSay = async value => {
+    const sound = await twice('speechSay', [value]);
+    return { ...sound, pcm: new Int16Array(Uint8Array.from(atob(sound.pcm), char => char.charCodeAt(0)).buffer) };
+  };
   api.disconnect = async () => {
+    window.HarnessVoice?.end();
     await ready;
     const response = await fetch('/api/logout', { method: 'POST', credentials: 'omit', redirect: 'error',
       headers: { ...headers(), 'Content-Type': 'application/json' }, body: '{}' });
@@ -231,9 +248,7 @@
   };
   api.readDocument = async ({ name, bytes }) => {
     if (!(bytes instanceof Uint8Array) || bytes.length > 10 * 1024 * 1024) throw new Error('Use a document under 10 MB.');
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
-    return call('readDocument', [{ name, base64: btoa(binary) }]);
+    return call('readDocument', [{ name, base64: toBase64(bytes) }]);
   };
   window.router = api;
   ready = connect();

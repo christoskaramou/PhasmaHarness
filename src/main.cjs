@@ -132,7 +132,7 @@ async function start() {
     quit: () => { quitting = true; app.quit(); }, restart });
   ({ controller, agents } = runner);
   if (installQuitRequested) { app.quit(); return; }
-  const { updater, voice } = runner;
+  const { updater, voice, liveVoice, speech } = runner;
   log.info('Started', { version: app.getVersion(), electron: process.versions.electron, platform: `${process.platform} ${process.arch} ${os.release()}`, packaged: app.isPackaged });
   updater.on('state', state => { if (window && !window.isDestroyed()) window.webContents.send('update', state); });
   updater.on('state', state => browserAccess?.broadcast('update', state));
@@ -163,9 +163,11 @@ async function start() {
   window.once('closed', () => nativeTheme.removeListener('updated', updateWindowAppearance));
   window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   window.webContents.on('will-navigate', event => event.preventDefault());
-  // Only the microphone, for the app's own page, while a dictation is recording; everything else stays denied.
+  // Only the microphone, for the app's own page, while a dictation or desktop-owned live voice call is active; everything else stays denied.
+  const liveOwner = () => (liveVoice.activeOwner !== undefined ? liveVoice.activeOwner : liveVoice.session?.owner) || null;
+  const desktopLive = () => liveVoice.active && (!liveOwner() || liveOwner() === 'desktop');
   const microphone = (contents, permission, url, mediaTypes) => microphoneAllowed({ permission, mediaTypes, url, rendererURL,
-    fromWindow: contents === window.webContents, recording: voice.recording });
+    fromWindow: contents === window.webContents, recording: voice.recording || desktopLive() });
   window.webContents.session.setPermissionRequestHandler((contents, permission, callback, details) =>
     callback(microphone(contents, permission, details?.requestingUrl, details?.mediaTypes)));
   // Permission checks other than the microphone keep Electron's default answer.
@@ -173,8 +175,18 @@ async function start() {
     permission !== 'media' || microphone(contents, permission, details?.requestingUrl, [details?.mediaType]));
   // Hiding or leaving the window asks the page to hand over what it recorded; a closed or crashed page loses it.
   const stopVoice = () => voice.stop().catch(error => log.warn('Dictation cleanup failed', { error: error.message }));
-  const dropVoice = () => voice.stop(undefined, { discard: true }).catch(error => log.warn('Dictation cleanup failed', { error: error.message }));
-  for (const event of ['hide', 'blur', 'minimize']) window.on(event, stopVoice);
+  const dropVoice = () => {
+    voice.stop(undefined, { discard: true }).catch(error => log.warn('Dictation cleanup failed', { error: error.message }));
+    liveVoice.stop(undefined, { owner: 'desktop' });
+  };
+  // Voice mode goes on while the user works in another window; only hiding Harness ends it. Windows also reports a minimized
+  // window as hidden.
+  for (const event of ['blur', 'minimize', 'hide']) window.on(event, () => {
+    const isLive = voice.live || desktopLive();
+    if (!isLive) stopVoice();
+    else if (event === 'hide' && !window.isMinimized()) dropVoice();
+  });
+  window.on('close', dropVoice);
   window.on('closed', dropVoice);
   window.on('unresponsive', () => log.warn('Window unresponsive'));
   window.on('responsive', () => log.info('Window responsive again'));
@@ -182,8 +194,13 @@ async function start() {
     log.error('Renderer process gone', { reason: details?.reason || null, exitCode: details?.exitCode ?? null });
     dropVoice();
   });
-  voice.on('event', event => {
+  for (const source of [voice, speech]) source.on('event', event => {
     if (!window.isDestroyed()) window.webContents.send('voice', event);
+  });
+  speech.on('event', event => browserAccess?.broadcast('voice', event));
+  liveVoice.on('event', event => {
+    if ((!event?.owner || event.owner === 'desktop') && !window.isDestroyed()) window.webContents.send('voice', event);
+    if (!event?.owner || event.owner !== 'desktop') browserAccess?.broadcast('voice', event);
   });
   desktop = new RunnerWindow({ app, window, Tray, Menu, Notification, icon: path.join(__dirname, '..', 'ui', process.platform === 'win32' ? 'icon.ico' : 'icon.png'),
     settingsFile: path.join(app.getPath('userData'), 'runner-window.json'),
@@ -270,7 +287,8 @@ async function start() {
     openFolder: folder => shell.openPath(folder), stopDownloads: () => browserAccess?.stopDownloads(),
     normalizeImage: (url, signal) => runner.documents.image(url, signal),
     // A browser-access call never opens a linked file on this computer.
-    linkShell: () => browserRequest.getStore() ? null : shell });
+    linkShell: () => browserRequest.getStore() ? null : shell,
+    voiceOwner: () => browserRequest.getStore()?.client || 'desktop' });
   handle('answerConfirmation', (id, accepted) => confirmation.answer(id, accepted));
   const browserInfo = () => ({ ...(browserAccess?.info() || { running: false, port: browserSettings?.value.port || 8788,
     origin: browserSettings?.value.origin || null }), connectionURL: browserAccess?.connectionURL() || null, error: browserError });
@@ -281,7 +299,8 @@ async function start() {
     const access = new RemoteRunner({ key: browserSettings.key(), sessions: configuration.sessions,
       saveSessions: sessions => browserSettings.save({ sessions }), snapshot: () => agents.snapshot(),
       artifactDownload: (args, signal) => agents.artifactDownload(args, signal),
-      invoke: (name, args, ask) => browserRequest.run({ ask }, () => invoke(name, args)) });
+      onDisconnect: key => liveVoice.stop(undefined, { owner: key }),
+      invoke: (name, args, ask, client) => browserRequest.run({ ask, client }, () => invoke(name, args)) });
     try {
       await access.listen(configuration);
       if (quitting || closing) throw new Error('The runner is stopping.');
@@ -316,19 +335,20 @@ async function start() {
     if (browserAccess) browserAccess.key = key;
     return browserInfo();
   });
-  handle('voiceInfo', () => voice.info());
   handle('voiceStart', value => {
-    if (!value || !window.isVisible() || !window.isFocused()) throw new Error('Open Harness to dictate a message.');
+    const fallback = value?.live === true && liveVoice.canFallback(value.id);
+    if (!value || !window.isVisible() || (!window.isFocused() && !fallback)) throw new Error('Open Harness to dictate a message.');
     const session = agents.owner(value.sessionId).session(value.sessionId);
     if (session.archived) throw new Error('Choose an active chat.');
-    return voice.start({ id: value.id, sessionId: session.id });
+    return voice.start({ id: value.id, sessionId: session.id, live: value.live === true });
   });
   handle('voiceStop', id => {
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/.test(id)) throw new Error('Choose the current dictation.');
     return voice.stop(id, { discard: true });
   });
   // The recorded audio; Dictation checks it is the open recording's and valid PCM before it reaches the engine.
-  handle('voiceTranscribe', (id, audio) => voice.transcribe(id, audio));
+  handle('voiceTranscribe', (id, audio, options) => voice.transcribe(id, audio, { words: options?.words, language: options?.language }));
+  handle('voiceKey', (provider, key) => key === null ? liveVoice.removeKey(provider) : liveVoice.saveKey(provider, key));
   for (const action of ['cursorLogin', 'cursorRefresh', 'cursorLogout']) handle(action, async () => {
     if (controller.busy) throw new Error('Wait for the current turn to finish.');
     if (action === 'cursorLogin') {
@@ -583,6 +603,8 @@ app.on('before-quit', event => {
   event.preventDefault();
   if (closing) return;
   quitting = true;
+  runner?.voice?.stop(undefined, { discard: true }).catch(() => {});
+  runner?.liveVoice?.stop();
   if (window && !window.isDestroyed()) window.hide();
   closing = (async () => {
     try { await browserAccess?.close(); }

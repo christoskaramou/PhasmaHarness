@@ -13,6 +13,9 @@ const { DecisionLog } = require('./trace.cjs');
 const { containRunner } = require('./runner-containment.cjs');
 const { Updater } = require('./updater.cjs');
 const { Dictation } = require('./dictation.cjs');
+const { Speech } = require('./speech.cjs');
+const { LiveVoice } = require('./live-voice.cjs');
+const { parseAutoEffort } = require('../ui/agent-state.js');
 const { DocumentReader } = require('./documents.cjs');
 const { sweepAgentFiles } = require('./providers/antigravity.cjs');
 const { readSessionData, atomicWrite } = require('./session-store.cjs');
@@ -77,8 +80,68 @@ async function createRunner({ app, data = app?.getPath('userData'), safeStorage,
   }
   agents.settingsTools = new (require('./settings-tools.cjs').SettingsTools)({ agents, controller, wikiStore });
   const voice = new Dictation({ modelDirectory: path.join(data, 'speech-models'), fetch });
+  const speech = new Speech({ modelDirectory: path.join(data, 'speech-models', 'supertonic-3'), fetch });
+  let voiceBridge = null;
+  const liveVoice = new LiveVoice({
+    keyDirectory: path.join(data, 'voice-keys'),
+    safeStorage,
+    getSettings: () => controller.data.settings || {},
+    getProviders: () => controller.data.settings.providers || [],
+    hasProviderKey: id => !!controller.providers?.configured(id),
+    readProviderKey: id => controller.providers.key(id).read(),
+    resolveTarget({ agentId, sessionId, mode } = {}) {
+      let worker = controller;
+      try {
+        worker = sessionId ? agents.owner(sessionId) : agents.controller(agentId || 'main');
+      } catch {
+        worker = controller;
+      }
+      let session = null;
+      if (sessionId) {
+        try { session = worker.session(sessionId); } catch { session = null; }
+      }
+      const profile = agents.profile(worker.agentId);
+      const isGroup = !!(session?.group || session?.groupChatId || profile?.group);
+      const chosen = worker.runMode(mode || worker.data.settings.mode);
+      const choice = parseAutoEffort(chosen)
+        ? worker.autoEffortDefault(chosen)
+        : chosen !== 'auto'
+          ? worker.resolveWorker(chosen)
+          : null;
+      const provider = choice?.provider || null;
+      const model = choice?.model || null;
+      const effectiveMode = choice?.id || chosen;
+      const history = (session?.items || [])
+        .filter(item => item && !item.internal && (item.type === 'userMessage' || item.type === 'agentMessage'))
+        .map(item => {
+          const text = item.type === 'userMessage'
+            ? (Array.isArray(item.content) ? item.content.map(part => (typeof part === 'string' ? part : typeof part?.text === 'string' ? part.text : '')).join(' ') : typeof item.text === 'string' ? item.text : '').trim()
+            : (typeof item.text === 'string' ? item.text : '').trim();
+          return text ? { role: item.type === 'userMessage' ? 'user' : 'assistant', text } : null;
+        })
+        .filter(Boolean)
+        .slice(-12);
+      const workspaceName = path.basename(session?.workspace || worker.data.settings.workspace || '');
+      const botName = agents.agentName(worker.agentId);
+      const systemPrompt = workspaceName
+        ? `You are ${botName} in workspace ${workspaceName}.`
+        : `You are ${botName}.`;
+      return { mode: effectiveMode, provider, model, isGroup, systemPrompt, history };
+    },
+    recordTurn({ sessionId, engine, label, userText, assistantText }) {
+      if (!sessionId) return;
+      agents.owner(sessionId).recordLiveVoiceTurn(sessionId, { engine, label, userText, assistantText });
+    },
+    dispatchTask({ sessionId, request }) {
+      return dispatchLiveVoiceTask({ agents, sessionId, request, voiceBridge, liveVoice, log });
+    },
+    log: message => log?.warn('Live voice', { message }),
+  });
+  voiceBridge = createLiveVoiceBridge({ agents, liveVoice });
   const documents = new DocumentReader();
   agents.updateBlockedReason = () => voice.busy ? 'Finish dictation before updating.'
+    : liveVoice.active ? 'End voice mode before updating.'
+    : speech.busy ? 'Wait for the voice download before updating.'
     : documents.busy ? 'Wait for document processing before updating.' : updateBlockedReason(agents);
   const updater = new Updater({ current: version, fetch, directory: path.join(data, 'updates'),
     ...(containment.launchInstaller ? { launch: containment.launchInstaller } : {}),
@@ -95,7 +158,7 @@ async function createRunner({ app, data = app?.getPath('userData'), safeStorage,
     try { await restart(); }
     catch (error) { log.error('Restart failed', { message: error.message }); throw error; }
   };
-  return { controller, agents, wikiStore, updater, voice, documents, containment, connectors,
+  return { controller, agents, wikiStore, updater, voice, liveVoice, speech, documents, containment, connectors,
     async initialize() {
       sweepAgentFiles([...agents.allControllers().flatMap(context => [context.data.settings.workspace,
         ...context.data.sessions.map(session => session.workspace)]), ...(controller.data.agents || []).map(profile => profile.workspace),
@@ -112,11 +175,14 @@ async function createRunner({ app, data = app?.getPath('userData'), safeStorage,
       connectors.connectEnabled(); // Background: slow servers must not delay startup.
     },
     async shutdown(options) {
+      voiceBridge?.dispose();
       try {
-        const [work, speech, files, connections] = await Promise.allSettled([agents.shutdown(options), voice.close(), documents.close(), connectors.close()]);
+        const [work, dictation, live, sounds, files, connections] = await Promise.allSettled([agents.shutdown(options), voice.close(), liveVoice.close(), speech.close(), documents.close(), connectors.close()]);
         if (connections.status === 'rejected') throw connections.reason;
         if (files.status === 'rejected') throw files.reason;
-        if (speech.status === 'rejected') throw speech.reason;
+        if (dictation.status === 'rejected') throw dictation.reason;
+        if (live.status === 'rejected') throw live.reason;
+        if (sounds.status === 'rejected') throw sounds.reason;
         if (work.status === 'rejected') throw work.reason;
         return work.value;
       }
@@ -316,6 +382,287 @@ function pendingApprovals(agents) {
     }
   }
   return result;
+}
+
+function latestBotMessage(session) {
+  const items = session?.items || [];
+  for (let i = items.length - 1; i >= 0; i--) {
+    const item = items[i];
+    if (item && item.type === 'agentMessage' && !item.liveVoice && !item.internal &&
+        typeof item.text === 'string' && item.text.trim()) {
+      return item;
+    }
+  }
+  return null;
+}
+
+function approvalDetail(request) {
+  const reason = typeof request?.params?.reason === 'string'
+    ? request.params.reason.trim().replace(/\s+/g, ' ').slice(0, 160)
+    : '';
+  if (reason) return reason;
+  const method = String(request?.method || '');
+  if (/commandExecution/.test(method)) {
+    const command = typeof request?.params?.command === 'string'
+      ? request.params.command.trim().replace(/\s+/g, ' ').slice(0, 120)
+      : '';
+    return command ? `run a command: ${command}` : 'run a command';
+  }
+  if (/fileChange/.test(method)) return 'edit files';
+  if (/router\/tool/.test(method)) return 'use a tool';
+  return 'continue';
+}
+
+function sessionApprovals(agents, worker, session) {
+  const result = [];
+  for (const controller of agents.allControllers?.() || []) {
+    if (!controller?.requests?.size) continue;
+    const botId = controller.agentId || 'main';
+    const botName = typeof agents.agentName === 'function' ? agents.agentName(botId) : botId;
+    const scope = controller.executionContext ? 'exec' : 'fg';
+    if (controller === worker) {
+      for (const [reqId, request] of controller.requests) {
+        const reqThreadId = request?.params?.threadId || null;
+        if (reqThreadId) {
+          if (session.threadId) {
+            if (reqThreadId !== session.threadId) continue;
+          } else if ((worker.data?.sessions || []).some(other => other && other.id !== session.id && other.threadId === reqThreadId)) {
+            continue;
+          }
+        }
+        result.push({ key: `${botId}:${scope}:${reqId}`, botName, detail: approvalDetail(request) });
+      }
+      continue;
+    }
+    const linked = (controller.data?.sessions || []).filter(s =>
+      s && (
+        s.delegation?.source === session.id ||
+        s.delegation?.owner === session.id ||
+        (s.delegationQueue || []).some(j => j?.source === session.id || j?.owner === session.id)
+      )
+    );
+    if (!linked.length) continue;
+    for (const [reqId, request] of controller.requests) {
+      const reqThreadId = request?.params?.threadId || null;
+      if (reqThreadId && !linked.some(s => !s.threadId || s.threadId === reqThreadId)) continue;
+      result.push({ key: `${botId}:${scope}:${reqId}`, botName, detail: approvalDetail(request) });
+    }
+  }
+  return result;
+}
+
+function isSessionWorking(agents, worker, session) {
+  if (!worker || !session) return false;
+  if (worker.busy === session.id) return true;
+  if (worker.activeTurns?.has?.(session.id)) return true;
+  if (agents?.controllers) {
+    const botId = worker.agentId || 'main';
+    const entry = userBotActivity(agents).find(item => item.id === botId);
+    if (entry?.activeSessions?.includes(session.id)) return true;
+  }
+  return false;
+}
+
+async function dispatchLiveVoiceTask({ agents, worker, sessionId, request, voiceBridge, liveVoice, log }) {
+  if (agents?.closing)
+    throw new Error('The app is closing.');
+  const targetWorker = worker || agents.owner(sessionId);
+  if (agents.isSubBot?.(agents.profile?.(targetWorker.agentId)))
+    throw new Error('This bot works for the bot that made it; only that bot gives it work.');
+  const session = targetWorker.session(sessionId);
+  if (!session || session.archived)
+    throw new Error('Choose an active chat.');
+  agents.sync?.(targetWorker);
+  voiceBridge?.noteDispatch(sessionId);
+
+  let status = 'pending';
+  let outcome;
+  let failure;
+  let returned = false;
+  const sendPromise = Promise.resolve(targetWorker.send({ id: sessionId, text: request, task: 'on', spoken: true }));
+  const settled = sendPromise.then(
+    result => {
+      status = 'fulfilled';
+      outcome = result;
+      if (returned) voiceBridge?.sync();
+    },
+    error => {
+      status = 'rejected';
+      failure = error;
+      if (!returned) return;
+      log?.warn('Live voice task failed', { sessionId, message: String(error?.message || error).slice(0, 300) });
+      voiceBridge?.sync();
+      const activeId = liveVoice?.activeSessionId !== undefined
+        ? liveVoice.activeSessionId
+        : (liveVoice?.session && !liveVoice.session.closing ? liveVoice.session.sessionId : null);
+      if (session.status !== 'failed' && !session.error && activeId === sessionId) {
+        liveVoice?.notifyUpdate?.({
+          sessionId,
+          kind: 'failed',
+          botName: typeof agents.agentName === 'function' ? agents.agentName(targetWorker.agentId) : (targetWorker.agentId || 'Workspace bot'),
+          detail: error?.message || 'Task failed.',
+        });
+      }
+    },
+  );
+
+  // Race against setImmediate so synchronous/microtask admission rejections and immediate queuing settle before returning,
+  // while long-running CLI/API turns return promptly so live voice can reply and narrate approvals.
+  await new Promise(resolve => {
+    const timer = setImmediate(resolve);
+    settled.finally(() => { clearImmediate(timer); resolve(); });
+  });
+  returned = true;
+  if (status === 'rejected') throw failure;
+  voiceBridge?.sync();
+  if (status === 'fulfilled' && outcome?.queued)
+    return { ok: true, status: 'queued', summary: 'Queued for the workspace bot.' };
+  return { ok: true, status: 'sent', summary: 'Sent to the workspace bot.' };
+}
+
+// Bridges active live voice calls with workspace bot completions, failures, needs-input waits, and approval prompts.
+function createLiveVoiceBridge({ agents, liveVoice }) {
+  let trackedCallKey = null;
+  let trackedSessionId = null;
+  let wasActive = false;
+  let dispatched = false;
+  let seenApprovals = new Set();
+  let lastReportedItemId = null;
+  let lastReportedError = null;
+
+  const activeSessionId = () =>
+    (liveVoice?.activeSessionId !== undefined
+      ? liveVoice.activeSessionId
+      : (liveVoice?.session && !liveVoice.session.closing ? liveVoice.session.sessionId : null)) || null;
+
+  const reset = () => {
+    trackedCallKey = null;
+    trackedSessionId = null;
+    wasActive = false;
+    dispatched = false;
+    seenApprovals = new Set();
+    lastReportedItemId = null;
+    lastReportedError = null;
+  };
+
+  const resolveSession = sessionId => {
+    if (!sessionId) return null;
+    try {
+      const worker = agents.owner(sessionId);
+      const session = worker?.session(sessionId);
+      if (!worker || !session || session.archived) return null;
+      return { worker, session };
+    } catch {
+      return null;
+    }
+  };
+
+  const ensureBaseline = (callKey, sessionId, worker, session) => {
+    if (trackedCallKey === callKey && trackedSessionId === sessionId) return;
+    trackedCallKey = callKey;
+    trackedSessionId = sessionId;
+    seenApprovals = new Set(sessionApprovals(agents, worker, session).map(a => a.key));
+    lastReportedItemId = latestBotMessage(session)?.id || null;
+    lastReportedError = session.error || null;
+    wasActive = isSessionWorking(agents, worker, session);
+    dispatched = false;
+  };
+
+  const noteDispatch = sessionId => {
+    const activeId = activeSessionId();
+    if (!activeId || activeId !== sessionId) return;
+    const target = resolveSession(sessionId);
+    if (!target) return;
+    const callKey = `${liveVoice?.session?.id || sessionId}:${sessionId}`;
+    ensureBaseline(callKey, sessionId, target.worker, target.session);
+    dispatched = true;
+  };
+
+  const sync = () => {
+    const sessionId = activeSessionId();
+    if (!sessionId || typeof liveVoice?.notifyUpdate !== 'function') {
+      reset();
+      return;
+    }
+    const target = resolveSession(sessionId);
+    if (!target) {
+      reset();
+      return;
+    }
+    const { worker, session } = target;
+    const callKey = `${liveVoice?.session?.id || sessionId}:${sessionId}`;
+    ensureBaseline(callKey, sessionId, worker, session);
+    const botName = typeof agents.agentName === 'function' ? agents.agentName(worker.agentId) : (worker.agentId || 'Workspace bot');
+
+    // Step A — Approvals
+    const currentApprovals = sessionApprovals(agents, worker, session);
+    const liveKeys = new Set(currentApprovals.map(a => a.key));
+    const freshApprovals = currentApprovals.filter(a => !seenApprovals.has(a.key));
+    seenApprovals = liveKeys;
+    for (const approval of freshApprovals) {
+      liveVoice.notifyUpdate({
+        sessionId,
+        kind: 'approval',
+        botName: approval.botName || botName,
+        detail: approval.detail,
+      });
+    }
+
+    // Step B — Bot turn completion / needs-input / failure
+    const active = isSessionWorking(agents, worker, session);
+    if (active) {
+      wasActive = true;
+    } else if (wasActive || dispatched) {
+      if (sessionStopped(session)) {
+        lastReportedItemId = latestBotMessage(session)?.id || lastReportedItemId;
+        wasActive = false;
+        dispatched = false;
+      } else {
+        const outcome = sessionOutcome(session);
+        const latest = latestBotMessage(session);
+        if (outcome.kind === 'failed') {
+          const errKey = session.error || outcome.body;
+          if (wasActive || errKey !== lastReportedError) {
+            lastReportedError = errKey;
+            lastReportedItemId = latest?.id || lastReportedItemId;
+            wasActive = false;
+            dispatched = false;
+            liveVoice.notifyUpdate({ sessionId, kind: 'failed', botName, detail: outcome.body });
+          }
+        } else if (latest && latest.id !== lastReportedItemId) {
+          lastReportedItemId = latest.id;
+          lastReportedError = null;
+          wasActive = false;
+          dispatched = false;
+          const kind = outcome.kind === 'needs-input' ? 'needs-input' : 'completed';
+          liveVoice.notifyUpdate({ sessionId, kind, botName, text: latest.text });
+        } else if (wasActive) {
+          wasActive = false;
+          dispatched = false;
+          if (outcome.kind === 'budget') {
+            liveVoice.notifyUpdate({ sessionId, kind: 'failed', botName, detail: outcome.body });
+          }
+        }
+      }
+    }
+  };
+
+  const onState = () => sync();
+  const onVoiceEvent = event => {
+    if (event?.type === 'liveState' || event?.type === 'liveFallback') sync();
+  };
+  agents.on?.('state', onState);
+  liveVoice?.on?.('event', onVoiceEvent);
+
+  const dispose = () => {
+    if (typeof agents.off === 'function') agents.off('state', onState);
+    else agents.removeListener?.('state', onState);
+    if (typeof liveVoice?.off === 'function') liveVoice.off('event', onVoiceEvent);
+    else liveVoice?.removeListener?.('event', onVoiceEvent);
+    reset();
+  };
+
+  return { sync, noteDispatch, dispose };
 }
 
 class RunnerWindow {
@@ -533,4 +880,4 @@ class RunnerWindow {
   dispose() { this.clearFlash(); this.clearNotifications(); this.tray.destroy(); }
 }
 
-module.exports = { createRunner, hasPendingWork, updateBlockedReason, RunnerWindow, userBotActivity, pendingApprovals, autostart, loginOptions, backupStores };
+module.exports = { createRunner, createLiveVoiceBridge, dispatchLiveVoiceTask, hasPendingWork, updateBlockedReason, RunnerWindow, userBotActivity, pendingApprovals, autostart, loginOptions, backupStores };

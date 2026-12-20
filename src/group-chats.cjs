@@ -89,7 +89,7 @@ function admission(agents, session, target) {
 }
 
 // One user message, answered by each target once, in order.
-function dispatch(controller, session, targets, { text, images, fileMessage }) {
+function dispatch(controller, session, targets, { text, images, fileMessage, spoken = false }) {
   if (controller.agents.closing) throw new Error('The app is closing.');
   if (session.archived || targets.some(target => !session.group?.members.includes(target.id))) throw new Error('This bot is no longer in the group.');
   const message = { id: randomUUID(), type: 'userMessage', localOnly: true, createdAt: Date.now(),
@@ -122,7 +122,7 @@ function dispatch(controller, session, targets, { text, images, fileMessage }) {
     message.groupMention.state = 'accepted';
     controller.save();
     agents.groupRuns.set(session.id, run);
-    run.operation = Promise.resolve().then(() => round(controller, session, message, run, targets, { text, images, fileMessage }));
+    run.operation = Promise.resolve().then(() => round(controller, session, message, run, targets, { text, images, fileMessage, spoken }));
     controller.changed();
     return { status: 'accepted', sessionId: session.id, agent: targets.map(target => target.name).join(', ') };
   } catch (error) {
@@ -337,7 +337,7 @@ async function reply(controller, session, message, run, target, input, order, nu
     // Images go with the first round only; later rounds already have them in the bot's conversation. A discussion turn is
     // conversation, so it opens no task (no checks, no diff evidence); an @Name reply is tracked as before.
     await worker.send({ id: work.id, text: input.text, contextText, images: number === 1 ? input.images : [], fileMessage: input.fileMessage,
-      mode: worker.data.settings.mode, task: discussion ? 'off' : 'on' });
+      mode: worker.data.settings.mode, task: discussion ? 'off' : 'on', spoken: input.spoken });
     await waitFor(worker, () => worker.busy !== work.id && !agents.pendingDelegations(work.id) && (signal.aborted ||
       (!work.queueSending && !work.queue?.some(item => item.agentReply) && !work.items.some(item => item.pendingReply?.agentReply))));
     mirror();

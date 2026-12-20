@@ -90,7 +90,7 @@ test('service setup refuses a running owner and cannot claim boot persistence wh
 
 test('a taken port fails startup before the runner pumps any queued job', async t => {
   const data = fixture(t), calls = [];
-  const runner = { agents: {}, documents: {}, containment: {}, updater: { on() {} },
+  const runner = { agents: {}, documents: {}, containment: {}, updater: { on() {} }, speech: { on() {} },
     async initialize() { calls.push('initialize'); }, async shutdown() { calls.push('shutdown'); } };
   runner.agents.on = () => {};
   const stubs = {

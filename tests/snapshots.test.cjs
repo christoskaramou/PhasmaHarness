@@ -80,3 +80,38 @@ test('a first snapshot of too many files is refused before anything is stored, a
   fs.writeFileSync(path.join(repo.gitDir, 'index.lock'), '');
   assert.match(await snapshots.checkpoint(workspace), /^[0-9a-f]{40}$/);
 });
+
+test('restore refuses to write through a symlinked parent directory outside the workspace', async t => {
+  const { snapshots, workspace, write } = fixture(t);
+  const outside = path.join(path.dirname(workspace), 'outside');
+  fs.mkdirSync(outside, { recursive: true });
+  write('linked/secret.txt', 'original');
+  const before = await snapshots.checkpoint(workspace);
+  fs.rmSync(path.join(workspace, 'linked'), { recursive: true, force: true });
+  const after = await snapshots.checkpoint(workspace);
+  // Replace deleted parent directory with a symlink/junction pointing outside the workspace before restore.
+  fs.symlinkSync(outside, path.join(workspace, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+  const result = await snapshots.restore(workspace, before, after);
+  assert.deepEqual(result.restored, []);
+  assert.deepEqual(result.skipped, ['linked/secret.txt']);
+  assert.equal(fs.existsSync(path.join(outside, 'secret.txt')), false, 'outside directory stays untouched');
+});
+
+test('leaveOutLarge checks link size with lstatSync rather than following a symlink to a large file', async t => {
+  const { snapshots, workspace, write } = fixture(t);
+  const bigOutside = path.join(path.dirname(workspace), 'huge.bin');
+  fs.writeFileSync(bigOutside, Buffer.alloc(MAX_FILE_BYTES + 1));
+  write('small.txt', 'ok');
+  let linked = false;
+  try {
+    fs.symlinkSync(bigOutside, path.join(workspace, 'ref.bin'), 'file');
+    linked = true;
+  } catch (error) {
+    if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error.code)) return;
+    throw error;
+  }
+  assert.equal(linked, true);
+  await snapshots.checkpoint(workspace);
+  const exclude = fs.readFileSync(path.join(snapshots.repo(workspace).gitDir, 'info', 'exclude'), 'utf8');
+  assert.equal(exclude.includes('/ref.bin'), false, 'symlink pointing at a large file is not excluded by target size');
+});

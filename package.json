@@ -56,7 +56,9 @@
       "skills/**/*",
       "benchmarks/**/*",
       "tools/manifest.json",
-      "tools/bin/**/*"
+      "tools/bin/**/*",
+      "!node_modules/onnxruntime-node/bin/**",
+      "node_modules/onnxruntime-node/bin/napi-v6/${platform}/${arch}/*onnxruntime*"
     ],
     "win": {
       "icon": "ui/icon.ico",
@@ -101,6 +103,7 @@
     "@fugood/node-whisper-linux-x64": "1.1.3",
     "@fugood/node-whisper-linux-x64-vulkan": "1.1.3",
     "@fugood/node-whisper-win32-x64": "1.1.3",
-    "@fugood/node-whisper-win32-x64-vulkan": "1.1.3"
+    "@fugood/node-whisper-win32-x64-vulkan": "1.1.3",
+    "onnxruntime-node": "1.31.1"
   }
 }

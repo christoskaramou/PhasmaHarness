@@ -430,3 +430,17 @@ test('cache refreshes skip other models and stop for a model whose provider refu
   assert.equal(refused.refreshes.length, 1);
   assert.ok(refused.agent.keepaliveOff.has('openrouter\0anthropic/claude-test'));
 });
+
+test('OpenRouter prompt caching and expiringCache cover regional us and eu hosts only', () => {
+  const { cacheRequest, expiringCache } = require('../src/providers/prompt-cache.cjs');
+  for (const host of ['openrouter.ai', 'us.openrouter.ai', 'eu.openrouter.ai']) {
+    const baseUrl = `https://${host}/api/v1`;
+    assert.equal(expiringCache(baseUrl, 'anthropic/claude-sonnet-4'), true, host);
+    assert.equal(expiringCache(baseUrl, 'openai/gpt-5'), false, host);
+    const cached = cacheRequest(baseUrl, { model: 'anthropic/claude-sonnet-4', messages: [] }, 'sess-1');
+    assert.deepEqual(cached.body.cache_control, { type: 'ephemeral' }, host);
+    assert.ok(cached.body.session_id, host);
+  }
+  assert.equal(expiringCache('https://evil-openrouter.ai/api/v1', 'anthropic/claude-sonnet-4'), false);
+  assert.equal(cacheRequest('https://evil-openrouter.ai/api/v1', { model: 'anthropic/claude-sonnet-4', messages: [] }, 'sess-1').body.cache_control, undefined);
+});

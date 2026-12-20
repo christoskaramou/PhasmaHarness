@@ -2,23 +2,23 @@
 // Local dictation with Whisper: the renderer records 16 kHz mono 16-bit PCM while the user speaks; on Stop it hands the
 // audio here, and a worker process (src/whisper-worker.cjs) transcribes it on the GPU when there is one, else the CPU.
 // Nothing leaves the device but the one-time model download from Hugging Face, checked against pinned SHA-256 sums.
-const { EventEmitter } = require('node:events');
-const { fork } = require('node:child_process');
-const crypto = require('node:crypto');
-const fs = require('node:fs');
+// A live recording (voice mode, ui/voice.js) stays open instead and hands over one utterance after another. A phone's voice
+// mode has no recording here at all: its utterances arrive through browser access (hear).
 const path = require('node:path');
-const { Readable } = require('node:stream');
-const { gameEnvironment } = require('./artifacts.cjs');
+const { LocalEngine } = require('./local-engine.cjs');
 
 const SAMPLE_RATE = 16000;
 const MAX_SECONDS = 5 * 60;
 const MAX_BYTES = SAMPLE_RATE * 2 * MAX_SECONDS;
 // base runs everywhere; small is clearly better (Greek included) and only fast on a GPU, so only GPUs download it.
-const MODELS = {
-  base: { file: 'ggml-base-q5_1.bin', bytes: 59707625, sha256: '422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898' },
-  small: { file: 'ggml-small-q5_1.bin', bytes: 190085487, sha256: 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb' },
-};
 const MODEL_URL = file => `https://huggingface.co/ggerganov/whisper.cpp/resolve/main/${file}`;
+const MODELS = {
+  base: { file: 'ggml-base-q5_1.bin', url: MODEL_URL('ggml-base-q5_1.bin'), bytes: 59707625, sha256: '422f1ae452ade6f30a004d7e5c6a43195e4433bc370bf23fac9cc591f01a8898' },
+  small: { file: 'ggml-small-q5_1.bin', url: MODEL_URL('ggml-small-q5_1.bin'), bytes: 190085487, sha256: 'ae85e4a935d7a567bd102fe55afc16bb595bdb618e11b2fc7591bc08120411bb' },
+};
+const LANGUAGES = ['auto', 'en', 'el'];
+// The chat's own terms, as a hint for spelling them (Whisper keeps the last 224 tokens of a prompt).
+const MAX_WORDS = 400;
 
 // Speech, not silence or room noise: at least half a second, with a fifth of a second of 20 ms frames above about
 // -36 dBFS. Whisper turns near-silence into "[BLANK_AUDIO]" or invented words, and noise can take a minute on the CPU.
@@ -50,24 +50,18 @@ function microphoneAllowed({ permission, mediaTypes = [], url, rendererURL, from
     mediaTypes.length > 0 && mediaTypes.every(type => type === 'audio');
 }
 
-class Dictation extends EventEmitter {
-  constructor({ platform = process.platform, arch = process.arch, modelDirectory = null, fetch = globalThis.fetch, launch = fork,
-    workerFile = path.join(__dirname, 'whisper-worker.cjs'), resolve = require.resolve, stopMs = 5000, idleMs = 10 * 60000,
-    maxMs = MAX_SECONDS * 1000, language = 'auto', models = MODELS } = {}) {
-    super();
-    Object.assign(this, { platform, arch, modelDirectory, fetch, launch, workerFile, resolve, stopMs, idleMs, maxMs, language, models });
+class Dictation extends LocalEngine {
+  constructor({ platform = process.platform, arch = process.arch, stopMs = 5000, maxMs = MAX_SECONDS * 1000, language = 'auto', ...engine } = {}) {
+    super({ name: 'Dictation', models: MODELS, workerFile: path.join(__dirname, 'whisper-worker.cjs'), ...engine });
+    Object.assign(this, { platform, arch, stopMs, maxMs, language });
     this.record = null;
-    this.closed = false;
-    this.worker = null;
-    this.ready = null;
-    this.queue = Promise.resolve();
-    this.downloads = new Map();
     this.progress = null;
-    this.abort = new AbortController();
   }
 
   get busy() { return !!this.record || this.downloads.size > 0; }
   get recording() { return this.record?.state === 'listening'; }
+  get live() { return !!this.record?.live; }
+  get inUse() { return !!this.record; }
 
   snapshot() {
     const record = this.record;
@@ -86,14 +80,11 @@ class Dictation extends EventEmitter {
     return null;
   }
 
-  modelPath(name) { return path.join(this.modelDirectory, this.models[name].file); }
-
-  modelPresent(name) {
-    try {
-      return fs.statSync(this.modelPath(name)).size === this.models[name].bytes;
-    } catch {
-      return false;
-    }
+  checkAvailable() {
+    if (this.closed)
+      throw new Error('Dictation is closed.');
+    if (!this.modelDirectory || !this.engine())
+      throw new Error('Local dictation is not available on this system.');
   }
 
   async info() {
@@ -107,21 +98,21 @@ class Dictation extends EventEmitter {
       ...(firstUse ? { download: `${Math.round(this.models.base.bytes / 1e6)} MB` } : {}) };
   }
 
-  // Opens a recording for the renderer and warms the model meanwhile, so the GPU warm-up overlaps the speaking.
-  start({ id, sessionId }) {
-    if (this.closed)
-      throw new Error('Dictation is closed.');
+  // Opens a recording for the renderer and warms the model meanwhile, so the GPU warm-up overlaps the speaking. A live one
+  // has no time limit: it listens until it is stopped.
+  start({ id, sessionId, live = false }) {
+    this.checkAvailable();
     if (this.record)
       throw new Error('Finish the current dictation before starting another.');
     if (!/^[a-f0-9-]{36}$/.test(id) || typeof sessionId !== 'string' || !sessionId)
       throw new Error('Choose a valid dictation and chat identity.');
-    if (!this.modelDirectory || !this.engine())
-      throw new Error('Local dictation is not available on this system.');
 
-    const record = { id, sessionId, state: 'listening', sequence: 0, error: null };
+    const record = { id, sessionId, live: live === true, state: 'listening', sequence: 0, error: null };
     this.record = record;
-    record.limit = setTimeout(() => this.stop(id), this.maxMs + this.stopMs);
-    record.limit.unref?.();
+    if (!record.live) {
+      record.limit = setTimeout(() => this.stop(id), this.maxMs + this.stopMs);
+      record.limit.unref?.();
+    }
     this.prepare().catch(error => {
       if (this.record === record && !record.error) {
         record.error = error.message;
@@ -132,27 +123,54 @@ class Dictation extends EventEmitter {
     return this.snapshot();
   }
 
-  // The renderer's audio for the open recording: checked here, before anything reaches native code.
-  async transcribe(id, data) {
+  // Audio from a page, checked here before anything reaches native code. `words` are terms to expect.
+  utterance(data, { words = '', language = this.language } = {}) {
+    const bytes = ArrayBuffer.isView(data) ? data : data instanceof ArrayBuffer ? new Uint8Array(data) : null;
+    if (!bytes || bytes.byteLength % 2 || bytes.byteLength > MAX_BYTES)
+      throw new Error('The recording is not valid audio or is longer than five minutes.');
+    if (typeof words !== 'string' || words.length > MAX_WORDS || /[\x00-\x1f]/.test(words))
+      throw new Error('The expected words are not valid text.');
+    if (!LANGUAGES.includes(language))
+      throw new Error('Choose English, Greek or both.');
+
+    return { pcm: new Int16Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)), language, words };
+  }
+
+  // One utterance of a phone's voice mode. It opens no recording, so a phone that loses its connection leaves nothing
+  // behind, and dictation on this computer stays free.
+  async hear(data, options) {
+    this.checkAvailable();
+    try {
+      return { text: await this.words(this.utterance(data, options)) };
+    } finally {
+      this.idleSoon();
+    }
+  }
+
+  // Loads the model while the user of a phone starts talking.
+  async warm() {
+    this.checkAvailable();
+    await this.prepare();
+    this.idleSoon();
+  }
+
+  // The renderer's audio for the open recording. A live recording returns the words of this utterance and stays open.
+  async transcribe(id, data, options) {
     const record = this.record;
     if (!record || record.id !== id || !['listening', 'stopping'].includes(record.state))
       throw new Error('Choose the current dictation.');
 
-    const bytes = ArrayBuffer.isView(data) ? data : data instanceof ArrayBuffer ? new Uint8Array(data) : null;
-    if (!bytes || bytes.byteLength % 2 || bytes.byteLength > MAX_BYTES)
-      throw new Error('The recording is not valid audio or is longer than five minutes.');
+    const utterance = this.utterance(data, options);
+    if (record.live)
+      return { id, sessionId: record.sessionId, state: record.state, text: await this.words(utterance) };
 
-    const pcm = new Int16Array(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength));
     record.state = 'transcribing';
     clearTimeout(record.stopTimer);
     this.event('state');
     try {
-      if (voiced(pcm)) {
-        await this.prepare();
-        const text = cleanText(await this.request({ type: 'transcribe', pcm, language: this.language }));
-        if (text && this.record === record)
-          this.event('text', { text, sequence: ++record.sequence });
-      }
+      const text = await this.words(utterance);
+      if (text && this.record === record)
+        this.event('text', { text, sequence: ++record.sequence });
     } catch (error) {
       record.error = error.message;
       this.event('state');
@@ -161,6 +179,18 @@ class Dictation extends EventEmitter {
       this.idleSoon();
     }
     return { id, sessionId: record.sessionId, state: 'idle', error: record.error };
+  }
+
+  // The terms go in as an English sentence: a bare list costs the punctuation, and with Greek speech it bends the words
+  // towards English (measured 2026-12-20), so only English gets it.
+  async words({ pcm, language, words }) {
+    if (!voiced(pcm))
+      return '';
+
+    await this.prepare();
+    const result = await this.request({ type: 'transcribe', pcm, language,
+      ...(words && language === 'en' ? { prompt: `We are talking about ${words}.` } : {}) });
+    return cleanText(result.text);
   }
 
   // Asks the renderer to send what it recorded ("stopping"); with no audio in time, or with `discard`, the recording
@@ -193,6 +223,8 @@ class Dictation extends EventEmitter {
     record.state = 'idle';
     this.event('state');
     this.record = null;
+    if (record.live)
+      this.idleSoon();
   }
 
   // The worker with the best model this machine can run fast: small on a GPU, else base. A machine with a GPU starts on
@@ -218,137 +250,22 @@ class Dictation extends EventEmitter {
 
   load(filePath) { return this.request({ type: 'load', filePath }); }
 
-  // One request at a time, so a model switch never releases a context that is transcribing.
-  request(message) {
-    const run = this.queue.then(() => this.send(message));
-    this.queue = run.catch(() => {});
-    return run;
-  }
+  downloading(name, received) {
+    if (name !== 'base' || (received === null && !this.progress))
+      return;
 
-  send(message) {
-    if (this.closed)
-      return Promise.reject(new Error('Dictation is closed.'));
+    const percent = received === null ? null : Math.floor(received / this.models.base.bytes * 100);
+    if (percent === this.progress?.percent)
+      return;
 
-    const worker = this.startWorker();
-    const id = crypto.randomUUID();
-    return new Promise((resolve, reject) => {
-      worker.pending.set(id, { resolve, reject });
-      worker.child.send({ ...message, id });
-    });
-  }
-
-  startWorker() {
-    if (this.worker)
-      return this.worker;
-
-    clearTimeout(this.idleTimer);
-    const child = this.launch(this.workerFile, [], { windowsHide: true, env: { ...gameEnvironment(), ELECTRON_RUN_AS_NODE: '1' },
-      serialization: 'advanced', stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
-    const worker = { child, pending: new Map(), stderr: '' };
-    child.stderr?.on('data', chunk => { worker.stderr = (worker.stderr + chunk).slice(-2000); });
-    child.on('message', message => {
-      const entry = worker.pending.get(message?.id);
-      if (!entry)
-        return;
-
-      worker.pending.delete(message.id);
-      if (message.type === 'error')
-        entry.reject(new Error(`Dictation failed: ${message.message}`));
-      else
-        entry.resolve(message.type === 'text' ? message.text : { gpu: !!message.gpu });
-    });
-    child.once('exit', () => {
-      if (this.worker === worker) {
-        this.worker = null;
-        this.ready = null;
-      }
-      for (const entry of worker.pending.values())
-        entry.reject(new Error('The dictation engine stopped unexpectedly.' + (worker.stderr ? ` ${worker.stderr.trim().slice(-300)}` : '')));
-    });
-    this.worker = worker;
-    return worker;
-  }
-
-  stopWorker() {
-    clearTimeout(this.idleTimer);
-    this.worker?.child.kill();
-    this.worker = null;
-    this.ready = null;
-  }
-
-  // The model stays loaded for a while after use, then frees its memory.
-  idleSoon() {
-    clearTimeout(this.idleTimer);
-    this.idleTimer = setTimeout(() => {
-      if (!this.record)
-        this.stopWorker();
-    }, this.idleMs);
-    this.idleTimer.unref?.();
-  }
-
-  ensureModel(name) {
-    if (this.modelPresent(name))
-      return Promise.resolve(this.modelPath(name));
-    if (!this.downloads.has(name)) {
-      const download = this.download(name).finally(() => this.downloads.delete(name));
-      this.downloads.set(name, download);
-    }
-    return this.downloads.get(name);
-  }
-
-  // Streams to a .part file while hashing, then renames only when size and SHA-256 match the pinned model.
-  async download(name) {
-    const model = this.models[name];
-    const target = this.modelPath(name);
-    const partial = target + '.part';
-    fs.mkdirSync(this.modelDirectory, { recursive: true });
-    const response = await this.fetch(MODEL_URL(model.file), { signal: this.abort.signal });
-    if (!response.ok || !response.body)
-      throw new Error(`The speech model could not be downloaded (HTTP ${response.status}).`);
-
-    const hash = crypto.createHash('sha256');
-    const output = fs.createWriteStream(partial);
-    let received = 0;
-    let shown = -1;
-    try {
-      for await (const chunk of Readable.fromWeb(response.body)) {
-        hash.update(chunk);
-        received += chunk.length;
-        if (received > model.bytes)
-          throw new Error('The speech model download is larger than expected.');
-        if (!output.write(chunk))
-          await new Promise(resolve => output.once('drain', resolve));
-        const percent = Math.floor(received / model.bytes * 100);
-        if (name === 'base' && percent !== shown) {
-          shown = percent;
-          this.progress = { model: name, percent };
-          this.event('state');
-        }
-      }
-      await new Promise((resolve, reject) => output.end(error => (error ? reject(error) : resolve())));
-      if (received !== model.bytes || hash.digest('hex') !== model.sha256)
-        throw new Error('The speech model download did not match its checksum, so it was deleted.');
-      fs.renameSync(partial, target);
-      return target;
-    } catch (error) {
-      output.destroy();
-      fs.rmSync(partial, { force: true });
-      throw error;
-    } finally {
-      if (this.progress?.model === name) {
-        this.progress = null;
-        this.event('state');
-      }
-    }
+    this.progress = percent === null ? null : { model: name, percent };
+    this.event('state');
   }
 
   async close() {
-    this.closed = true;
-    this.abort.abort();
     if (this.record)
       this.finish(this.record);
-    this.stopWorker();
-    await Promise.allSettled([...this.downloads.values()]);
+    await super.close();
   }
 }
 
