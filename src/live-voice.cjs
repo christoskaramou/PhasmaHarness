@@ -649,8 +649,8 @@ class LiveVoice extends EventEmitter {
       const pendingHandle = { id, owner, abort: () => failHandshake('Live voice stopped.') };
       this.pending = pendingHandle;
 
+      // Keep the handshake timer ref'd while start() awaits it; cleared on open/setup/fail/stop.
       session.timer = setTimeout(() => failHandshake('Gemini Live connection timed out.'), this.handshakeMs);
-      session.timer.unref?.();
 
       const handleParsed = msg => {
         if (!msg || typeof msg !== 'object' || session.closing)
@@ -960,8 +960,8 @@ class LiveVoice extends EventEmitter {
       const pendingHandle = { id, owner, abort: () => failHandshake('Live voice stopped.') };
       this.pending = pendingHandle;
 
+      // Keep the handshake timer ref'd while start() awaits it; cleared on open/setup/fail/stop.
       session.timer = setTimeout(() => failHandshake('OpenAI Realtime connection timed out.'), this.handshakeMs);
-      session.timer.unref?.();
 
       const handleParsed = msg => {
         if (!msg || typeof msg !== 'object' || session.closing)

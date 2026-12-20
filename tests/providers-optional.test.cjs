@@ -207,11 +207,22 @@ test('check ownership is saved before the command starts; a failed save starts n
   await new Promise(r => setTimeout(r, 300));
   assert.equal(fs.existsSync(marker), false);
 
-  let onDisk;
-  const running = runOne('danger-full-access', check('setTimeout(() => {}, 1500)'), () => setTimeout(() => {
-    onDisk = readSessionData(controller.filename).executionBlock;
-  }, 600));
-  assert.equal((await running).status, 'passed');
+  let onDisk, probeTimer;
+  const probe = () => {
+    const block = readSessionData(controller.filename).executionBlock;
+    if (block?.processId && Number.isInteger(block.pid) && block.runtime?.local) {
+      onDisk = block;
+      clearInterval(probeTimer);
+      probeTimer = null;
+    }
+  };
+  const running = runOne('danger-full-access', check('setTimeout(() => {}, 1500)'), () => {
+    probe();
+    if (!onDisk) probeTimer = setInterval(probe, 25);
+  });
+  const result = await running;
+  clearInterval(probeTimer);
+  assert.equal(result.status, 'passed');
   assert.ok(onDisk?.processId && Number.isInteger(onDisk.pid) && onDisk.runtime.local, 'the running check must be recorded on disk');
 });
 
