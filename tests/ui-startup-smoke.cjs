@@ -942,6 +942,7 @@ app.whenReady().then(async () => {
     imageDrafts.set(draftKey(), [pictures.small]); render(); renderImages();
     const thumbs = [...document.querySelectorAll('#messages .message-image, #image-previews .image-thumb')];
     await Promise.all(thumbs.map(thumb => thumb.querySelector('img').decode()));
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     const small = thumbs.map(thumb => { const box = thumb.querySelector('img').getBoundingClientRect(); return box.width <= 140 && box.height <= 100; });
     const framed = thumbs.every(thumb => getComputedStyle(thumb.querySelector('img')).borderTopWidth === '1px');
     const [first, second] = document.querySelectorAll('#messages .message-image');
