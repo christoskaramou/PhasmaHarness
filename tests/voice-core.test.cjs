@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { Detector, sentences, vocabulary, unfinished, echo, resamplePcm16, downsampleHalf } = require('../ui/voice-core.js');
+const { Detector, sentences, vocabulary, unfinished, echo, resamplePcm16, downsampleHalf, wantsVoiceOff } = require('../ui/voice-core.js');
 
 const RATE = 16000;
 const tone = (seconds, level) => Int16Array.from({ length: Math.round(RATE * seconds) }, (_, index) => Math.round(Math.sin(index / 8) * level * Math.SQRT2));
@@ -171,4 +171,126 @@ test('downsampleHalf averages pairs of samples and drops a trailing odd sample',
 
   assert.deepEqual(downsampleHalf(new Int16Array([42])), new Int16Array(0));
   assert.deepEqual(downsampleHalf(new Int16Array(0)), new Int16Array(0));
+});
+
+test('wantsVoiceOff matches clear standalone voice-off commands and rejects coding or compound prompts', () => {
+  const matches = [
+    'Okay, can you can you stop the call now?',
+    'Turn off voice mode',
+    'Turn voice mode off',
+    'Stop voice mode',
+    'End the call please',
+    'Hang up',
+    'Stop listening',
+    'Κλείσε τη φωνή',
+    'Σταμάτα την κλήση',
+  ];
+  for (const phrase of matches)
+    assert.equal(wantsVoiceOff(phrase), true, `expected match: ${phrase}`);
+
+  const rejects = [
+    "Fix the bug where turn off voice mode doesn't work",
+    'Stop the API call in line 42',
+    'Review the last two commits and then turn off voice mode',
+    'How does hang up work?',
+    '',
+    '   ',
+    `Please turn off voice mode ${'now '.repeat(25)}`,
+    null,
+    undefined,
+  ];
+  for (const phrase of rejects)
+    assert.equal(wantsVoiceOff(phrase), false, `expected reject: ${String(phrase)}`);
+});
+
+test('pcm-player worklet resamples 24 kHz to 48 kHz smoothly across chunks, drains cleanly, and outputs silence on underrun/flush', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const vm = require('node:vm');
+  let PlayerClass = null;
+  const posted = [];
+  class FakeAudioWorkletProcessor {
+    constructor() {
+      this.port = {
+        onmessage: null,
+        postMessage: msg => posted.push({ ...msg }),
+      };
+    }
+  }
+  const source = fs.readFileSync(path.join(__dirname, '..', 'ui', 'pcm-player.js'), 'utf8');
+  vm.runInNewContext(source, {
+    AudioWorkletProcessor: FakeAudioWorkletProcessor,
+    registerProcessor: (name, cls) => {
+      assert.equal(name, 'pcm-player');
+      PlayerClass = cls;
+    },
+    sampleRate: 48000,
+    Float32Array,
+    Int16Array,
+    Math,
+    Number,
+  });
+  assert.ok(PlayerClass, 'registers pcm-player processor');
+
+  const player = new PlayerClass();
+  // Push two chunks of a continuous 24 kHz sine wave (total 4800 samples = 200 ms > 80 ms prebuffer).
+  const chunkA = new Int16Array(2400);
+  const chunkB = new Int16Array(2400);
+  for (let i = 0; i < 4800; i++) {
+    const val = Math.round(Math.sin(2 * Math.PI * 440 * i / 24000) * 16000);
+    if (i < 2400) chunkA[i] = val;
+    else chunkB[i - 2400] = val;
+  }
+  player.port.onmessage({ data: { type: 'push', pcm: chunkA, sampleRate: 24000 } });
+  player.port.onmessage({ data: { type: 'push', pcm: chunkB, sampleRate: 24000 } });
+  assert.deepEqual(posted, [{ type: 'state', playing: true }]);
+
+  // Render 100 quanta (12800 frames @ 48 kHz = 266 ms) — should play 200 ms smoothly, then fade cleanly to exact silence.
+  const rendered = [];
+  for (let q = 0; q < 100; q++) {
+    const out = new Float32Array(128);
+    player.process([], [[out]]);
+    rendered.push(...out);
+  }
+  // Check continuity across the chunk seam around frame 4800 (zero sudden jump).
+  let maxDelta = 0;
+  for (let i = 4500; i < 5100; i++) {
+    maxDelta = Math.max(maxDelta, Math.abs(rendered[i] - rendered[i - 1]));
+  }
+  assert.ok(maxDelta < 0.05, `smooth continuity across chunk seam (maxDelta=${maxDelta})`);
+  // After draining (~9600 frames + 96-frame fade), remaining frames must be pure silence (never repeating/buzzing).
+  for (let i = 10200; i < rendered.length; i++) {
+    assert.equal(rendered[i], 0, `pure silence after underrun at frame ${i}`);
+  }
+  assert.deepEqual(posted.at(-1), { type: 'state', playing: false });
+
+  // Flush mid-playback clears queue and emits playing: false without leaving non-zero buzz.
+  posted.length = 0;
+  player.port.onmessage({ data: { type: 'push', pcm: chunkA.slice(), sampleRate: 24000 } });
+  const mid = new Float32Array(128);
+  player.process([], [[mid]]);
+  player.port.onmessage({ data: { type: 'flush' } });
+  assert.deepEqual(posted.at(-1), { type: 'state', playing: false });
+  for (let q = 0; q < 4; q++) {
+    const out = new Float32Array(128);
+    player.process([], [[out]]);
+    if (q === 3) {
+      for (const s of out) assert.equal(s, 0, 'silence after flush fade-out');
+    }
+  }
+
+  // Short clip (< 80 ms prebuffer) starts immediately on drain and finishes cleanly to playing: false.
+  posted.length = 0;
+  const shortClip = new Int16Array(400);
+  for (let i = 0; i < shortClip.length; i++) shortClip[i] = Math.round(Math.sin(2 * Math.PI * 440 * i / 24000) * 16000);
+  player.port.onmessage({ data: { type: 'push', pcm: shortClip, sampleRate: 24000 } });
+  player.port.onmessage({ data: { type: 'drain' } });
+  let sawAudio = false;
+  for (let q = 0; q < 20; q++) {
+    const out = new Float32Array(128);
+    player.process([], [[out]]);
+    if (out.some(s => Math.abs(s) > 0.01)) sawAudio = true;
+  }
+  assert.ok(sawAudio, 'short clip plays on drain without waiting for full 80 ms prebuffer');
+  assert.deepEqual(posted.at(-1), { type: 'state', playing: false });
 });

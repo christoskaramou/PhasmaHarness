@@ -245,7 +245,29 @@ const HarnessVoiceCore = (() => {
     return out;
   }
 
-  return { Detector, sentences, vocabulary, unfinished, echo, resamplePcm16, downsampleHalf };
+  // Strict standalone voice-off command detector shared by local Voice Mode and live speech-to-speech.
+  // Matches only short, direct requests to end the call / turn off voice mode (never coding prompts or compound tasks).
+  const VOICE_OFF_LEAD = /^(?:(?:ok|okay|alright|all right|hey|well|so|now|thanks|thank you|please|εντάξει|ενταξει|οκ|παρακαλώ|παρακαλω|ευχαριστώ|ευχαριστω)\s+)*(?:(?:can you|could you|would you|will you|please|just|go ahead and|let's|lets|μπορείς να|μπορεις να)\s+)*/iu;
+  const VOICE_OFF_TAIL = /(?:\s+(?:now|please|for me|right now|thanks|thank you|goodbye|bye|τώρα|τωρα|παρακαλώ|παρακαλω|ευχαριστώ|ευχαριστω))*$/iu;
+  const VOICE_OFF_CORE = /^(?:(?:turn|switch|shut)\s+off\s+(?:the\s+|this\s+|my\s+)?(?:voice\s+mode|live\s+voice|voice\s+chat|voice\s+call|voice|call|mic|microphone)|(?:turn|switch|shut)\s+(?:the\s+|this\s+|my\s+)?(?:voice\s+mode|live\s+voice|voice\s+chat|voice\s+call|voice|mic|microphone)\s+off|(?:stop|end|exit|close|leave|quit|disable|cancel)\s+(?:the\s+|this\s+|my\s+)?(?:voice\s+mode|live\s+voice|voice\s+chat|voice\s+call|voice|call)|stop\s+listening|hang\s+up(?:\s+(?:the\s+|this\s+)?(?:call|phone))?|(?:κλείσε|κλεισε|σταμάτα|σταματα|απενεργοποίησε|απενεργοποιησε|σβήσε|σβησε)\s+(?:τη|την|το)\s+(?:φωνή|φωνη|κλήση|κληση|μικρόφωνο|μικροφωνο|voice\s+mode|voice))$/iu;
+
+  function wantsVoiceOff(text) {
+    if (typeof text !== 'string') return false;
+    const raw = text.trim();
+    if (!raw || raw.length > 90 || /[()[\]{}/\\`=#*<>0-9]/.test(raw)) return false;
+    let cleaned = raw
+      .toLowerCase()
+      .replace(/[.,!?;:…'"“”‘’—–-]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (!cleaned) return false;
+    // Collapse immediate 1- or 2-word stutters like "can you can you stop the call".
+    cleaned = cleaned.replace(/\b(\p{L}+(?: \p{L}+)?)\s+\1\b/gu, '$1');
+    const core = cleaned.replace(VOICE_OFF_LEAD, '').replace(VOICE_OFF_TAIL, '').trim();
+    return Boolean(core) && VOICE_OFF_CORE.test(core);
+  }
+
+  return { Detector, sentences, vocabulary, unfinished, echo, resamplePcm16, downsampleHalf, wantsVoiceOff };
 })();
 
 if (typeof module !== 'undefined') module.exports = HarnessVoiceCore;

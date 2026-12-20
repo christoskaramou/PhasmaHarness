@@ -5,7 +5,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { Speech, MODELS, VOICES } = require('../src/speech.cjs');
+const { Speech, MODELS, VOICES, SPOKEN_NOTE } = require('../src/speech.cjs');
+const directAnswer = require('../src/controller/direct-answer.cjs');
 
 const model = content => ({ file: `${content}.bin`, url: `https://models.test/${content}.bin`, bytes: Buffer.byteLength(content), sha256: crypto.createHash('sha256').update(content).digest('hex') });
 const FILES = { encoder: model('encoder-model'), vocoder: model('the-vocoder-model') };
@@ -104,4 +105,111 @@ test('every model file is pinned to one revision by size and checksum', () => {
     assert.ok(file.bytes > 0, name);
   }
   assert.deepEqual(VOICES, ['M1', 'M2', 'M3', 'M4', 'M5', 'F1', 'F2', 'F3']);
+});
+
+test('SPOKEN_NOTE instructs bots to emit [voice: off] when asked to turn off voice mode', () => {
+  assert.match(SPOKEN_NOTE, /\[voice: off\]/);
+  assert.match(SPOKEN_NOTE, /turn off voice mode/i);
+});
+
+test('direct-answer quickReply passes voiceModeActive when spoken and stamps endVoice on the saved reply only when spoken', async () => {
+  const requests = [];
+  const createController = decision => {
+    const controller = {
+      ...directAnswer,
+      busy: 's1',
+      stopping: new Set(),
+      log: { warn() {} },
+      isCoordinator: () => false,
+      secondaryPick: () => ({ id: 'sec-1', provider: 'openai', model: 'gpt-4o-mini', label: 'Mini' }),
+      resolveWorker: () => ({ label: 'Main Bot', model: 'gpt-5' }),
+      liveStatusSummary: () => null,
+      rememberDirect: () => {},
+      save: () => {},
+      changed: () => {},
+      settle: () => {},
+      smartRouter: {
+        complete: async request => {
+          requests.push(request);
+          return { decision };
+        },
+      },
+    };
+    return controller;
+  };
+
+  // 1. spoken: true -> prompt includes voiceModeActive: true, endVoice: true stamped on saved agentMessage
+  const spokenController = createController({
+    kind: 'answer',
+    text: 'Turning voice mode off.',
+    stop: false,
+    effort: 'none',
+    when: 'now',
+    deliver: 'now',
+    drop: [],
+    endVoice: true,
+  });
+  const spokenSession = {
+    id: 's1',
+    items: [],
+    routes: [],
+    queue: [],
+    tasks: [],
+    pendingMessage: { id: 'm1', clientId: 'm1', type: 'userMessage', pending: true, content: [{ type: 'text', text: 'Turn off voice mode.' }] },
+  };
+  const spokenQuick = await spokenController.quickReply(spokenSession, {
+    text: 'Turn off voice mode.',
+    images: [],
+    fileMessage: null,
+    mode: 'auto',
+    spoken: true,
+    eligible: true,
+  });
+  assert.equal(spokenQuick.kind, 'answer');
+  assert.equal(spokenQuick.endVoice, true);
+  assert.equal(requests[0].schema.properties.endVoice.type, 'boolean');
+  assert.ok(requests[0].schema.required.includes('endVoice'));
+  assert.equal(JSON.parse(requests[0].prompt).voiceModeActive, true);
+
+  spokenController.finishQuickAnswer(spokenSession, { text: 'Turn off voice mode.', clientId: 'm1', quick: spokenQuick, selected: null });
+  const spokenReply = spokenSession.items.find(item => item.type === 'agentMessage');
+  assert.ok(spokenReply);
+  assert.equal(spokenReply.text, 'Turning voice mode off.');
+  assert.equal(spokenReply.endVoice, true);
+
+  // 2. spoken: false -> voiceModeActive omitted and endVoice ignored even if model returns endVoice: true
+  const typedController = createController({
+    kind: 'answer',
+    text: 'Okay.',
+    stop: false,
+    effort: 'none',
+    when: 'now',
+    deliver: 'now',
+    drop: [],
+    endVoice: true,
+  });
+  const typedSession = {
+    id: 's2',
+    items: [],
+    routes: [],
+    queue: [],
+    tasks: [],
+    pendingMessage: { id: 'm2', clientId: 'm2', type: 'userMessage', pending: true, content: [{ type: 'text', text: 'Turn off voice mode.' }] },
+  };
+  const typedQuick = await typedController.quickReply(typedSession, {
+    text: 'Turn off voice mode.',
+    images: [],
+    fileMessage: null,
+    mode: 'auto',
+    spoken: false,
+    eligible: true,
+  });
+  assert.equal(typedQuick.kind, 'answer');
+  assert.equal(typedQuick.endVoice, false);
+  assert.equal(JSON.parse(requests[1].prompt).voiceModeActive, undefined);
+
+  typedController.finishQuickAnswer(typedSession, { text: 'Turn off voice mode.', clientId: 'm2', quick: typedQuick, selected: null });
+  const typedReply = typedSession.items.find(item => item.type === 'agentMessage');
+  assert.ok(typedReply);
+  assert.equal(typedReply.endVoice, undefined);
 });

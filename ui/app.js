@@ -566,33 +566,47 @@ $('#api-add').onclick = () => {
   });
 };
 
-// Workers end final replies with [task: done|pending|needs-input]; the Harness reads it (one model per task) and
-// hides it, also while it streams in (same rules as src/routing/task-state.cjs). Unfinished tasks get a small tag.
+// Workers end final replies with [task: done|pending|needs-input] (and optionally [voice: off] to end Voice Mode);
+// the Harness reads them and hides them, also while they stream in (same rules as src/routing/task-state.cjs).
 const TASK_LINE = /^[\s>*_`+-]*\[task:[ \t]*(done|pending|needs-input)[ \t]*\][\s*_`.]*$/i;
 const TASK_FENCE = /^\s*(```|~~~)\s*\w*\s*$/;
 const TASK_PARTIAL = /(?:^|\n)[\s>*_`+-]*\[task(?::[^\]\n]*)?$/i;
+const VOICE_OFF_LINE = /^[\s>*_`+-]*\[voice:[ \t]*off[ \t]*\][\s*_`.]*$/i;
+const VOICE_OFF_PARTIAL = /(?:^|\n)[\s>*_`+-]*\[voice(?::[^\]\n]*)?$/i;
 const TASK_STATUS_LABELS = { pending: 'Task pending', 'needs-input': 'Needs your input' };
 const GROUP_STANCE_LABELS = { done: 'Done', more: 'More to say', stuck: 'Stuck · asks you', agree: 'Agrees', continue: 'Continues' };
 function taskLine(text) {
   const value = String(text || '');
-  const lines = value.trimEnd().split('\n');
-  // Look at the last three non-empty lines only, so a status quoted earlier in a reply is left alone.
-  for (let i = lines.length - 1, seen = 0; i >= 0 && seen < 3; i--) {
+  let lines = value.trimEnd().split('\n');
+  let status = null, endVoice = false;
+  // Look at the last three non-empty lines only, so a status or voice marker quoted earlier in a reply is left alone.
+  for (let i = lines.length - 1, seen = 0; i >= 0 && seen < 3 && !(status && endVoice); i--) {
     if (!lines[i].trim()) continue;
-    seen++;
-    const match = TASK_LINE.exec(lines[i]);
-    if (!match) continue;
-    // A code fence that holds only the status line goes with it.
+    const taskMatch = !status && TASK_LINE.exec(lines[i]);
+    const voiceMatch = !taskMatch && !endVoice && VOICE_OFF_LINE.test(lines[i]);
+    if (!taskMatch && !voiceMatch) { seen++; continue; }
+    if (taskMatch) status = taskMatch[1].toLowerCase();
+    else endVoice = true;
+    // A code fence that holds only the marker line goes with it.
     let from = i, to = i;
     const before = lines.slice(0, i).findLastIndex(line => line.trim());
     const after = lines.findIndex((line, k) => k > i && line.trim());
-    if (before >= 0 && after > i && TASK_FENCE.test(lines[before]) && TASK_FENCE.test(lines[after])) { from = before; to = after; }
-    const rest = [...lines.slice(0, from), ...lines.slice(to + 1)];
-    // Do not leave a double blank line where the status line was.
-    if (from > 0 && from < rest.length && !rest[from - 1].trim() && !rest[from].trim()) rest.splice(from, 1);
-    return { status: match[1].toLowerCase(), text: rest.join('\n').trimEnd() };
+    if (before >= 0 && after > i && TASK_FENCE.test(lines[before]) && TASK_FENCE.test(lines[after])) {
+      from = before; to = after;
+      seen = Math.max(0, seen - 1);
+    }
+    lines = [...lines.slice(0, from), ...lines.slice(to + 1)];
+    // Do not leave a double blank line where the marker line was.
+    if (from > 0 && from < lines.length && !lines[from - 1].trim() && !lines[from].trim()) lines.splice(from, 1);
+    i = from;
   }
-  return { status: null, text: value.replace(TASK_PARTIAL, '') };
+  if (status || endVoice) {
+    let out = lines.join('\n').trimEnd();
+    if (!status) out = out.replace(TASK_PARTIAL, '').trimEnd();
+    if (!endVoice) out = out.replace(VOICE_OFF_PARTIAL, '').trimEnd();
+    return { status, text: out, endVoice };
+  }
+  return { status: null, text: value.replace(TASK_PARTIAL, '').replace(VOICE_OFF_PARTIAL, ''), endVoice: false };
 }
 
 // A provider row shows only a usage limit in force (not plan usage percentages, which Claude and Cursor do not report

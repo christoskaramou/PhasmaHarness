@@ -28,7 +28,8 @@ const MAX_TEXT = 600;
 const SPOKEN_NOTE = '[Harness: the user is in a live voice conversation with you. They may have spoken this message, so it can contain ' +
   'misheard words: go by the likely meaning, and ask when a doubt matters. Your reply is read aloud. Answer the way a person talks, in the ' +
   'language they use: a few short, plain sentences, the point first. Read aloud, tables, code blocks, links and long lists are skipped or ' +
-  'make no sense, so use them only for something they should look at on screen, and say what to look at.]\n\n';
+  'make no sense, so use them only for something they should look at on screen, and say what to look at.' +
+  ' If the user asks to turn off voice mode, stop listening, hang up, or end the voice call, put [voice: off] on its own line at the very end of your reply (Harness hides this line and turns voice mode off after reading your reply).]\n\n';
 
 class Speech extends LocalEngine {
   constructor(engine = {}) {

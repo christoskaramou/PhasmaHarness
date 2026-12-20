@@ -1378,7 +1378,7 @@ class Controller extends EventEmitter {
     };
     this.changed();
     // A quick reply from the Secondary model starts now, alongside routing (controller/direct-answer.cjs).
-    const quick = this.quickReply(session, { text, images, fileMessage, mode: chosenMode,
+    const quick = this.quickReply(session, { text, images, fileMessage, mode: chosenMode, spoken: spoken === true,
       eligible: !visualize && session.userTurn && !failover && !triaged && !wikiTaskId && !routineRun && !agentReply && !originalRequest && !session.group && !session.groupTurn && !session.groupChatId &&
         !(session.delegation && !session.delegation.delivered) && !this.planPreset() });
     // The Secondary model already read a message sent mid-turn; its note shows under the message (commitQuickAck).

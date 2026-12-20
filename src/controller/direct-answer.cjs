@@ -33,11 +33,15 @@ const INSTRUCTIONS = 'You are the fast first voice of a coding assistant bot. Re
   'queued lists the messages waiting for later turns, each with an id. drop: the ids of those the new message seems to ' +
   'cancel, replace, conflict with or ask to delete (every id when it asks to drop them all); otherwise an empty list. ' +
   'The user is asked to remove them; nothing is removed for you.';
+const VOICE_INSTRUCTIONS = ' endVoice: true only when voiceModeActive is true and the user asks to turn off voice mode, ' +
+  'stop listening, hang up, or end the voice call (if that is their whole request, return kind "answer" with a brief confirmation like "Turning voice mode off."); otherwise false.';
 const SCHEMA = { type: 'object', properties: { kind: { type: 'string', enum: ['answer', 'pass'] }, text: { type: 'string', maxLength: 4000 },
   stop: { type: 'boolean' }, effort: { type: 'string', enum: ['none', 'low', 'medium', 'high', 'xhigh', 'higher'] },
   when: { type: 'string', enum: ['now', 'after', 'unsure'] },
   deliver: { type: 'string', enum: ['now', 'after'] }, drop: { type: 'array', items: { type: 'string', maxLength: 20 } } },
   required: ['kind', 'text', 'stop', 'effort', 'when', 'deliver', 'drop'], additionalProperties: false };
+const VOICE_SCHEMA = { ...SCHEMA, properties: { ...SCHEMA.properties, endVoice: { type: 'boolean' } },
+  required: [...SCHEMA.required, 'endVoice'] };
 // How a message the Secondary model held ended without running; it stays in the chat with Send again and Edit.
 // 'dropped' is only on messages saved before 2026-11-20; a drop is now a suggestion (suggestDrop).
 const ENDED = { stopped: 'Stopped', dropped: 'Dropped by the Secondary model', interrupted: 'Interrupted' };
@@ -97,12 +101,12 @@ module.exports = {
 
   // Starts the quick reply; resolves to readMessage's result or null (no Secondary model, a failure, or not eligible).
   // Only a full answer shows (finishQuickAnswer); otherwise it stays silent. Never throws.
-  quickReply(session, { text, images, fileMessage, mode, eligible }) {
+  quickReply(session, { text, images, fileMessage, mode, spoken = false, eligible }) {
     delete session.pendingAck; // a note left from a turn that never committed it (an app restart) is not this message's
     if (!eligible || this.isCoordinator?.()) return Promise.resolve(null);
     const statusAsk = isStatusRequest(text);
     const liveStatus = this.liveStatusSummary?.(session) || null;
-    return this.readMessage(session, { text, mode, attached: images.length || fileMessage, running: false, liveStatus }).then(read => {
+    return this.readMessage(session, { text, mode, attached: images.length || fileMessage, running: false, liveStatus, spoken }).then(read => {
       if (!read) return null;
       this.suggestDrop(session, read.drop);
       // Status requests need live agent/sub-bot status from the main turn (never a stale quick answer), and an active
@@ -114,7 +118,7 @@ module.exports = {
 
   // The Secondary model reads a message: { kind, text, stop, effort ('low' … 'xhigh', 'top' or null), when, answerer },
   // or null (no Secondary model, or a failure). Never throws.
-  readMessage(session, { text, mode, attached, running, question = null, except = null, abort = new AbortController(), liveStatus = null }) {
+  readMessage(session, { text, mode, attached, running, question = null, except = null, abort = new AbortController(), liveStatus = null, spoken = false }) {
     const answerer = this.secondaryPick?.();
     if (!answerer) return Promise.resolve(null);
     const covered = coveredResultIds(session.items);
@@ -139,13 +143,16 @@ module.exports = {
       : null;
     const prompt = JSON.stringify({ conversation, message: text, botMainModel: main?.label || main?.model || null,
       taskInProgress: ['pending', 'needs-input'].includes(session.job?.status) || !!(status?.available && status.activeOwnedCount > 0), workerRunning: running,
+      ...(spoken ? { voiceModeActive: true } : {}),
       ...(ownedWork ? { ownedWork } : {}),
       ...(running ? { currentEffort: session.routes?.at(-1)?.effort || null } : {}),
       ...(question ? { pendingQuestion: question.text } : {}),
       queued: held.map((message, index) => ({ id: `q${index + 1}`, text: message.text.slice(0, 500) })),
       ...(attached ? { attachments: 'The message has attachments you cannot see: reply with kind "ack".' } : {}) });
+    const instructions = spoken ? INSTRUCTIONS + VOICE_INSTRUCTIONS : INSTRUCTIONS;
+    const schema = spoken ? VOICE_SCHEMA : SCHEMA;
     let call;
-    try { call = this.smartRouter.complete({ instructions: INSTRUCTIONS, prompt, schema: SCHEMA, timeoutMs: SLOW_READ_MS[answerer.provider] || QUICK_TIMEOUT_MS }, answerer, abort); }
+    try { call = this.smartRouter.complete({ instructions, prompt, schema, timeoutMs: SLOW_READ_MS[answerer.provider] || QUICK_TIMEOUT_MS }, answerer, abort); }
     catch (error) { call = Promise.reject(error); }
     return Promise.resolve(call).then(({ decision } = {}) => {
       const reply = typeof decision?.text === 'string' ? decision.text.trim() : '';
@@ -153,7 +160,8 @@ module.exports = {
       const effort = ['low', 'medium', 'high', 'xhigh'].includes(decision.effort) ? decision.effort : decision.effort === 'higher' ? 'top' : null;
       const drop = Array.isArray(decision.drop) ? held.filter((message, index) => decision.drop.includes(`q${index + 1}`)) : [];
       return { kind: attached ? 'pass' : decision.kind, text: reply, stop: decision.stop === true, effort,
-        when: ['now', 'after'].includes(decision.when) ? decision.when : 'unsure', deliver: decision.deliver === 'after' ? 'after' : 'now', drop, answerer };
+        when: ['now', 'after'].includes(decision.when) ? decision.when : 'unsure', deliver: decision.deliver === 'after' ? 'after' : 'now', drop,
+        endVoice: spoken === true && decision.endVoice === true, answerer };
     }, error => {
       this.log.warn('Quick reply failed; the worker answers', { error: String(error?.message).slice(0, 300) });
       return null;
@@ -368,7 +376,7 @@ module.exports = {
     if (!session.items.some(item => item.type === 'userMessage')) session.title = text.trim().replace(/\s+/g, ' ').slice(0, 65);
     const label = `${answerer.label || answerer.model} · quick answer`;
     session.items.push({ ...session.pendingMessage, pending: false, localOnly: true },
-      { id: randomUUID(), type: 'agentMessage', phase: 'final_answer', text: quick.text, routeLabel: label, localOnly: true, createdAt: Date.now() });
+      { id: randomUUID(), type: 'agentMessage', phase: 'final_answer', text: quick.text, routeLabel: label, localOnly: true, createdAt: Date.now(), ...(quick.endVoice ? { endVoice: true } : {}) });
     // The worker's next turn sees the exchange: CLI backends read the items since their last turn, Codex this context.
     this.rememberDirect(session, { question: text, answer: quick.text });
     const route = { ...answerer, directAnswer: true, label, source: 'direct', assessment: selected?.assessment,

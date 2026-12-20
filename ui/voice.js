@@ -43,7 +43,8 @@
   };
   const blocked = () => submitting || readingImages || changingPermissions;
   // A reply is being read, or its next sentence is on its way.
-  const speaking = current => current.playing.length > 0 || current.queue.length > 0;
+  const hasLivePlayback = current => current.playing.length > 0 || !!current.livePlayerPlaying || !!(current.livePlayerQueue?.length);
+  const speaking = current => hasLivePlayback(current) || current.queue.length > 0;
   const createDetector = current => new core.Detector({
     onStart: () => heardStart(current),
     onEnd: pcm => heardEnd(current, pcm),
@@ -86,11 +87,12 @@
       if (download != null) return `Downloading the voice… ${download}%`;
       return '';
     }
+    if (current.ending) return 'Ending voice…';
     if (current.mode !== 'local') {
       const prefix = current.label || 'Live voice';
       if (!current.microphone) return `${prefix} · Starting…`;
       if (current.liveState === 'hearing') return `${prefix} · Hearing you…`;
-      if (current.liveState === 'speaking' || current.playing.length > 0) return `${prefix} · Speaking · talk to interrupt`;
+      if (current.liveState === 'speaking' || hasLivePlayback(current)) return `${prefix} · Speaking · talk to interrupt`;
       return `${prefix} · Listening…`;
     }
     let base;
@@ -139,8 +141,44 @@
 
   // ---- Listening ----
 
-  function handleMicBlock(current, block) {
+  function stopMicTracks(current) {
+    const tracks = current?.microphone?.stream?.getTracks?.() || [];
+    for (const track of tracks) {
+      track.onended = null;
+      try { track.stop(); } catch {}
+    }
+  }
+
+  function finishAfterPlayback(current) {
     if (live !== current) return;
+    current.ending = true;
+    current.closingAfterAudio = true;
+    clearTimeout(current.wait);
+    if (current.pendingAudio) {
+      current.pendingAudio = [];
+      current.pendingAudioSamples = 0;
+    }
+    if (current.liveChunk) {
+      current.liveChunk = [];
+      current.liveChunkSamples = 0;
+    }
+    current.heard = '';
+    current.hearing = false;
+    current.unsent = false;
+    stopMicTracks(current);
+    current.livePlayer?.port.postMessage({ type: 'drain' });
+    if (!current.making && !current.queue?.length && !hasLivePlayback(current)) {
+      end();
+      return;
+    }
+    if (!current.closeTimer) {
+      current.closeTimer = setTimeout(() => { if (live === current) end(); }, 4000);
+    }
+    renderVoice();
+  }
+
+  function handleMicBlock(current, block) {
+    if (live !== current || current.ending) return;
     if (current.mode === 'local') {
       current.detector?.push(block, speaking(current));
       return;
@@ -165,7 +203,7 @@
   }
 
   function enqueueLiveAudio(current, chunk) {
-    if (live !== current || current.mode === 'local' || typeof api.voiceLiveAudio !== 'function') return;
+    if (live !== current || current.mode === 'local' || current.ending || typeof api.voiceLiveAudio !== 'function') return;
     current.pendingAudioSamples = (current.pendingAudioSamples || 0) + chunk.length;
     current.pendingAudio.push(chunk);
     while (current.pendingAudioSamples > MAX_PENDING_AUDIO_SAMPLES && current.pendingAudio.length > 1) {
@@ -179,7 +217,7 @@
     if (current.sendingAudio) return;
     current.sendingAudio = true;
     try {
-      while (live === current && current.mode !== 'local' && current.pendingAudio.length) {
+      while (live === current && current.mode !== 'local' && !current.ending && current.pendingAudio.length) {
         const first = current.pendingAudio.shift();
         const parts = [first];
         let total = first.length;
@@ -204,7 +242,7 @@
           await api.voiceLiveAudio(current.id, batch.buffer);
           current.audioFailures = 0;
         } catch {
-          if (live !== current || current.mode === 'local') break;
+          if (live !== current || current.mode === 'local' || current.ending) break;
           current.audioFailures = (current.audioFailures || 0) + 1;
           if (current.audioFailures >= 3) {
             if (localSupported) api.voiceLiveStop?.(current.id).catch(() => {});
@@ -219,6 +257,7 @@
   }
 
   function heardStart(current) {
+    if (live !== current || current.ending) return;
     current.hearing = true;
     clearTimeout(current.wait);
     current.overReply ||= speaking(current);
@@ -240,6 +279,7 @@
     current.writing--;
     // Voice mode ended meanwhile: the words wait in the draft.
     if (live !== current) { if (text) HarnessDictation.addWords(current.sessionId, text); return; }
+    if (current.ending) return;
     if (current.overReply && core.echo(text, current.said.join(' '))) text = '';
     if (text) current.heard += (current.heard ? ' ' : '') + text;
     settle(current);
@@ -247,7 +287,7 @@
 
   // Once nothing more is being said: sends what was heard, or goes on with the reply when it was only a noise.
   function settle(current) {
-    if (current.hearing || current.writing) return;
+    if (current.ending || current.hearing || current.writing) return;
     if (current.heard) {
       clearTimeout(current.wait);
       if (core.unfinished(current.heard)) current.wait = setTimeout(() => send(current), 1300);
@@ -260,11 +300,15 @@
   }
 
   function send(current) {
-    if (live !== current) return;
+    if (live !== current || current.ending) return;
     current.fallbackNote = null;
     // A leading slash would run a command.
     const text = current.heard.replace(/^[\s/]+/, '');
     current.heard = '';
+    if (typeof core.wantsVoiceOff === 'function' && core.wantsVoiceOff(text)) {
+      end();
+      return;
+    }
     // The rest of the reply that was talked over is not read any more.
     if (current.overReply) {
       current.queue = [];
@@ -293,16 +337,22 @@
       const taken = current.taken.get(item.id) || 0;
       if (taken === Infinity || !(item.createdAt > current.since)) continue;
       const writing = item === last && state.busy === current.sessionId && !!item.turnId && session.turnId === item.turnId;
-      const sentences = core.sentences(taskLine(item.text || '').text, !writing, { earlyClause: true });
+      const parsed = taskLine(item.text || '');
+      const sentences = core.sentences(parsed.text, !writing, { earlyClause: true });
       current.taken.set(item.id, writing ? Math.max(taken, sentences.length) : Infinity);
       current.queue.push(...sentences.slice(taken).map(text => ({ text })));
+      if (!writing && (item.endVoice === true || parsed.endVoice))
+        current.endAfterReply = true;
     }
     pump(current);
+    if (current.endAfterReply && !current.closingAfterAudio)
+      finishAfterPlayback(current);
   }
 
   // Makes the next sentence's sound while the one before it plays.
   async function pump(current) {
-    if (live !== current || current.mode !== 'local' || !current.microphone || current.making || current.hearing || current.writing || current.heard ||
+    if (live !== current || current.mode !== 'local' || !current.microphone || current.making ||
+        (!current.closingAfterAudio && (current.hearing || current.writing || current.heard)) ||
         !current.queue.length || current.playing.length > 1) return;
     const next = current.queue[0], pauses = current.pauses;
     current.making = true;
@@ -318,7 +368,11 @@
     } finally {
       current.making = false;
     }
-    if (live === current) { renderVoice(); pump(current); }
+    if (live === current) {
+      if (current.closingAfterAudio && !current.queue.length && !current.playing.length) { end(); return; }
+      renderVoice();
+      pump(current);
+    }
   }
 
   // Played by the page itself, so the browser's echo cancellation can take it out of the microphone.
@@ -339,39 +393,122 @@
     current.said = [...current.said, sentence.text].slice(-6);
     source.onended = () => {
       current.playing = current.playing.filter(other => other !== entry);
-      if (live === current) { renderVoice(); pump(current); }
+      if (live === current) {
+        if (current.closingAfterAudio && !current.making && !current.queue.length && !current.playing.length) { end(); return; }
+        renderVoice();
+        pump(current);
+      }
     };
   }
 
-  function decodePcm16(base64) {
+  function decodePcm16(base64, current) {
     if (typeof base64 !== 'string' || !base64) return new Int16Array(0);
     const binary = atob(base64);
-    const bytes = new Uint8Array(binary.length);
-    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-    return new Int16Array(bytes.buffer, 0, Math.floor(bytes.byteLength / 2));
+    const carry = current?.liveAudioCarry;
+    const prefix = carry ? carry.length : 0;
+    const total = prefix + binary.length;
+    const usable = total - (total % 2);
+    const bytes = new Uint8Array(usable);
+    if (prefix && usable > 0) bytes[0] = carry[0];
+    for (let i = 0; i < usable - prefix; i++) bytes[prefix + i] = binary.charCodeAt(i);
+    if (current)
+      current.liveAudioCarry = total % 2 ? new Uint8Array([binary.length ? binary.charCodeAt(binary.length - 1) : carry[0]]) : null;
+    return new Int16Array(bytes.buffer, 0, usable / 2);
   }
 
-  function playLiveAudio(current, pcmBase64, sampleRate = 24000) {
-    if (live !== current || current.mode === 'local' || !current.microphone) return;
-    let pcm;
-    try { pcm = decodePcm16(pcmBase64); } catch { return; }
-    if (!pcm.length) return;
+  function setupLivePlayer(current) {
+    const context = current?.microphone?.context;
+    if (!context?.audioWorklet || typeof AudioWorkletNode !== 'function') {
+      current.livePlayerFailed = true;
+      drainLivePlayerQueue(current);
+      return;
+    }
+    current.livePlayerLoading = true;
+    context.audioWorklet.addModule('pcm-player.js').then(() => {
+      if (live !== current || current.mode === 'local' || !current.microphone) return;
+      const node = new AudioWorkletNode(context, 'pcm-player', { numberOfInputs: 0, numberOfOutputs: 1, outputChannelCount: [1] });
+      node.port.onmessage = event => {
+        if (live !== current) return;
+        if (event.data?.type === 'state') {
+          current.livePlayerPlaying = !!event.data.playing;
+          if (!current.livePlayerPlaying && current.closingAfterAudio && !hasLivePlayback(current)) {
+            end();
+            return;
+          }
+          renderVoice();
+        }
+      };
+      node.connect(context.destination);
+      current.livePlayer = node;
+      current.livePlayerLoading = false;
+      drainLivePlayerQueue(current);
+      if (current.closingAfterAudio) node.port.postMessage({ type: 'drain' });
+    }).catch(() => {
+      if (live !== current) return;
+      current.livePlayerLoading = false;
+      current.livePlayerFailed = true;
+      drainLivePlayerQueue(current);
+    });
+  }
+
+  function drainLivePlayerQueue(current) {
+    const queued = current.livePlayerQueue;
+    if (!queued?.length) return;
+    current.livePlayerQueue = [];
+    for (const item of queued) {
+      if (live !== current || current.mode === 'local') return;
+      if (current.livePlayer) {
+        current.livePlayerPlaying = true;
+        current.livePlayer.port.postMessage({ type: 'push', pcm: item.pcm, sampleRate: item.rate }, [item.pcm.buffer]);
+      } else {
+        playLiveAudioBuffer(current, item.pcm, item.rate);
+      }
+    }
+  }
+
+  function playLiveAudioBuffer(current, pcm, rate) {
     const { context } = current.microphone;
-    const rate = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : 24000;
-    const buffer = context.createBuffer(1, pcm.length, rate);
-    buffer.copyToChannel(Float32Array.from(pcm, sample => sample / 0x8000), 0);
+    const freshBurst = current.until <= context.currentTime + 0.005;
+    const floats = Float32Array.from(pcm, sample => sample / 0x8000);
+    if (freshBurst) {
+      const ramp = Math.min(floats.length, Math.max(1, Math.round(rate * 0.002)));
+      for (let i = 0; i < ramp; i++) floats[i] *= i / ramp;
+    }
+    const buffer = context.createBuffer(1, floats.length, rate);
+    buffer.copyToChannel(floats, 0);
     const source = context.createBufferSource();
     source.buffer = buffer;
     source.connect(context.destination);
-    const at = Math.max(context.currentTime + 0.02, current.until);
+    const at = freshBurst ? context.currentTime + 0.08 : current.until;
     source.start(at);
     current.until = at + buffer.duration;
     const entry = { source, sentence: null };
     current.playing.push(entry);
     source.onended = () => {
       current.playing = current.playing.filter(other => other !== entry);
-      if (live === current) renderVoice();
+      if (live === current) {
+        if (current.closingAfterAudio && !hasLivePlayback(current)) { end(); return; }
+        renderVoice();
+      }
     };
+  }
+
+  function playLiveAudio(current, pcmBase64, sampleRate = 24000) {
+    if (live !== current || current.mode === 'local' || !current.microphone) return;
+    let pcm;
+    try { pcm = decodePcm16(pcmBase64, current); } catch { return; }
+    if (!pcm.length) return;
+    const rate = Number.isFinite(sampleRate) && sampleRate > 0 ? sampleRate : 24000;
+    if (current.livePlayer) {
+      current.livePlayerPlaying = true;
+      current.livePlayer.port.postMessage({ type: 'push', pcm, sampleRate: rate }, [pcm.buffer]);
+      return;
+    }
+    if (current.livePlayerLoading) {
+      (current.livePlayerQueue ||= []).push({ pcm, rate });
+      return;
+    }
+    playLiveAudioBuffer(current, pcm, rate);
   }
 
   // Stops the sound; what was not heard to its end is first in line again.
@@ -380,14 +517,22 @@
       source.onended = null;
       try { source.stop(); } catch {}
     }
+    if (current.livePlayer) {
+      try { current.livePlayer.port.postMessage({ type: 'flush' }); } catch {}
+    }
+    current.livePlayerQueue = [];
+    current.livePlayerPlaying = false;
     const sentences = current.playing.map(entry => entry.sentence).filter(Boolean);
     if (sentences.length) current.queue.unshift(...sentences);
-    current.playing = []; current.until = 0; current.pauses++;
+    current.playing = []; current.until = 0; current.liveAudioCarry = null; current.pauses++;
   }
 
   function fallbackToLocal(current, reason) {
-    if (live !== current || current.mode === 'local') return;
+    if (live !== current || current.mode === 'local' || current.ending) return;
     pause(current);
+    try { current.livePlayer?.disconnect(); } catch {}
+    current.livePlayer = null;
+    current.livePlayerLoading = false;
     current.pendingAudio = [];
     current.pendingAudioSamples = 0;
     current.audioFailures = 0;
@@ -504,6 +649,11 @@
             until: 0,
             pauses: 0,
             making: false,
+            ending: false,
+            closingAfterAudio: false,
+            endAfterReply: false,
+            serverClosed: false,
+            closeTimer: null,
           };
           live = startedLive;
         } else {
@@ -547,6 +697,11 @@
           until: 0,
           pauses: 0,
           making: false,
+          ending: false,
+          closingAfterAudio: false,
+          endAfterReply: false,
+          serverClosed: false,
+          closeTimer: null,
         };
       }
     } catch (error) { notify(error); return; }
@@ -572,8 +727,13 @@
       const microphone = await window.HarnessDictation.openMicrophone(block => handleMicBlock(current, block));
       if (live !== current) { microphone.close(); return; }
       current.microphone = microphone;
-      for (const track of microphone.stream.getTracks())
-        track.onended = () => { if (live === current) { end(); notify(new Error('Voice mode ended: the microphone was disconnected.')); } };
+      if (current.mode !== 'local') setupLivePlayer(current);
+      if (current.ending) {
+        stopMicTracks(current);
+      } else {
+        for (const track of microphone.stream.getTracks())
+          track.onended = () => { if (live === current) { end(); notify(new Error('Voice mode ended: the microphone was disconnected.')); } };
+      }
       renderVoice();
     } catch (error) {
       if (live === current) { end(); notify(new Error(`The microphone could not start: ${error.message}`)); }
@@ -602,6 +762,8 @@
     }
     live = null;
     clearTimeout(current.wait);
+    clearTimeout(current.closeTimer);
+    current.closeTimer = null;
     if (current.pendingAudio) {
       current.pendingAudio = [];
       current.pendingAudioSamples = 0;
@@ -609,11 +771,14 @@
     current.audioFailures = 0;
     if (current.liveChunk) { current.liveChunk = []; current.liveChunkSamples = 0; }
     pause(current);
+    try { current.livePlayer?.disconnect(); } catch {}
+    current.livePlayer = null;
     current.microphone?.close();
     current.awake?.release();
     if (current.heard) HarnessDictation.addWords(current.sessionId, current.heard);
-    if (current.mode !== 'local') api.voiceLiveStop?.(current.id).catch(() => {});
-    else api.voiceStop(current.id).catch(() => {});
+    if (current.mode !== 'local') {
+      if (!current.serverClosed) api.voiceLiveStop?.(current.id).catch(() => {});
+    } else api.voiceStop(current.id).catch(() => {});
     renderSendButton();
   }
 
@@ -621,7 +786,7 @@
   choice.onchange = () => {
     voice = choice.value;
     localStorage.setItem('voiceName', voice);
-    if (live && live.mode === 'local' && !speaking(live)) { live.queue.push({ text: 'This is how I sound.' }); pump(live); }
+    if (live && live.mode === 'local' && !live.ending && !speaking(live)) { live.queue.push({ text: 'This is how I sound.' }); pump(live); }
   };
   api.onVoice(event => {
     if (event.type === 'speech') {
@@ -634,7 +799,21 @@
       } else if (event.type === 'liveState') {
         if (event.label) live.label = event.label;
         live.liveState = event.state;
-        if (event.state === 'closed') { end(); return; }
+        if (event.state === 'listening') {
+          live.livePlayer?.port.postMessage({ type: 'drain' });
+        } else if (event.state === 'ending') {
+          live.ending = true;
+          live.pendingAudio = [];
+          live.pendingAudioSamples = 0;
+          live.liveChunk = [];
+          live.liveChunkSamples = 0;
+          stopMicTracks(live);
+        } else if (event.state === 'closed') {
+          live.serverClosed = true;
+          if (event.afterAudio && hasLivePlayback(live)) finishAfterPlayback(live);
+          else end();
+          return;
+        }
       } else if (event.type === 'liveFallback') {
         fallbackToLocal(live, event.reason);
         return;

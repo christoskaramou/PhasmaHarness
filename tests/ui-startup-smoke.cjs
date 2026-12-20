@@ -642,6 +642,50 @@ app.whenReady().then(async () => {
     await run('document.querySelector("#talk").click(); true');
     await until(() => voiceStops.includes(stopped), 'ending voice mode ends the recording');
     assert.deepEqual(await run('[document.querySelector("#voice-status").hidden, document.querySelector("#dictate").disabled]'), [true, false]);
+    // Spoken voice-off fast path, bot [voice: off] tag, and Secondary-model endVoice: true in Layer 1.
+    const nextReplyTime = () => Math.max(Date.now(), (session.updated || 0) + 1, ...session.items.map(item => (item.createdAt || 0) + 1));
+    voiceRequest = null;
+    await run('document.querySelector("#talk").click(); true');
+    await status('Listening');
+    const fastOffId = voiceRequest.id, sentBeforeFastOff = sent.length;
+    await talk('Okay, can you stop the call now?');
+    await until(() => voiceStops.includes(fastOffId), 'spoken voice-off command immediately ends Voice Mode');
+    assert.deepEqual(
+      await run('[HarnessVoice.active(), document.querySelector("#voice-status").hidden, document.querySelector("#prompt").value]'),
+      [false, true, ''],
+      'spoken voice-off leaves Voice Mode idle and draft empty',
+    );
+    assert.equal(sent.length, sentBeforeFastOff, 'spoken voice-off does not submit a chat message');
+
+    voiceRequest = null;
+    await run('document.querySelector("#talk").click(); true');
+    await status('Listening');
+    const tagOffId = voiceRequest.id, saidBeforeTagOff = said.length;
+    session.items = [...session.items, { id: randomUUID(), type: 'agentMessage', phase: 'final_answer', createdAt: nextReplyTime(), text: 'Goodbye!\n[voice: off]\n[task: done]' }];
+    show();
+    await status('Ending voice…');
+    await until(() => said.length > saidBeforeTagOff && said.at(-1).text === 'Goodbye!', 'bot [voice: off] reply speaks Goodbye! without reading the tag');
+    assert.equal(
+      await run('[...document.querySelectorAll("#messages .message.assistant .message-body")].at(-1).textContent.trim()'),
+      'Goodbye!',
+      '[voice: off] and [task: done] are hidden from the rendered chat bubble',
+    );
+    await seen('!HarnessVoice.active() && document.querySelector("#voice-status").hidden', 'bot [voice: off] turns Voice Mode off after playback finishes');
+    assert.equal(voiceStops.includes(tagOffId), true, 'bot [voice: off] stops Layer 1 recording cleanly');
+    assert.equal(await run('document.querySelector("#toast").textContent.includes("microphone was disconnected")'), false, 'stopping mic tracks intentionally does not trigger disconnect error');
+
+    voiceRequest = null;
+    await run('document.querySelector("#talk").click(); true');
+    await status('Listening');
+    const quickOffId = voiceRequest.id, saidBeforeQuickOff = said.length;
+    session.items = [...session.items, { id: randomUUID(), type: 'agentMessage', phase: 'final_answer', createdAt: nextReplyTime(), text: 'Voice mode is off.', endVoice: true }];
+    show();
+    await status('Ending voice…');
+    await until(() => said.length > saidBeforeQuickOff && said.at(-1).text === 'Voice mode is off.', 'Secondary-model endVoice reply is spoken before closing');
+    await seen('!HarnessVoice.active() && document.querySelector("#voice-status").hidden', 'Secondary-model endVoice: true turns Voice Mode off after playback finishes');
+    assert.equal(voiceStops.includes(quickOffId), true, 'Secondary-model endVoice stops Layer 1 recording cleanly');
+
+    deadline.refresh();
     session.items = items; show();
     voiceRequest = null;
     await run('document.querySelector("#talk").click(); true');
@@ -735,6 +779,20 @@ app.whenReady().then(async () => {
     failLiveAudio = false;
     await run('document.querySelector("#talk").click(); true');
     await until(() => voiceStops.includes(failingLiveId), 'stopping after audio-failure fallback stops Layer 1 recording');
+    // Layer 2 spoken voice-off: liveState ending shows "Ending voice…", and closed with afterAudio waits for buffered goodbye audio.
+    voiceRequest = null;
+    await run('document.querySelector("#talk").click(); true');
+    await status('Gemini Live · Listening');
+    const endingLiveId = liveStarts.at(-1).id;
+    window.webContents.send('voice', { type: 'liveState', id: endingLiveId, engine: 'gemini-live', label: 'Gemini Live', state: 'ending' });
+    await status('Ending voice…');
+    window.webContents.send('voice', { type: 'liveAudio', id: endingLiveId, pcmBase64: Buffer.from(new Int16Array(12000).buffer).toString('base64'), sampleRate: 24000 });
+    window.webContents.send('voice', { type: 'liveState', id: endingLiveId, engine: 'gemini-live', label: 'Gemini Live', state: 'closed', afterAudio: true });
+    assert.equal(await run('HarnessVoice.active()'), true, 'Layer 2 stays active while buffered goodbye audio finishes');
+    await seen('!HarnessVoice.active() && document.querySelector("#voice-status").hidden', 'Layer 2 turns Voice Mode off cleanly after buffered audio finishes');
+    assert.equal(liveStops.includes(endingLiveId), false, 'Layer 2 server-closed session does not redundantly invoke voiceLiveStop');
+    assert.equal(await run('document.querySelector("#toast").textContent.includes("microphone was disconnected")'), false, 'Layer 2 ending does not trigger microphone disconnect error');
+    deadline.refresh();
     livePlanOverride = null;
     // Settings -> General Voice selector defaults unset voiceEngine to "local" even when a key exists, and toggles Instant options/keys.
     await run('document.querySelector("#settings").click(); true');
