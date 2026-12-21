@@ -11,6 +11,8 @@ const { createHash } = require('node:crypto');
 
 const TIMEOUT = 30000;
 const MAX_FILE_BYTES = 1024 * 1024;
+const DIFF_LIMIT = 128 * 1024;
+const MAX_SESSION_CHANGES = 1000;
 // A first snapshot larger than this is refused rather than started: a whole folder of projects (25,000 files, 1 GiB
 // measured 2026-12-19) ran past the timeout and left 350 MB behind. Later snapshots add only new files.
 const MAX_NEW_FILES = 10000, MAX_NEW_BYTES = 200 * 1024 * 1024;
@@ -23,6 +25,21 @@ const queues = new Map(); // One Git operation at a time per snapshot repository
 // Without inherited GIT_DIR, GIT_INDEX_FILE and the like, which would point these commands at another repository.
 function cleanEnv() {
   return Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+}
+
+function scopedSnapshotPath(root, relative) {
+  if (typeof relative !== 'string' || !relative || relative.includes('\0') || path.isAbsolute(relative) || /^[a-zA-Z]:/.test(relative))
+    throw new Error('Choose a workspace file.');
+  const normalized = relative.replace(/\\/g, '/');
+  if (path.isAbsolute(normalized) || normalized.toLowerCase().split('/').includes('.git'))
+    throw new Error('Choose a workspace file.');
+  const filename = path.resolve(root, normalized);
+  const rel = path.relative(root, filename);
+  if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel))
+    throw new Error('Path is outside the workspace.');
+  if (!rel || rel.toLowerCase().split(/[\\/]/).includes('.git'))
+    throw new Error('Choose a workspace file.');
+  return rel.replace(/\\/g, '/');
 }
 
 // True if any existing segment between root and full (inclusive) is a symbolic link, or any existing parent is not a directory.
@@ -54,10 +71,11 @@ class Snapshots {
 
   git({ root, gitDir }, args, { input, buffer = false } = {}) {
     return new Promise((resolve, reject) => {
+      const subcommand = args.find(arg => !arg.startsWith('-')) || args[0];
       const child = execFile('git', ['--git-dir', gitDir, '--work-tree', root, ...GIT, ...args], {
         cwd: root, windowsHide: true, timeout: TIMEOUT, maxBuffer: 256 * 1024 * 1024, encoding: buffer ? 'buffer' : 'utf8',
         env: { ...cleanEnv(), GIT_TERMINAL_PROMPT: '0' },
-      }, (error, stdout, stderr) => error ? reject(Object.assign(error, { message: `git ${args[0]}: ${String(stderr || error.message).trim().slice(0, 300)}` })) : resolve(stdout));
+      }, (error, stdout, stderr) => error ? reject(Object.assign(error, { message: `git ${subcommand}: ${String(stderr || error.message).trim().slice(0, 300)}` })) : resolve(stdout));
       if (input !== undefined) child.stdin.end(input);
     });
   }
@@ -176,6 +194,64 @@ class Snapshots {
         restored.push(change.path);
       }
       return { restored, removed, skipped };
+    });
+  }
+
+  // Files changed between two snapshot trees with per-file numstat counts; read-only.
+  sessionChanges(workspace, from, to) {
+    const repo = this.repo(workspace);
+    return this.serial(repo.gitDir, async () => {
+      if (!from || !to || from === to) return { available: true, entries: [], truncated: false };
+      const changes = await this.changes(repo, from, to);
+      const rawStats = (await this.git(repo, ['diff-tree', '-r', '-z', '--numstat', '--no-renames', from, to])).split('\0').filter(Boolean);
+      const stats = new Map();
+      for (const entry of rawStats) {
+        const firstTab = entry.indexOf('\t');
+        const secondTab = firstTab === -1 ? -1 : entry.indexOf('\t', firstTab + 1);
+        if (firstTab === -1 || secondTab === -1) continue;
+        const addedRaw = entry.slice(0, firstTab);
+        const removedRaw = entry.slice(firstTab + 1, secondTab);
+        const filePath = entry.slice(secondTab + 1).replace(/\\/g, '/');
+        const binary = addedRaw === '-' || removedRaw === '-';
+        stats.set(filePath, binary ? { added: null, removed: null, binary: true } : { added: Number(addedRaw), removed: Number(removedRaw), binary: false });
+      }
+      const entries = changes.slice(0, MAX_SESSION_CHANGES).map(change => {
+        const normalizedPath = change.path.replace(/\\/g, '/');
+        const stat = stats.get(normalizedPath) || { added: 0, removed: 0, binary: false };
+        return {
+          path: normalizedPath,
+          kind: 'session',
+          status: change.before === NONE ? 'A' : change.after === NONE ? 'D' : 'M',
+          added: stat.added,
+          removed: stat.removed,
+          binary: stat.binary,
+        };
+      });
+      return { available: true, entries, truncated: changes.length > MAX_SESSION_CHANGES };
+    });
+  }
+
+  // Unified diff for a single workspace file between two snapshot trees; read-only.
+  sessionDiff(workspace, from, to, relative) {
+    const repo = this.repo(workspace);
+    return this.serial(repo.gitDir, async () => {
+      const normalizedPath = scopedSnapshotPath(repo.root, relative);
+      const text = await this.git(repo, ['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-textconv', '--no-color', '--no-renames', from, to, '--', normalizedPath]);
+      let absolutePath = null;
+      const full = path.resolve(repo.root, normalizedPath);
+      try {
+        const actual = fs.realpathSync(full);
+        const rel = path.relative(repo.root, actual);
+        const inside = !!rel && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel)
+          && !rel.toLowerCase().split(/[\\/]/).includes('.git');
+        if (inside && fs.statSync(actual).isFile()) absolutePath = actual;
+      } catch { /* deleted or inaccessible */ }
+      return {
+        path: normalizedPath,
+        absolutePath,
+        text: text.slice(0, DIFF_LIMIT) || 'No textual diff (possibly a binary file).',
+        truncated: text.length > DIFF_LIMIT,
+      };
     });
   }
 }

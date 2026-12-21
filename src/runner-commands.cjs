@@ -94,8 +94,14 @@ function registerRunnerCommands(handle, { runner, ask, normalizeImage, openFolde
   // shortcut: chat links resolve against the selected chat's workspace, so a relative path in a worker's result shown in Hub
   // resolves against Hub's; pass the result's agent if that turns out to matter.
   const workspaceOf = (id, agentId) => id ? agents.owner(id).session(id).workspace : agents.controller(agentId).data.settings.workspace;
-  handle('browseWorkspace', (id, action, relative, kind, agentId) => require('./workspace/workspace-browser.cjs').browse(
-    workspaceOf(id, agentId), action, relative, kind));
+  handle('browseWorkspace', (id, action, relative, kind, agentId) => {
+    if (action === 'session' || action === 'sessionDiff') {
+      if (!id) return { available: false, source: 'none', entries: [] };
+      const owner = agents.owner(id);
+      return action === 'session' ? owner.sessionChanges(id) : owner.sessionChangeDiff(id, relative);
+    }
+    return require('./workspace/workspace-browser.cjs').browse(workspaceOf(id, agentId), action, relative, kind);
+  });
   // Without a desktop shell (browser access, headless hosts) a link returns its workspace file for the page to show.
   // A bot's activity log (src/activity-log.cjs) in the default viewer; desktop only (not in remote.cjs REMOTE_METHODS).
   handle('openActivityLog', async agentId => {

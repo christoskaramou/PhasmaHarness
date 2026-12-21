@@ -18,6 +18,7 @@
   <script defer src="report-format.js"></script>
   <script defer src="mosaic.js"></script>
   <script defer src="connectors.js"></script>
+  <script defer src="workspace-format.js"></script>
   <script defer src="app.js"></script>
   <script defer src="dictation.js"></script>
   <script defer src="voice-core.js"></script>
@@ -478,13 +479,104 @@
   </form></dialog>
   <div id="toast" role="alert" hidden></div>
   <div id="saved-popup" popover="manual" role="status">Saved</div>
-  <dialog id="browser-dialog" aria-labelledby="browser-heading">
-    <div class="dialog-heading"><h2 id="browser-heading">Workspace files</h2><div class="browser-window-actions"><button id="browser-maximize" type="button" title="Expand panel" aria-label="Expand panel">⛶</button><button type="button" class="close-dialog icon-button" aria-label="Close workspace panel"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div></div>
-    <p id="browser-root" class="muted"></p>
-    <div class="workspace-actions"><select id="browser-view" aria-label="File layout"><option value="tree">Tree</option><option value="files">Files</option></select><button id="browser-refresh" type="button">Refresh</button><button id="browser-attach" type="button" disabled>Add file to message</button></div>
-    <p id="browser-status" role="status" class="muted"></p>
-    <details id="browser-diff-meta" hidden><summary>Diff details</summary><pre></pre></details>
-    <div class="browser-layout"><nav id="browser-list" aria-label="Workspace entries"></nav><pre id="browser-preview" tabindex="0" aria-label="File preview"></pre></div>
+  <dialog id="browser-dialog" class="browser-dialog" tabindex="-1" aria-labelledby="browser-heading">
+    <div class="dialog-heading browser-header">
+      <div class="browser-title-group">
+        <span id="browser-mode-icon" class="browser-mode-icon" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+        </span>
+        <h2 id="browser-heading">Workspace files</h2>
+        <div id="browser-root-pill" class="browser-root-pill" title="">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+          <span id="browser-root" class="browser-root-path"></span>
+        </div>
+      </div>
+      <div class="browser-header-controls">
+        <div id="browser-tabs" class="browser-tabs" role="tablist" aria-label="Workspace view">
+          <button id="browser-tab-session" class="browser-tab" type="button" role="tab" data-mode="session" aria-selected="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6 M8 13h8 M8 17h5"/></svg>
+            <span>Session</span>
+          </button>
+          <button id="browser-tab-files" class="browser-tab" type="button" role="tab" data-mode="list" aria-selected="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>
+            <span>Files</span>
+          </button>
+          <button id="browser-tab-changes" class="browser-tab" type="button" role="tab" data-mode="changes" aria-selected="false">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="6" cy="5" r="3"/><circle cx="6" cy="19" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 8v8m12-7a10 10 0 0 1-9 10"/></svg>
+            <span>Changes</span>
+          </button>
+        </div>
+        <div class="browser-window-actions">
+          <button id="browser-maximize" class="icon-button" type="button" title="Expand panel" aria-label="Expand panel">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+          </button>
+          <button type="button" class="close-dialog icon-button" title="Close" aria-label="Close workspace panel">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+    <div id="browser-empty" class="browser-empty" hidden>
+      <div id="browser-empty-icon" class="browser-empty-icon" aria-hidden="true"></div>
+      <h3 id="browser-empty-title"></h3>
+      <p id="browser-empty-desc" class="muted"></p>
+    </div>
+    <div id="browser-layout" class="browser-layout">
+      <aside class="browser-sidebar">
+        <div class="browser-sidebar-tools">
+          <div class="browser-filter-box">
+            <svg class="browser-filter-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+            <input id="browser-filter" type="search" placeholder="Filter files…" aria-label="Filter workspace files" autocomplete="off" spellcheck="false">
+            <button id="browser-filter-clear" class="icon-button browser-filter-clear" type="button" title="Clear filter" aria-label="Clear filter" hidden>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+            </button>
+          </div>
+          <div class="browser-view-toggle" role="group" aria-label="File layout">
+            <button id="browser-view-tree" class="browser-view-btn" type="button" data-view="tree" aria-pressed="true" title="Tree view" aria-label="Tree view">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4v14h5M5 10h5M13 8h6M13 14h6M13 20h6"/></svg>
+            </button>
+            <button id="browser-view-flat" class="browser-view-btn" type="button" data-view="files" aria-pressed="false" title="Flat list" aria-label="Flat list">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+            </button>
+          </div>
+          <button id="browser-refresh" class="icon-button browser-refresh-btn" type="button" title="Refresh" aria-label="Refresh">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/><path d="M21 3v5h-5"/></svg>
+          </button>
+        </div>
+        <nav id="browser-list" aria-label="Workspace entries"></nav>
+      </aside>
+      <section class="browser-preview-pane">
+        <div id="browser-preview-head" class="browser-preview-head" hidden>
+          <div class="browser-preview-info">
+            <span id="browser-preview-icon" class="browser-file-icon" aria-hidden="true"></span>
+            <div class="browser-preview-titles">
+              <span id="browser-preview-name" class="browser-preview-name"></span>
+              <span id="browser-preview-dir" class="browser-preview-dir"></span>
+            </div>
+            <div id="browser-preview-badges" class="browser-preview-badges"></div>
+          </div>
+          <div class="browser-preview-actions">
+            <button id="browser-md-toggle" class="browser-tool-btn" type="button" hidden>Source</button>
+            <button id="browser-copy" class="browser-tool-btn" type="button" title="Copy contents" aria-label="Copy contents">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+              <span id="browser-copy-label">Copy</span>
+            </button>
+            <button id="browser-attach" class="browser-attach-btn" type="button" disabled>
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+              <span>Add to message</span>
+            </button>
+          </div>
+        </div>
+        <details id="browser-diff-meta" class="browser-diff-meta" hidden>
+          <summary><svg class="browser-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg><span>Git diff headers</span></summary>
+          <pre id="browser-diff-meta-pre"></pre>
+        </details>
+        <div id="browser-preview" class="browser-preview" tabindex="0" aria-label="File preview"></div>
+      </section>
+    </div>
+    <footer class="browser-footer">
+      <span id="browser-status" role="status"></span>
+    </footer>
   </dialog>
 
 </body>

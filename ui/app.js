@@ -986,6 +986,7 @@ addEventListener('mouseup', event => {
 
 async function selectAgent(id, groupId = null, record = true) {
   if (submitting || readingImages || changingPermissions) throw new Error('Wait for the current input operation before switching agents.');
+  closeBrowser();
   if (record && selectedAgent) {
     const here = navHere();
     if (!navSame(here, { id, groupId: groupId && groupId !== fleetState?.agentStates?.[id]?.conversationId ? groupId : null })) {
@@ -2702,30 +2703,276 @@ function jevHealth() {
   const time = since.toLocaleString([], today ? { hour: '2-digit', minute: '2-digit' } : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   return `Unavailable since ${time}: ${health.error}${uses.length ? ` Meanwhile ${uses.join(', ')}.` : ''}`;
 }
+const BROWSER_HEADER_BUTTONS = '#browse-session, #browse-files, #browse-changes';
+const BROWSER_MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'NumLock', 'ScrollLock']);
+const BROWSER_MARKDOWN_RE = /\.(?:md|markdown|mdx)$/i;
+const BROWSER_BINARY_MARKER = 'Binary file: text preview unavailable.';
+const BROWSER_SVGS = {
+  session: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6 M8 13h8 M8 17h5"/></svg>',
+  list: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>',
+  changes: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="3"/><circle cx="6" cy="19" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 8v8m12-7a10 10 0 0 1-9 10"/></svg>',
+  expand: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>',
+  restore: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 14h6v6M20 10h-6V4M14 10l7-7M10 14l-7 7"/></svg>',
+  chevron: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg>',
+  folder: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h4.5l2 2.5H19a2 2 0 0 1 2 2V19a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z"/></svg>',
+  code: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 9-4 3 4 3M16 9l4 3-4 3M13 6l-2 12"/></svg>',
+  web: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18"/></svg>',
+  style: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18h1.5a2.5 2.5 0 0 0 0-5H12a2 2 0 0 1 0-4h4.5A4.5 4.5 0 0 0 12 3Z"/></svg>',
+  data: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4H6a2 2 0 0 0-2 2v4a2 2 0 0 1-2 2 2 2 0 0 1 2 2v4a2 2 0 0 0 2 2h2M16 4h2a2 2 0 0 1 2 2v4a2 2 0 0 0 2 2 2 2 0 0 0-2 2v4a2 2 0 0 1-2 2h-2"/></svg>',
+  doc: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6 M8 13h8 M8 17h6"/></svg>',
+  shell: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 9 3 3-3 3M13 15h4"/></svg>',
+  image: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 16-5-5L6 20"/></svg>',
+  file: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6"/></svg>',
+  clean: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.5 2.5 2.5 4.5-5"/></svg>',
+  nogit: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="5" r="3"/><circle cx="6" cy="19" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 8v8m12-7a10 10 0 0 1-9 10M3 3l18 18"/></svg>',
+  emptySession: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6 M9 14h6"/></svg>',
+  preview: '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z M14 2v6h6 M8 13h8 M8 17h5"/></svg>',
+};
+
+function workspaceFormat() {
+  return typeof HarnessWorkspaceFormat !== 'undefined' && HarnessWorkspaceFormat ? HarnessWorkspaceFormat : null;
+}
+function wfDetectFileType(relativePath) {
+  const wf = workspaceFormat();
+  if (wf?.detectFileType) return wf.detectFileType(relativePath);
+  const name = String(relativePath || '').split(/[\\/]/).at(-1) || '';
+  const ext = name.includes('.') ? name.split('.').at(-1).toLowerCase() : '';
+  if (LINKED_IMAGE.test(name)) return { language: 'image', category: 'image', label: ext.toUpperCase() || 'Image' };
+  if (BROWSER_MARKDOWN_RE.test(name)) return { language: 'markdown', category: 'doc', label: 'Markdown' };
+  return { language: 'plain', category: 'file', label: ext ? ext.toUpperCase() : 'Text' };
+}
+function wfTokenizeCode(text, language, maxLines = 3000) {
+  const wf = workspaceFormat();
+  if (wf?.tokenizeCode) return wf.tokenizeCode(text, language, maxLines);
+  const raw = String(text ?? '').split('\n');
+  const sliced = raw.slice(0, maxLines);
+  return { lines: sliced.map(line => [{ type: 'plain', text: line }]), totalLines: raw.length, highlighted: false };
+}
+function wfParseUnifiedDiff(text, maxLines = 4000) {
+  const wf = workspaceFormat();
+  if (wf?.parseUnifiedDiff) return wf.parseUnifiedDiff(text, maxLines);
+  const raw = String(text ?? '').split('\n');
+  const metadata = [], lines = [];
+  let inHunk = false, added = 0, removed = 0, hunks = 0, oldLine = 0, newLine = 0;
+  for (const line of raw.slice(0, maxLines)) {
+    if (line.startsWith('diff --git ')) inHunk = false;
+    if (line.startsWith('@@')) {
+      inHunk = true; hunks++;
+      const m = /^@@\s+-(\d+)(?:,\d+)?\s+\+(\d+)(?:,\d+)?\s+@@(.*)$/.exec(line);
+      if (m) { oldLine = Number(m[1]); newLine = Number(m[2]); }
+      lines.push({ type: 'hunk', sign: '', content: line, range: m ? line.slice(0, line.indexOf('@@', 2) + 2) : line, heading: m ? m[3].trim() : '', oldLine: null, newLine: null, inline: null });
+      continue;
+    }
+    if (!inHunk && /^(diff --git |index |--- |\+\+\+ |new file mode|deleted file mode|rename |similarity )/.test(line)) {
+      metadata.push(line);
+      continue;
+    }
+    if (inHunk && line.startsWith('+')) {
+      added++;
+      lines.push({ type: 'add', sign: '+', content: line.slice(1), oldLine: null, newLine: newLine++, inline: null });
+    } else if (inHunk && line.startsWith('-')) {
+      removed++;
+      lines.push({ type: 'remove', sign: '-', content: line.slice(1), oldLine: oldLine++, newLine: null, inline: null });
+    } else if (inHunk && line.startsWith('\\')) {
+      lines.push({ type: 'meta', sign: '', content: line, oldLine: null, newLine: null, inline: null });
+    } else if (inHunk) {
+      lines.push({ type: 'context', sign: ' ', content: line.startsWith(' ') ? line.slice(1) : line, oldLine: oldLine++, newLine: newLine++, inline: null });
+    } else if (line) {
+      lines.push({ type: 'meta', sign: '', content: line, oldLine: null, newLine: null, inline: null });
+    }
+  }
+  return { metadata, lines, added, removed, hunks, truncated: raw.length > maxLines, totalLines: raw.length, isDiff: hunks > 0 || metadata.length > 0 };
+}
+function wfSummarizeSessionDiff(diffText) {
+  const wf = workspaceFormat();
+  if (wf?.summarizeSessionDiff) return wf.summarizeSessionDiff(diffText);
+  let added = 0, removed = 0;
+  for (const line of String(diffText || '').split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++')) added++;
+    else if (line.startsWith('-') && !line.startsWith('---')) removed++;
+  }
+  return { added, removed };
+}
+function wfFormatBytes(bytes) {
+  const wf = workspaceFormat();
+  if (wf?.formatBytes) return wf.formatBytes(bytes);
+  if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+function wfSplitPath(relativePath) {
+  const wf = workspaceFormat();
+  if (wf?.splitPath) return wf.splitPath(relativePath);
+  const norm = String(relativePath || '').replace(/\\/g, '/');
+  const idx = norm.lastIndexOf('/');
+  return idx === -1 ? { dir: '', name: norm } : { dir: norm.slice(0, idx), name: norm.slice(idx + 1) };
+}
+function wfDescribeStatus(status, kind) {
+  const wf = workspaceFormat();
+  if (wf?.describeStatus) return wf.describeStatus(status, kind);
+  if (kind === 'untracked' || status === '?') return { code: 'U', label: 'Untracked', tone: 'untracked' };
+  const s = String(status || '').toUpperCase();
+  if (s === 'M') return { code: 'M', label: 'Modified', tone: 'modified' };
+  if (s === 'A') return { code: 'A', label: 'Added', tone: 'added' };
+  if (s === 'D') return { code: 'D', label: 'Deleted', tone: 'deleted' };
+  if (s === 'R') return { code: 'R', label: 'Renamed', tone: 'renamed' };
+  if (s === 'C') return { code: 'C', label: 'Copied', tone: 'renamed' };
+  if (s === 'U') return { code: 'U', label: 'Conflict', tone: 'conflict' };
+  return { code: s || '•', label: kind === 'session' ? 'Session edit' : 'Changed', tone: kind === 'session' ? 'session' : 'modified' };
+}
+
+function browserIconSpan(svgKey, className = '') {
+  const span = element('span', className);
+  span.setAttribute('aria-hidden', 'true');
+  span.innerHTML = BROWSER_SVGS[svgKey] || BROWSER_SVGS.file;
+  return span;
+}
+
 let browserWorkspace = '', browserSession = null, browserMode = 'list', browserFile = null, browserVersion = 0;
 let browserPreviewVersion = 0;
+let browserView = localStorage.getItem('browserView') === 'files' ? 'files' : 'tree';
+let browserSelectedKey = null;
+let browserFilterText = '';
+let browserPreviewData = null;
+let browserOpening = false;
+let browserEntriesCache = null;
+let browserCopyTimer = 0;
 let probedWorkspace = '';
+
+function browserEntryKey(entry) {
+  return entry ? `${entry.kind || ''}:${entry.path || ''}` : '';
+}
+function isInsideBrowserDialog(target) {
+  const dialog = $('#browser-dialog');
+  return !!(dialog && target && (target === dialog || dialog.contains?.(target) || target.closest?.('#browser-dialog')));
+}
+function isOutsideDialogRect(dialog, event) {
+  if (typeof event?.clientX !== 'number' || typeof event?.clientY !== 'number') return false;
+  const rect = dialog.getBoundingClientRect?.();
+  if (!rect || (rect.width === 0 && rect.height === 0)) return false;
+  return event.clientX < rect.left || event.clientX > rect.right || event.clientY < rect.top || event.clientY > rect.bottom;
+}
+function syncBrowserTabDisabled() {
+  const sessionBtn = $('#browse-session'), changesBtn = $('#browse-changes');
+  const sessionTab = $('#browser-tab-session'), changesTab = $('#browser-tab-changes');
+  if (sessionTab && sessionBtn) {
+    sessionTab.disabled = !!sessionBtn.disabled;
+    sessionTab.title = sessionBtn.title || 'Session changes';
+  }
+  if (changesTab && changesBtn) {
+    changesTab.disabled = !!changesBtn.disabled;
+    changesTab.title = changesBtn.title || 'View Git changes';
+  }
+}
+function syncBrowserButtons() {
+  const open = !!$('#browser-dialog')?.open;
+  const headerMap = [
+    ['session', $('#browse-session')],
+    ['list', $('#browse-files')],
+    ['changes', $('#browse-changes')],
+  ];
+  for (const [mode, btn] of headerMap) {
+    if (!btn) continue;
+    const active = open && browserMode === mode;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', String(active));
+  }
+  const tabMap = [
+    ['session', $('#browser-tab-session')],
+    ['list', $('#browser-tab-files')],
+    ['changes', $('#browser-tab-changes')],
+  ];
+  for (const [mode, tab] of tabMap) {
+    if (!tab) continue;
+    const active = browserMode === mode;
+    tab.classList.toggle('active', active);
+    tab.setAttribute('aria-selected', String(active));
+  }
+  syncBrowserTabDisabled();
+}
+function syncBrowserViewButtons() {
+  const treeBtn = $('#browser-view-tree'), flatBtn = $('#browser-view-flat');
+  if (treeBtn) treeBtn.setAttribute('aria-pressed', String(browserView === 'tree'));
+  if (flatBtn) flatBtn.setAttribute('aria-pressed', String(browserView === 'files'));
+}
+function setBrowserEmptyState(show, iconKey = 'clean', title = '', desc = '', tone = '') {
+  const dialog = $('#browser-dialog'), empty = $('#browser-empty');
+  if (!dialog || !empty) return;
+  dialog.classList.toggle('browser-empty-mode', !!show);
+  empty.hidden = !show;
+  if (!show) return;
+  const iconEl = $('#browser-empty-icon');
+  if (iconEl) {
+    iconEl.className = `browser-empty-icon${tone ? ` tone-${tone}` : ''}`;
+    iconEl.innerHTML = BROWSER_SVGS[iconKey] || BROWSER_SVGS.clean;
+  }
+  if ($('#browser-empty-title')) $('#browser-empty-title').textContent = title;
+  if ($('#browser-empty-desc')) $('#browser-empty-desc').textContent = desc;
+}
+function setBrowserPreviewPlaceholder(title = 'Select a file to preview', desc = 'Choose a file from the explorer on the left to inspect its contents.') {
+  browserPreviewData = null;
+  browserFile = null;
+  if ($('#browser-attach')) $('#browser-attach').disabled = true;
+  if ($('#browser-preview-head')) $('#browser-preview-head').hidden = true;
+  if ($('#browser-diff-meta')) $('#browser-diff-meta').hidden = true;
+  const preview = $('#browser-preview');
+  if (!preview) return;
+  const box = element('div', 'browser-preview-empty');
+  box.append(browserIconSpan('preview', 'browser-empty-icon'), element('strong', '', title), element('span', '', desc));
+  preview.replaceChildren(box);
+}
+function closeBrowser() {
+  const dialog = $('#browser-dialog');
+  if (!dialog?.open) return;
+  dialog.close();
+  syncBrowserButtons();
+}
 function probeWorkspace() {
   const root = current()?.workspace || state.settings.workspace;
   if (root === probedWorkspace) return;
   probedWorkspace = root;
   $('#browse-changes').disabled = true;
-  if ($('#browser-dialog').open) $('#browser-dialog').close();
+  syncBrowserTabDisabled();
+  closeBrowser();
   api.browseWorkspace(selectedId, 'repository').then(result => {
     if (probedWorkspace === root) {
       $('#browse-changes').disabled = !result.available;
       $('#browse-changes').title = result.available ? 'View Git changes' : 'Git unavailable or workspace is not a Git repository';
+      syncBrowserTabDisabled();
     }
   }).catch(() => {});
 }
 async function showWorkspace(mode) {
+  if (mode === 'session' && $('#browse-session')?.disabled) return;
+  if (mode === 'changes' && $('#browse-changes')?.disabled) return;
+  const nextWorkspace = current()?.workspace || state.settings.workspace;
+  const switching = !$('#browser-dialog')?.open || browserMode !== mode || browserWorkspace !== nextWorkspace || browserSession !== selectedId;
   browserSession = selectedId;
-  browserWorkspace = current()?.workspace || state.settings.workspace;
+  browserWorkspace = nextWorkspace;
   browserMode = mode;
-  $('#browser-view').value = localStorage.getItem('browserView') === 'files' ? 'files' : 'tree';
+  browserView = localStorage.getItem('browserView') === 'files' ? 'files' : 'tree';
+  if (switching) {
+    browserSelectedKey = null;
+    browserFilterText = '';
+    if ($('#browser-filter')) $('#browser-filter').value = '';
+    if ($('#browser-filter-clear')) $('#browser-filter-clear').hidden = true;
+  }
+  syncBrowserViewButtons();
   $('#browser-heading').textContent = mode === 'session' ? 'Session changes' : mode === 'changes' ? 'Git changes' : 'Workspace files';
+  if ($('#browser-mode-icon')) $('#browser-mode-icon').innerHTML = BROWSER_SVGS[mode] || BROWSER_SVGS.list;
   $('#browser-root').textContent = browserWorkspace;
-  if (!$('#browser-dialog').open) $('#browser-dialog').showModal();
+  $('#browser-root').title = browserWorkspace;
+  if ($('#browser-root-pill')) $('#browser-root-pill').title = browserWorkspace;
+  const dialog = $('#browser-dialog');
+  browserOpening = true;
+  try {
+    if (!dialog.open) dialog.show();
+    syncBrowserButtons();
+    dialog.focus?.({ preventScroll: true });
+  } finally {
+    browserOpening = false;
+  }
   await refreshBrowser();
 }
 // Browser access gets a linked workspace file back instead of opening it on the computer, and shows it here.
@@ -2733,144 +2980,794 @@ async function showLinkedFile(linked) {
   await showWorkspace('list');
   await previewWorkspace(linked, browserVersion);
 }
-async function previewWorkspace(entry, version) {
-  const ticket = ++browserPreviewVersion;
-  browserFile = null; $('#browser-attach').disabled = true;
-  $('#browser-preview').textContent = 'Loading…';
-  $('#browser-diff-meta').hidden = true;
-  try {
-    const result = browserMode === 'session' ? { path: entry.path, text: entry.diff || 'No recorded diff available for this file.' } : await api.browseWorkspace(browserSession, browserMode === 'changes' ? 'diff' : 'read', entry.path, entry.kind);
-    if (version !== browserVersion || ticket !== browserPreviewVersion) return;
-    $('#browser-status').textContent = result.path + (result.note ? ` · ${result.note}` : '');
-    const preview = $('#browser-preview'); preview.replaceChildren();
-    const picture = browserMode === 'list' && LINKED_IMAGE.test(entry.path);
-    if ((browserMode === 'changes' && entry.kind !== 'untracked') || browserMode === 'session') {
-      const metadata = []; let inHunk = false;
-      const lines = result.text.split('\n');
-      for (const line of lines.slice(0, 4000)) {
-        if (line.startsWith('diff --git ')) inHunk = false;
-        if (line.startsWith('@@')) inHunk = true;
-        if (!inHunk && /^(diff --git |index |--- |\+\+\+ )/.test(line)) { metadata.push(line); continue; }
-        const kind = line.startsWith('@@') ? 'diff-hunk' : inHunk && line.startsWith('+') ? 'diff-add' : inHunk && line.startsWith('-') ? 'diff-remove' : 'diff-context';
-        preview.append(element('span', `diff-line ${kind}`, line + '\n'));
+function setActiveBrowserRow(entry) {
+  browserSelectedKey = browserEntryKey(entry);
+  const list = $('#browser-list');
+  if (!list) return;
+  for (const btn of list.querySelectorAll('.browser-file')) {
+    const active = btn.dataset.key === browserSelectedKey;
+    btn.classList.toggle('active', active);
+    if (active) {
+      btn.setAttribute('aria-current', 'true');
+      btn.scrollIntoView?.({ block: 'nearest' });
+    } else btn.removeAttribute('aria-current');
+  }
+}
+function normalizeBrowserRelPath(raw) {
+  const parts = String(raw || '').replace(/\\/g, '/').split('/');
+  const out = [];
+  for (const seg of parts) {
+    if (!seg || seg === '.') continue;
+    if (seg === '..') {
+      if (!out.length) return '';
+      out.pop();
+    } else {
+      out.push(seg);
+    }
+  }
+  if (!out.length || out.some(seg => seg.toLowerCase() === '.git')) return '';
+  return out.join('/');
+}
+function resolveBrowserLinkCandidates(rawTarget, currentFilePath = '', preferRootRelative = false) {
+  const raw = String(rawTarget || '').trim();
+  if (!raw || /^file:/i.test(raw) || /^[a-z]:[\\/]/i.test(raw)) return { candidates: [], fragment: '' };
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(raw) || /^(?:mailto|tel|data|javascript|blob|about):/i.test(raw)) {
+    return { candidates: [], fragment: '' };
+  }
+  const hashIdx = raw.indexOf('#');
+  let targetPart = hashIdx >= 0 ? raw.slice(0, hashIdx) : raw;
+  let fragment = hashIdx >= 0 ? raw.slice(hashIdx + 1) : '';
+  try { targetPart = decodeURIComponent(targetPart); } catch {}
+  try { fragment = decodeURIComponent(fragment); } catch {}
+  targetPart = targetPart.replace(/:\d+(?:[:-]\d+)?$/, '').replace(/\\/g, '/').trim();
+  if (!targetPart) return { candidates: [], fragment };
+  if (/^[a-z][a-z0-9+-]+:/i.test(targetPart) || /^[a-z]:\//i.test(targetPart)) {
+    return { candidates: [], fragment: '' };
+  }
+  const dir = wfSplitPath(currentFilePath || '').dir;
+  const rootLeading = targetPart.startsWith('/');
+  const cleanTarget = targetPart.replace(/^\/+/, '');
+  const relResolved = rootLeading ? '' : normalizeBrowserRelPath(dir ? `${dir}/${targetPart}` : targetPart);
+  const rootResolved = normalizeBrowserRelPath(cleanTarget);
+  const ordered = (preferRootRelative || rootLeading) ? [rootResolved, relResolved] : [relResolved, rootResolved];
+  const candidates = [];
+  for (const cand of ordered) {
+    if (cand && !candidates.includes(cand)) candidates.push(cand);
+  }
+  return { candidates, fragment };
+}
+function slugifyBrowserHeading(text) {
+  return String(text || '').toLowerCase().replace(/[^\w\s-]/g, '').trim().replace(/\s+/g, '-');
+}
+function findBrowserMarkdownHeading(container, fragment) {
+  if (!container || !fragment) return null;
+  let raw = String(fragment).replace(/^#/, '');
+  try { raw = decodeURIComponent(raw); } catch {}
+  const lower = raw.toLowerCase();
+  const slug = slugifyBrowserHeading(raw);
+  const headings = [...container.querySelectorAll('h1, h2, h3, h4, h5, h6')];
+  return headings.find(h => h.id === raw || (h.id && h.id.toLowerCase() === lower))
+    || headings.find(h => h.dataset.slug === lower || h.dataset.slug === slug)
+    || headings.find(h => slugifyBrowserHeading(h.textContent) === slug)
+    || null;
+}
+function hydrateBrowserMarkdown(body, currentFilePath = '') {
+  if (typeof katex !== 'undefined') {
+    for (const equation of body.querySelectorAll('[data-equation]')) {
+      try { katex.render(decodeURIComponent(equation.dataset.equation), equation, { displayMode: equation.dataset.display === 'true', throwOnError: false, trust: false, maxExpand: 100, maxSize: 20 }); }
+      catch { equation.textContent = 'Equation could not be displayed.'; }
+    }
+  }
+  for (const code of body.querySelectorAll(':not(pre) > code')) {
+    if (code.closest('a') || !BARE_PATH.test(code.textContent)) continue;
+    const link = element('a');
+    link.href = '#';
+    link.dataset.path = encodeURIComponent(code.textContent);
+    link.dataset.rootRelative = '1';
+    code.replaceWith(link);
+    link.append(code);
+  }
+  for (const link of body.querySelectorAll('a[data-path]')) {
+    link.title = linkTarget(link.dataset.path);
+    if (!link.title) link.removeAttribute('data-path');
+  }
+  for (const holder of body.querySelectorAll('[data-image]')) {
+    const target = linkTarget(holder.dataset.image), alt = linkTarget(holder.dataset.alt);
+    if (!target) { holder.remove(); continue; }
+    const link = element('a', 'linked-image'), image = element('img');
+    link.href = '#'; link.dataset.path = holder.dataset.image; link.title = target; image.alt = alt || target;
+    link.append(image); holder.replaceWith(link);
+    const { candidates } = resolveBrowserLinkCandidates(target, currentFilePath);
+    const tryPaths = candidates.length ? candidates : (/^file:/i.test(target) || /^[a-z]:[\\/]/i.test(target) ? [target] : []);
+    (async () => {
+      for (const cand of tryPaths) {
+        try {
+          const url = await api.linkImage(cand);
+          if (image.isConnected) image.src = url;
+          return;
+        } catch { /* Try next candidate path. */ }
       }
-      if (lines.length > 4000) preview.append(element('span', 'diff-line', '[First 4,000 diff lines shown]\n'));
-      $('#browser-diff-meta').hidden = !metadata.length;
-      $('#browser-diff-meta').open = false;
-      $('#browser-diff-meta pre').textContent = metadata.join('\n');
-    } else if (picture) {
-      const image = element('img'); image.alt = entry.path; preview.append(image);
-      api.linkImage(entry.path).then(url => { image.src = url; }, error => { if (image.isConnected) preview.textContent = error.message; });
-    } else preview.textContent = result.text;
-    if (result.truncated && !picture) preview.append(document.createTextNode('\n[Preview truncated]'));
+      if (link.isConnected) link.replaceChildren(alt || target);
+    })();
+  }
+  const seenSlugs = new Map();
+  for (const heading of body.querySelectorAll('h1, h2, h3, h4, h5, h6')) {
+    const base = slugifyBrowserHeading(heading.textContent);
+    if (!base) continue;
+    const count = seenSlugs.get(base) || 0;
+    seenSlugs.set(base, count + 1);
+    heading.dataset.slug = count ? `${base}-${count}` : base;
+  }
+}
+async function handleBrowserMarkdownLink(link, mdContainer) {
+  const rawHref = (link.getAttribute('href') || '').trim();
+  const dataPath = linkTarget(link.dataset.path);
+  if (!dataPath && rawHref.startsWith('#')) {
+    if (rawHref.length > 1) {
+      const heading = findBrowserMarkdownHeading(mdContainer, rawHref.slice(1));
+      if (heading) heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+    return;
+  }
+  if (!dataPath && /^https?:\/\//i.test(link.href)) {
+    api.openLink(link.href).catch(notify);
+    return;
+  }
+  const rawTarget = dataPath || (rawHref && rawHref !== '#' ? rawHref : '');
+  if (!rawTarget) return;
+  if (/^file:/i.test(rawTarget)) {
+    api.openFile(rawTarget).catch(notify);
+    return;
+  }
+  const currentPath = browserPreviewData?.entry?.path || '';
+  const { candidates, fragment } = resolveBrowserLinkCandidates(rawTarget, currentPath, link.dataset.rootRelative === '1');
+  if (!candidates.length) {
+    if (fragment) {
+      const heading = findBrowserMarkdownHeading(mdContainer, fragment);
+      if (heading) heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return;
+    }
+    notify('Link points outside this workspace.');
+    return;
+  }
+  const startVersion = browserVersion;
+  const startPreviewVersion = browserPreviewVersion;
+  for (const cand of candidates) {
+    try {
+      const result = await api.browseWorkspace(browserSession, 'read', cand);
+      if (startVersion !== browserVersion || startPreviewVersion !== browserPreviewVersion) return;
+      const nextEntry = { path: cand, name: wfSplitPath(cand).name, directory: false };
+      await previewWorkspace(nextEntry, startVersion, { forceRead: true, prefetchedResult: result, fragment });
+      return;
+    } catch { /* Try next candidate path. */ }
+  }
+  if (startVersion !== browserVersion || startPreviewVersion !== browserPreviewVersion) return;
+  notify(`File not found in workspace: ${candidates[0]}`);
+}
+
+function appendHighlightedTokens(parent, tokens) {
+  for (const tok of tokens) {
+    if (!tok.text) continue;
+    if (!tok.type || tok.type === 'plain') parent.append(tok.text);
+    else parent.append(element('span', `tok-${tok.type}`, tok.text));
+  }
+}
+function renderBrowserPreviewBody() {
+  const data = browserPreviewData;
+  const preview = $('#browser-preview');
+  if (!data || !preview) return;
+  preview.replaceChildren();
+  const { entry, result, type, isDiff, isMarkdown, isImage, isBinary, parsed, mdPreview } = data;
+  const mdToggle = $('#browser-md-toggle');
+  if (mdToggle) {
+    mdToggle.hidden = !isMarkdown;
+    if (isMarkdown) {
+      mdToggle.textContent = mdPreview ? 'Source' : 'Preview';
+      mdToggle.classList.toggle('active', mdPreview);
+      mdToggle.title = mdPreview ? 'Show Markdown source' : 'Show rendered Markdown';
+    }
+  }
+  const copyBtn = $('#browser-copy');
+  if (copyBtn) copyBtn.hidden = isImage || isBinary;
+
+  if (isDiff) {
+    if (!parsed.isDiff) {
+      preview.append(element('div', 'browser-notice-banner', result.text || 'No textual diff available.'));
+      return;
+    }
+    const diffEl = element('div', 'browser-diff');
+    const canColorDiff = type.language && type.language !== 'plain' && parsed.lines.length <= 1500 && !!workspaceFormat();
+    for (const line of parsed.lines) {
+      const row = element('div', `diff-row diff-${line.type}`);
+      if (line.type === 'hunk') {
+        const lnOld = element('span', 'diff-ln', '···');
+        const lnNew = element('span', 'diff-ln', '···');
+        const sign = element('span', 'diff-sign', '');
+        const code = element('span', 'diff-code');
+        code.append(element('span', 'diff-hunk-range', line.range || line.content));
+        if (line.heading) code.append(element('span', 'diff-hunk-heading', line.heading));
+        row.append(lnOld, lnNew, sign, code);
+      } else {
+        const lnOld = element('span', 'diff-ln diff-ln-old', line.oldLine == null ? '' : String(line.oldLine));
+        const lnNew = element('span', 'diff-ln diff-ln-new', line.newLine == null ? '' : String(line.newLine));
+        const sign = element('span', 'diff-sign', line.sign || '');
+        const code = element('span', 'diff-code');
+        if (line.inline && line.inline.length) {
+          const inlineClass = line.type === 'add' ? 'diff-inline-add' : 'diff-inline-remove';
+          for (const seg of line.inline) {
+            if (!seg.text) continue;
+            if (seg.changed) code.append(element('span', inlineClass, seg.text));
+            else code.append(seg.text);
+          }
+        } else if (canColorDiff && (line.type === 'context' || line.type === 'add' || line.type === 'remove')) {
+          const tokenized = wfTokenizeCode(line.content, type.language, 1);
+          appendHighlightedTokens(code, tokenized.lines[0] || [{ type: 'plain', text: line.content }]);
+        } else {
+          code.append(line.content);
+        }
+        row.append(lnOld, lnNew, sign, code);
+      }
+      diffEl.append(row);
+    }
+    preview.append(diffEl);
+    if (parsed.truncated) preview.append(element('div', 'browser-notice-banner warning', `Showing first ${parsed.lines.length.toLocaleString()} of ${parsed.totalLines.toLocaleString()} diff lines.`));
+    else if (result.truncated) preview.append(element('div', 'browser-notice-banner warning', 'Diff preview truncated to the first 128 KB.'));
+    return;
+  }
+
+  if (isImage) {
+    const stage = element('div', 'browser-image-stage');
+    const mat = element('div', 'browser-image-mat');
+    const image = element('img');
+    image.alt = entry.path;
+    mat.append(image);
+    stage.append(mat);
+    preview.append(stage);
+    api.linkImage(entry.path).then(url => {
+      if (image.isConnected) image.src = url;
+    }, error => {
+      if (image.isConnected) preview.replaceChildren(element('div', 'browser-notice-banner error', error.message));
+    });
+    return;
+  }
+
+  if (isBinary) {
+    preview.append(element('div', 'browser-notice-banner', result.text));
+    return;
+  }
+
+  if (isMarkdown && mdPreview && typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined') {
+    const md = element('div', 'browser-markdown');
+    md.innerHTML = renderMarkdownHTML(result.text);
+    hydrateBrowserMarkdown(md, entry.path);
+    preview.append(md);
+    if (result.truncated) preview.append(element('div', 'browser-notice-banner warning', 'Preview truncated to the first 128 KB.'));
+    return;
+  }
+
+  const tokenized = wfTokenizeCode(result.text, type.language, 3000);
+  const codeEl = element('div', 'browser-code');
+  for (let i = 0; i < tokenized.lines.length; i++) {
+    const row = element('div', 'browser-code-line');
+    const ln = element('span', 'browser-ln', String(i + 1));
+    const textCell = element('span', 'browser-code-text');
+    appendHighlightedTokens(textCell, tokenized.lines[i]);
+    row.append(ln, textCell);
+    codeEl.append(row);
+  }
+  preview.append(codeEl);
+  if (tokenized.totalLines > tokenized.lines.length) {
+    preview.append(element('div', 'browser-notice-banner warning', `Showing first ${tokenized.lines.length.toLocaleString()} of ${tokenized.totalLines.toLocaleString()} lines.`));
+  } else if (result.truncated) {
+    preview.append(element('div', 'browser-notice-banner warning', 'Preview truncated to the first 128 KB.'));
+  }
+}
+async function previewWorkspace(entry, version, options = {}) {
+  const ticket = ++browserPreviewVersion;
+  const forceRead = !!options.forceRead;
+  browserFile = null;
+  browserPreviewData = null;
+  $('#browser-attach').disabled = true;
+  setActiveBrowserRow(entry);
+  if ($('#browser-diff-meta')) $('#browser-diff-meta').hidden = true;
+  const preview = $('#browser-preview');
+  if (preview) preview.replaceChildren(element('div', 'browser-notice-banner', 'Loading…'));
+  try {
+    let result = options.prefetchedResult || null;
+    if (!result) {
+      if (!forceRead && browserMode === 'session') {
+        result = (entry.source === 'snapshots' || entry.diff === undefined)
+          ? await api.browseWorkspace(browserSession, 'sessionDiff', entry.path)
+          : { path: entry.path, text: entry.diff || 'No recorded diff available for this file.' };
+      } else {
+        result = await api.browseWorkspace(browserSession, !forceRead && browserMode === 'changes' ? 'diff' : 'read', entry.path, entry.kind);
+      }
+    }
+    if (version !== browserVersion || ticket !== browserPreviewVersion) return;
+
+    const statusLine = result.path + (result.note ? ` · ${result.note}` : '');
+    $('#browser-status').textContent = statusLine;
+
+    const type = wfDetectFileType(entry.path);
+    const { dir, name } = wfSplitPath(entry.path);
+    const isDiff = !forceRead && ((browserMode === 'changes' && entry.kind !== 'untracked') || browserMode === 'session');
+    const isImage = !isDiff && LINKED_IMAGE.test(entry.path);
+    const isBinary = !isDiff && !isImage && result.text === BROWSER_BINARY_MARKER;
+    const isMarkdown = !isDiff && !isImage && !isBinary && BROWSER_MARKDOWN_RE.test(entry.path) && typeof marked !== 'undefined' && typeof DOMPurify !== 'undefined';
+    const parsed = isDiff ? wfParseUnifiedDiff(result.text, 4000) : null;
+
+    const head = $('#browser-preview-head');
+    if (head) {
+      head.hidden = false;
+      const iconEl = $('#browser-preview-icon');
+      if (iconEl) {
+        iconEl.className = `browser-file-icon cat-${type.category || 'file'}`;
+        iconEl.innerHTML = BROWSER_SVGS[type.category] || BROWSER_SVGS.file;
+      }
+      if ($('#browser-preview-name')) $('#browser-preview-name').textContent = name || entry.path;
+      const dirEl = $('#browser-preview-dir');
+      if (dirEl) {
+        dirEl.textContent = dir;
+        dirEl.title = entry.path;
+        dirEl.hidden = !dir;
+      }
+      const badges = $('#browser-preview-badges');
+      if (badges) {
+        badges.replaceChildren();
+        if (!forceRead && ((browserMode === 'changes' && (entry.status || entry.kind)) || (browserMode === 'session' && entry.status))) {
+          const st = wfDescribeStatus(entry.status, browserMode === 'session' ? 'session' : entry.kind);
+          badges.append(element('span', `browser-status-badge tone-${st.tone}`, st.label));
+        }
+        if (isDiff && parsed?.isDiff) {
+          if (parsed.added) badges.append(element('span', 'browser-stat-pill stat-add', `+${parsed.added}`));
+          if (parsed.removed) badges.append(element('span', 'browser-stat-pill stat-del', `-${parsed.removed}`));
+        }
+        if (type.label) badges.append(element('span', 'browser-meta-pill', type.label));
+        if (!isDiff && typeof result.size === 'number') badges.append(element('span', 'browser-meta-pill', wfFormatBytes(result.size)));
+        if (!isDiff && !isImage && !isBinary) {
+          const lineCount = result.text ? result.text.split('\n').length : 0;
+          badges.append(element('span', 'browser-meta-pill', `${lineCount.toLocaleString()} ${lineCount === 1 ? 'line' : 'lines'}`));
+        }
+      }
+    }
+
+    const diffMeta = $('#browser-diff-meta');
+    if (diffMeta) {
+      const hasMeta = !!(isDiff && parsed?.metadata?.length);
+      diffMeta.hidden = !hasMeta;
+      diffMeta.open = false;
+      const pre = $('#browser-diff-meta-pre') || diffMeta.querySelector('pre');
+      if (pre) pre.textContent = hasMeta ? parsed.metadata.join('\n') : '';
+    }
+
+    browserPreviewData = {
+      entry,
+      result,
+      type,
+      isDiff,
+      isMarkdown,
+      isImage,
+      isBinary,
+      parsed,
+      mdPreview: isMarkdown,
+      copyText: result.text || '',
+    };
+    renderBrowserPreviewBody();
+    if (options.fragment && isMarkdown && browserPreviewData.mdPreview) {
+      const heading = findBrowserMarkdownHeading(preview?.querySelector('.browser-markdown'), options.fragment);
+      if (heading) heading.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
     browserFile = result.absolutePath;
-    $('#browser-attach').disabled = !browserFile || entry.status === 'D';
-  } catch (error) { if (version === browserVersion && ticket === browserPreviewVersion) $('#browser-preview').textContent = error.message; }
+    const attach = $('#browser-attach');
+    attach.disabled = !browserFile || (!forceRead && entry.status === 'D');
+    attach.title = !attach.disabled ? 'Add file path to your message'
+      : (!forceRead && entry.status === 'D') ? 'Deleted files cannot be added to a message'
+      : 'Available for existing workspace files';
+  } catch (error) {
+    if (version === browserVersion && ticket === browserPreviewVersion) {
+      if ($('#browser-preview-head')) $('#browser-preview-head').hidden = true;
+      if ($('#browser-diff-meta')) $('#browser-diff-meta').hidden = true;
+      if ($('#browser-preview')) $('#browser-preview').replaceChildren(element('div', 'browser-notice-banner error', error.message));
+    }
+  }
+}
+function makeBrowserFolderSummary(name, count = null) {
+  const summary = element('summary');
+  summary.append(
+    browserIconSpan('chevron', 'browser-chevron'),
+    browserIconSpan('folder', 'browser-folder-icon'),
+    element('span', 'browser-folder-name', name)
+  );
+  if (typeof count === 'number') summary.append(element('span', 'browser-count-pill', String(count)));
+  return summary;
+}
+function makeBrowserFileRow(entry, isFlat) {
+  const { dir, name } = wfSplitPath(entry.path);
+  const type = wfDetectFileType(entry.path);
+  const button = element('button', 'browser-file');
+  button.type = 'button';
+  button.dataset.key = browserEntryKey(entry);
+  button.dataset.path = entry.path;
+  button.title = entry.oldPath ? `${entry.oldPath} → ${entry.path}` : entry.path;
+  if (entry.status === 'D') button.classList.add('status-deleted');
+  if (button.dataset.key === browserSelectedKey) {
+    button.classList.add('active');
+    button.setAttribute('aria-current', 'true');
+  }
+  button.append(browserIconSpan(type.category || 'file', `browser-file-icon cat-${type.category || 'file'}`));
+  const text = element('span', 'browser-file-text');
+  text.append(element('span', 'browser-file-name', name || entry.name || entry.path));
+  if (isFlat && dir) text.append(element('span', 'browser-file-dir', dir));
+  button.append(text);
+  if (browserMode === 'changes' && (entry.status || entry.kind)) {
+    const st = wfDescribeStatus(entry.status, entry.kind);
+    const badge = element('span', `browser-status-badge tone-${st.tone}`, st.code);
+    badge.title = st.label;
+    button.append(badge);
+  } else if (browserMode === 'session') {
+    if (entry.source === 'snapshots') {
+      const added = typeof entry.added === 'number' && entry.added > 0 ? entry.added : 0;
+      const removed = typeof entry.removed === 'number' && entry.removed > 0 ? entry.removed : 0;
+      if (added || removed) {
+        const box = element('span', 'browser-diff-stats');
+        if (added) box.append(element('span', 'stat-add', `+${added}`));
+        if (removed) box.append(element('span', 'stat-del', `-${removed}`));
+        button.append(box);
+      }
+      if (entry.status) {
+        const st = wfDescribeStatus(entry.status, 'session');
+        const badge = element('span', `browser-status-badge tone-${st.tone}`, st.code);
+        badge.title = st.label;
+        button.append(badge);
+      }
+    } else {
+      const stats = wfSummarizeSessionDiff(entry.diff || '');
+      if (stats.added || stats.removed) {
+        const box = element('span', 'browser-diff-stats');
+        if (stats.added) box.append(element('span', 'stat-add', `+${stats.added}`));
+        if (stats.removed) box.append(element('span', 'stat-del', `-${stats.removed}`));
+        button.append(box);
+      }
+    }
+  }
+  button.onclick = () => previewWorkspace(entry, browserVersion);
+  return button;
 }
 async function fillBrowser(parent, relative, version) {
   const result = await api.browseWorkspace(browserSession, 'list', relative);
   if (version !== browserVersion) return;
   for (const entry of result.entries) {
     if (entry.directory) {
-      const folder = element('details'), title = element('summary', '', entry.name + '/'), children = element('div', 'browser-children');
-      folder.append(title, children); parent.append(folder);
+      const folder = element('details');
+      folder.dataset.path = entry.path;
+      const title = makeBrowserFolderSummary(entry.name);
+      const children = element('div', 'browser-children');
+      folder.append(title, children);
+      parent.append(folder);
       let loaded = false;
       folder.ontoggle = async () => {
         if (!folder.open || loaded) return;
-        loaded = true; children.textContent = 'Loading…';
-        try { children.replaceChildren(); await fillBrowser(children, entry.path, version); }
-        catch (error) { children.textContent = error.message; loaded = false; }
+        loaded = true;
+        children.replaceChildren(element('div', 'browser-list-empty', 'Loading…'));
+        try {
+          children.replaceChildren();
+          await fillBrowser(children, entry.path, version);
+          if (browserFilterText) filterLazyBrowserTree();
+        } catch (error) {
+          children.replaceChildren(element('div', 'browser-list-empty', error.message));
+          loaded = false;
+        }
       };
     } else {
-      const button = element('button', 'browser-file', entry.name); button.type = 'button';
-      button.onclick = () => previewWorkspace(entry, browserVersion);
-      parent.append(button);
+      parent.append(makeBrowserFileRow(entry, false));
     }
   }
-  if (!result.entries.length) parent.append(element('p', 'muted', 'Empty folder.'));
-  if (result.truncated) parent.append(element('p', 'muted', 'First 1,000 entries shown.'));
+  if (!result.entries.length) parent.append(element('div', 'browser-list-empty', 'Empty folder.'));
+  if (result.truncated) parent.append(element('div', 'browser-list-empty', 'First 1,000 entries shown.'));
+  if (browserFilterText) filterLazyBrowserTree();
 }
-function renderChangeTree(parent, entries, depth = 0) {
+function renderChangeTree(parent, entries, depth = 0, outOrder = null) {
+  const isFlat = browserView === 'files';
   const folders = new Map(), files = [];
   for (const entry of entries) {
     const parts = entry.path.split('/');
-    if ($('#browser-view').value === 'files' || parts.length === depth + 1) files.push(entry);
+    if (isFlat || parts.length === depth + 1) files.push(entry);
     else {
       if (!folders.has(parts[depth])) folders.set(parts[depth], []);
       folders.get(parts[depth]).push(entry);
     }
   }
   for (const [name, children] of [...folders].sort(([a], [b]) => a.localeCompare(b))) {
-    const folder = element('details'), title = element('summary', '', `${name}/ (${children.length})`);
+    const folder = element('details');
+    folder.open = true;
+    const title = makeBrowserFolderSummary(name, children.length);
     const list = element('div', 'browser-children');
-    folder.open = true; folder.append(title, list); parent.append(folder);
-    renderChangeTree(list, children, depth + 1);
+    folder.append(title, list);
+    parent.append(folder);
+    renderChangeTree(list, children, depth + 1, outOrder);
   }
   for (const entry of files.sort((a, b) => a.path.localeCompare(b.path))) {
-    const button = element('button', 'browser-file', `${entry.status || ''}  ${$('#browser-view').value === 'files' ? entry.path : entry.path.split('/').at(-1)}`);
-    button.type = 'button'; button.title = entry.path;
-    button.onclick = () => previewWorkspace(entry, browserVersion);
-    parent.append(button);
+    if (outOrder) outOrder.push(entry);
+    parent.append(makeBrowserFileRow(entry, isFlat));
   }
+}
+function filterLazyBrowserTree() {
+  const list = $('#browser-list');
+  if (!list) return;
+  const needle = browserFilterText.trim().toLowerCase();
+  const walk = container => {
+    let anyVisible = false;
+    for (const child of container.children) {
+      if (child.classList.contains('browser-file')) {
+        const match = !needle || (child.dataset.path || '').toLowerCase().includes(needle);
+        child.hidden = !match;
+        if (match) anyVisible = true;
+      } else if (child.tagName === 'DETAILS') {
+        const folderPath = (child.dataset.path || '').toLowerCase();
+        const childrenBox = child.querySelector('.browser-children');
+        const selfMatch = !needle || folderPath.includes(needle);
+        const childVisible = childrenBox && childrenBox.children.length ? walk(childrenBox) : false;
+        const show = !needle || selfMatch || childVisible;
+        child.hidden = !show;
+        if (show) anyVisible = true;
+      }
+    }
+    return anyVisible;
+  };
+  walk(list);
+}
+function renderCachedBrowserList() {
+  const list = $('#browser-list');
+  if (!list || !browserEntriesCache) return [];
+  list.replaceChildren();
+  const needle = browserFilterText.trim().toLowerCase();
+  const matches = entry => !needle || entry.path.toLowerCase().includes(needle) || (entry.oldPath || '').toLowerCase().includes(needle);
+  const renderedOrder = [];
+  if (browserEntriesCache.type === 'changes') {
+    const labels = { staged: 'Staged', unstaged: 'Unstaged', untracked: 'Untracked' };
+    for (const kind of ['staged', 'unstaged', 'untracked']) {
+      const entries = browserEntriesCache.entries.filter(e => e.kind === kind && matches(e));
+      if (!entries.length) continue;
+      const heading = element('h3', 'browser-group-heading');
+      heading.append(element('span', `browser-group-dot dot-${kind}`), element('span', '', labels[kind]), element('span', 'browser-count-pill', String(entries.length)));
+      list.append(heading);
+      renderChangeTree(list, entries, 0, renderedOrder);
+    }
+  } else {
+    const entries = browserEntriesCache.entries.filter(matches);
+    renderChangeTree(list, entries, 0, renderedOrder);
+  }
+  if (!renderedOrder.length && needle) {
+    list.append(element('div', 'browser-list-empty', `No files match “${browserFilterText.trim()}”.`));
+  }
+  return renderedOrder;
+}
+function applyBrowserFilter() {
+  browserFilterText = $('#browser-filter')?.value || '';
+  if ($('#browser-filter-clear')) $('#browser-filter-clear').hidden = !browserFilterText;
+  if (browserMode === 'list' && browserView === 'tree') filterLazyBrowserTree();
+  else renderCachedBrowserList();
 }
 async function refreshBrowser() {
   const version = ++browserVersion;
-  browserFile = null; $('#browser-attach').disabled = true;
-  $('#browser-list').replaceChildren(); $('#browser-preview').textContent = '';
-  $('#browser-diff-meta').hidden = true;
+  browserFile = null;
+  browserEntriesCache = null;
+  $('#browser-attach').disabled = true;
+  const refreshBtn = $('#browser-refresh');
+  if (refreshBtn) refreshBtn.classList.add('loading');
+  setBrowserEmptyState(false);
+  $('#browser-list').replaceChildren();
+  setBrowserPreviewPlaceholder('Loading…', 'Fetching workspace entries.');
   $('#browser-status').textContent = 'Loading…';
   try {
-    if (browserMode === 'list' && $('#browser-view').value === 'files') {
+    if (browserMode === 'list' && browserView === 'files') {
       const result = await api.browseWorkspace(browserSession, 'files');
       if (version !== browserVersion) return;
-      renderChangeTree($('#browser-list'), result.entries);
-      $('#browser-status').textContent = result.truncated ? 'Partial file list: limited to 1,000 files and 200 folders. Use Tree to browse further.' : `${result.entries.length} files. Select a file to preview it.`;
-    } else if (browserMode === 'list') await fillBrowser($('#browser-list'), '', version);
-    else if (browserMode === 'session') {
+      browserEntriesCache = { type: 'files', entries: result.entries };
+      renderCachedBrowserList();
+      setBrowserPreviewPlaceholder('Select a file to preview', 'Choose any file from the list to inspect syntax-highlighted code, Markdown, or images.');
+      $('#browser-status').textContent = result.truncated ? 'Partial file list: limited to 1,000 files and 200 folders. Use Tree to browse further.' : `${result.entries.length} ${result.entries.length === 1 ? 'file' : 'files'} · Select a file to preview.`;
+    } else if (browserMode === 'list') {
+      await fillBrowser($('#browser-list'), '', version);
+      if (version !== browserVersion) return;
+      setBrowserPreviewPlaceholder('Select a file to preview', 'Expand folders on demand and choose a file to inspect it.');
+      $('#browser-status').textContent = 'Expand folders on demand · Select a file to preview.';
+    } else if (browserMode === 'session') {
+      const snap = await api.browseWorkspace(browserSession, 'session').catch(() => ({ available: false, entries: [] }));
+      if (version !== browserVersion) return;
       const session = state.sessions.find(s => s.id === browserSession);
       const files = new Map();
       for (const item of session?.items || []) {
         if (item.type !== 'fileChange' || item.status !== 'completed') continue;
         for (const change of item.changes || []) {
           const path = change.path.replace(/\\/g, '/');
-          const entry = files.get(path) || { path, status: '', diff: '' };
+          const entry = files.get(path) || { path, status: '', kind: 'session', diff: '', source: 'items' };
           if (change.diff) entry.diff += (entry.diff ? '\n' : '') + change.diff;
           files.set(path, entry);
         }
       }
-      renderChangeTree($('#browser-list'), [...files.values()]);
-      $('#browser-status').textContent = files.size ? `${files.size} files · Recorded edits in session order, not a net Git diff. Shell or external edits may not be recorded.` : 'No completed file edits recorded for this session.';
+      const itemEntries = [...files.values()];
+      const snapEntries = Array.isArray(snap?.entries) ? snap.entries : [];
+      const useSnapshots = !!snap?.available;
+      const entries = useSnapshots
+        ? snapEntries.map(e => ({ ...e, kind: 'session', source: 'snapshots' }))
+        : itemEntries;
+      if (!entries.length) {
+        const desc = snap?.note || 'Completed file edits recorded during this session will appear here.';
+        setBrowserEmptyState(true, 'emptySession', 'No edits in this session yet', desc);
+        $('#browser-status').textContent = snap?.note || 'No completed file edits recorded for this session.';
+      } else {
+        browserEntriesCache = { type: 'session', entries, source: useSnapshots ? 'snapshots' : 'items' };
+        const renderedOrder = renderCachedBrowserList();
+        $('#browser-status').textContent = useSnapshots
+          ? `${entries.length} ${entries.length === 1 ? 'file' : 'files'} · All workspace edits in this session${snap.truncated ? ' (first 1,000 shown)' : ''}.`
+          : `${entries.length} ${entries.length === 1 ? 'file' : 'files'} · Recorded edits in session order, not a net Git diff.`;
+        const preferred = renderedOrder.find(e => browserEntryKey(e) === browserSelectedKey) || renderedOrder[0];
+        if (preferred) await previewWorkspace(preferred, version);
+        else setBrowserPreviewPlaceholder('No matching files', 'Clear the filter to view session edits.');
+      }
     } else {
       const result = await api.browseWorkspace(browserSession, 'changes');
       if (version !== browserVersion) return;
-      for (const kind of ['staged', 'unstaged', 'untracked']) {
-        const entries = result.entries.filter(e => e.kind === kind);
-        if (!entries.length) continue;
-        $('#browser-list').append(element('h3', '', `${kind} (${entries.length})`));
-        renderChangeTree($('#browser-list'), entries);
+      if (!result.available) {
+        setBrowserEmptyState(true, 'nogit', 'Not a Git repository', 'Git is unavailable or this workspace is not inside a Git repository.');
+        $('#browser-status').textContent = 'Git is unavailable or this is not a Git repository.';
+      } else if (!result.entries.length) {
+        setBrowserEmptyState(true, 'clean', 'Working tree is clean', 'There are no staged, unstaged, or untracked changes in this workspace.', 'clean');
+        $('#browser-status').textContent = 'Working tree clean.';
+      } else {
+        browserEntriesCache = { type: 'changes', entries: result.entries };
+        const renderedOrder = renderCachedBrowserList();
+        $('#browser-status').textContent = result.truncated ? 'First 1,000 changes shown.' : `${result.entries.length} ${result.entries.length === 1 ? 'change' : 'changes'} · Select a file to view its diff.`;
+        const preferred = renderedOrder.find(e => browserEntryKey(e) === browserSelectedKey) || renderedOrder[0];
+        if (preferred) await previewWorkspace(preferred, version);
+        else setBrowserPreviewPlaceholder('No matching changes', 'Clear the filter to view Git changes.');
       }
-      $('#browser-status').textContent = !result.available ? 'Git is unavailable or this is not a Git repository.' : !result.entries.length ? 'Working tree clean.' : result.truncated ? 'First 1,000 changes shown.' : 'Select a change to view its diff.';
     }
-    if (browserMode === 'list' && $('#browser-view').value === 'tree' && version === browserVersion) $('#browser-status').textContent = 'Expand folders on demand. Select a file to preview it.';
-  } catch (error) { if (version === browserVersion) $('#browser-status').textContent = error.message; }
+  } catch (error) {
+    if (version === browserVersion) {
+      $('#browser-status').textContent = error.message;
+      setBrowserPreviewPlaceholder('Unable to load workspace', error.message);
+    }
+  } finally {
+    if (version === browserVersion && refreshBtn) refreshBtn.classList.remove('loading');
+    const dialog = $('#browser-dialog');
+    if (version === browserVersion && dialog?.open && (!document.activeElement || document.activeElement === document.body)) {
+      browserOpening = true;
+      try { dialog.focus?.({ preventScroll: true }); } finally { browserOpening = false; }
+    }
+  }
 }
-$('#browse-session').onclick = () => showWorkspace('session');
-$('#browse-files').onclick = () => showWorkspace('list');
-$('#browse-changes').onclick = () => showWorkspace('changes');
+function toggleWorkspaceMode(mode) {
+  if ($('#browser-dialog')?.open && browserMode === mode) closeBrowser();
+  else showWorkspace(mode);
+}
+$('#browse-session').onclick = () => toggleWorkspaceMode('session');
+$('#browse-files').onclick = () => toggleWorkspaceMode('list');
+$('#browse-changes').onclick = () => toggleWorkspaceMode('changes');
+if ($('#browser-tab-session')) $('#browser-tab-session').onclick = () => showWorkspace('session');
+if ($('#browser-tab-files')) $('#browser-tab-files').onclick = () => showWorkspace('list');
+if ($('#browser-tab-changes')) $('#browser-tab-changes').onclick = () => showWorkspace('changes');
 $('#browser-refresh').onclick = refreshBrowser;
-$('#browser-view').onchange = () => { localStorage.setItem('browserView', $('#browser-view').value); refreshBrowser(); };
+for (const [id, view] of [['#browser-view-tree', 'tree'], ['#browser-view-flat', 'files']]) {
+  const btn = $(id);
+  if (btn) btn.onclick = () => {
+    if (browserView === view) return;
+    browserView = view;
+    localStorage.setItem('browserView', view);
+    syncBrowserViewButtons();
+    refreshBrowser();
+  };
+}
+if ($('#browser-filter')) $('#browser-filter').addEventListener('input', applyBrowserFilter);
+if ($('#browser-filter-clear')) $('#browser-filter-clear').onclick = () => {
+  if ($('#browser-filter')) { $('#browser-filter').value = ''; $('#browser-filter').focus(); }
+  applyBrowserFilter();
+};
+if ($('#browser-md-toggle')) $('#browser-md-toggle').onclick = () => {
+  if (!browserPreviewData?.isMarkdown) return;
+  browserPreviewData.mdPreview = !browserPreviewData.mdPreview;
+  renderBrowserPreviewBody();
+};
+if ($('#browser-preview')) $('#browser-preview').addEventListener('click', event => {
+  const link = event.target.closest?.('a');
+  if (!link) return;
+  const md = link.closest('#browser-preview .browser-markdown');
+  if (!md) return;
+  event.preventDefault();
+  event.stopPropagation();
+  handleBrowserMarkdownLink(link, md);
+});
+if ($('#browser-copy')) $('#browser-copy').onclick = async () => {
+  const text = browserPreviewData?.copyText;
+  if (text == null) return;
+  try {
+    await api.copyText(text);
+    const label = $('#browser-copy-label');
+    if (label) {
+      label.textContent = 'Copied';
+      clearTimeout(browserCopyTimer);
+      browserCopyTimer = setTimeout(() => { if (label) label.textContent = 'Copy'; }, 1500);
+    }
+  } catch (error) { notify(error); }
+};
 $('#browser-maximize').onclick = () => {
   const expanded = $('#browser-dialog').classList.toggle('browser-expanded');
-  $('#browser-maximize').title = expanded ? 'Restore panel size' : 'Expand panel';
-  $('#browser-maximize').setAttribute('aria-label', $('#browser-maximize').title);
+  const title = expanded ? 'Restore panel size' : 'Expand panel';
+  $('#browser-maximize').title = title;
+  $('#browser-maximize').setAttribute('aria-label', title);
+  $('#browser-maximize').innerHTML = expanded ? BROWSER_SVGS.restore : BROWSER_SVGS.expand;
 };
-$('#browser-dialog').addEventListener('close', () => { ++browserVersion; });
+$('#browser-dialog').addEventListener('close', () => {
+  ++browserVersion;
+  ++browserPreviewVersion;
+  browserOpening = false;
+  clearTimeout(browserCopyTimer);
+  if ($('#browser-copy-label')) $('#browser-copy-label').textContent = 'Copy';
+  syncBrowserButtons();
+});
 $('#browser-attach').onclick = () => {
   if (!browserFile || browserSession !== selectedId) return;
   $('#prompt').value += `${$('#prompt').value ? '\n\n' : ''}File: ${JSON.stringify(browserFile)}`;
   $('#prompt').dispatchEvent(new Event('input', { bubbles: true }));
-  $('#browser-dialog').close(); $('#prompt').focus();
+  closeBrowser();
+  $('#prompt').focus();
 };
+
+// Close workspace browser immediately on ANY outside pointer, keyboard, focus, form, or popup action.
+document.addEventListener('pointerdown', event => {
+  const dialog = $('#browser-dialog');
+  if (!dialog?.open || browserOpening) return;
+  const target = event.target;
+  const modalBackdrop = target === dialog && dialog.matches?.(':modal') && isOutsideDialogRect(dialog, event);
+  if (!modalBackdrop && isInsideBrowserDialog(target)) return;
+  if (!modalBackdrop && event.button === 0 && target?.closest?.(BROWSER_HEADER_BUTTONS)) return;
+  closeBrowser();
+}, true);
+document.addEventListener('click', event => {
+  const dialog = $('#browser-dialog');
+  if (!dialog?.open || browserOpening) return;
+  const target = event.target;
+  const modalBackdrop = target === dialog && dialog.matches?.(':modal') && isOutsideDialogRect(dialog, event);
+  if (!modalBackdrop && isInsideBrowserDialog(target)) return;
+  if (!modalBackdrop && target?.closest?.(BROWSER_HEADER_BUTTONS)) return;
+  closeBrowser();
+}, true);
+document.addEventListener('focusin', event => {
+  const dialog = $('#browser-dialog');
+  if (!dialog?.open || browserOpening) return;
+  const target = event.target;
+  if (isInsideBrowserDialog(target)) return;
+  if (target?.closest?.(BROWSER_HEADER_BUTTONS)) return;
+  closeBrowser();
+}, true);
+document.addEventListener('keydown', event => {
+  const dialog = $('#browser-dialog');
+  if (!dialog?.open || browserOpening) return;
+  if (BROWSER_MODIFIER_KEYS.has(event.key) || event.key === 'Escape') return;
+  if (isInsideBrowserDialog(event.target) || isInsideBrowserDialog(document.activeElement)) return;
+  if (event.target?.closest?.(BROWSER_HEADER_BUTTONS) && (event.key === 'Enter' || event.key === ' ')) return;
+  closeBrowser();
+}, true);
+for (const outsideEvent of ['input', 'change', 'submit', 'contextmenu']) {
+  document.addEventListener(outsideEvent, event => {
+    const dialog = $('#browser-dialog');
+    if (!dialog?.open || browserOpening) return;
+    if (isInsideBrowserDialog(event.target)) return;
+    closeBrowser();
+  }, true);
+}
+document.addEventListener('beforetoggle', event => {
+  const dialog = $('#browser-dialog');
+  if (!dialog?.open || browserOpening) return;
+  const target = event.target;
+  if (!target || target === dialog || target.id === 'saved-popup') return;
+  if (isInsideBrowserDialog(target)) return;
+  if (event.newState === 'open' && (target.tagName === 'DIALOG' || target.hasAttribute?.('popover'))) {
+    closeBrowser();
+  }
+}, true);
 
 // The bot's running tasks, each with its output and its own Stop: Claude's background commands, Monitors and
 // subagents, and Codex commands that have run a while (quick ones would only flash by).
@@ -3096,6 +3993,7 @@ function render() {
   $('#permissions').disabled = changingPermissions || submitting || !!session?.groupTurn || !!(session && state.busy === session.id) || !!readOnlyNote();
   $('#permissions').classList.toggle('full-access', permission.id === 'danger-full-access');
   $('#browse-session').disabled = !selectedId;
+  syncBrowserTabDisabled();
   const jevIssue = jevHealth();
   const jevKeySaved = state.jev.keySaved ?? state.jev.configured;
   const jevBusy = !!(state.anyAgentBusy || state.busy || testingJev);
@@ -3199,6 +4097,7 @@ function saveJobDraft() {
 function openJobDetails(id) {
   const record = jobRecord(id);
   if (!record) return notify(new Error('This assignment is no longer available. Its result remains in the owner chat.'));
+  closeBrowser();
   saveJobDraft(); // the dialog's close event is queued, so a quick reopen can run before it
   viewedJob = { id, revision: record.job.revision || 1, amendmentId: null };
   $('#job-update-text').value = jobDraft?.id === id ? jobDraft.text : '';
@@ -4486,6 +5385,7 @@ function renderMessages(session, { scroll = true } = {}) {
 
 async function selectSession(id) {
   if (submitting || readingImages || changingPermissions) return;
+  closeBrowser();
   window.HarnessDictation?.stopForNavigation();
   if (id !== selectedId) window.HarnessVoice?.end();
   sentHistory = null; sentHistoryIndex = -1;
@@ -5068,6 +5968,7 @@ function closeUsageWidget() {
 }
 function toggleUsageWidget() {
   usageWidgetState.open = !usageWidgetState.open;
+  if (usageWidgetState.open) closeBrowser();
   renderUsageWidget();
   if (usageWidgetState.open && !usageWidgetState.data && !usageWidgetState.loading) {
     refreshUsageWidget();
@@ -6502,6 +7403,7 @@ $('#delete-dialog').addEventListener('close', () => window.getSelection()?.remov
 document.querySelectorAll('.close-dialog').forEach(button => { button.onclick = () => {
   const dialog = button.closest('dialog');
   if (dialog.id === 'settings-dialog') closeSettings();
+  else if (dialog.id === 'browser-dialog') closeBrowser();
   else if (dialog.dataset.editing) dialog.closeEditor();
   else dialog.close();
 }; });
@@ -6530,6 +7432,9 @@ $('#job-dialog').addEventListener('close', () => {
   viewedJob = null;
 });
 document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && $('#browser-dialog').open && !document.querySelector('dialog:modal')) {
+    event.preventDefault(); closeBrowser(); return;
+  }
   if (event.key === 'Escape' && usageWidgetState.open && !document.querySelector('dialog:modal')) {
     event.preventDefault(); closeUsageWidget(); return;
   }
@@ -6605,7 +7510,12 @@ document.addEventListener('click', event => {
 let lastStopEscape = { at: 0, agent: null, session: null };
 document.addEventListener('keydown', event => {
   if (event.defaultPrevented) { lastStopEscape.at = 0; return; }
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n' && !document.querySelector('dialog[open]')) { event.preventDefault(); editAgent(); }
+  const openDialogs = [...document.querySelectorAll('dialog[open]')];
+  const blockingDialog = openDialogs.some(d => d.id !== 'browser-dialog') || !!document.querySelector('dialog:modal');
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'n' && !blockingDialog) {
+    if ($('#browser-dialog').open) closeBrowser();
+    event.preventDefault(); editAgent();
+  }
   if (event.key !== 'Escape') { lastStopEscape.at = 0; return; }
   if (event.repeat || !(state?.busy === selectedId || current()?.groupTurn) || document.querySelector('dialog[open]')) {
     if (!event.repeat) lastStopEscape.at = 0;
@@ -6694,6 +7604,7 @@ function stepChatFind(delta) {
   showChatFindMatch(true);
 }
 function openChatFind() {
+  closeBrowser();
   $('#chat-find').hidden = false;
   ensureAllMessagesRendered();
   findObserver.observe($('#messages'), { childList: true, subtree: true, characterData: true });
@@ -6718,6 +7629,15 @@ $('#chat-find-prev').onclick = () => stepChatFind(-1);
 $('#chat-find-close').onclick = closeChatFind;
 document.addEventListener('keydown', event => {
   if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== 'f' || document.querySelector('dialog:modal')) return;
+  if ($('#browser-dialog').open && (isInsideBrowserDialog(event.target) || isInsideBrowserDialog(document.activeElement))) {
+    event.preventDefault();
+    const filter = $('#browser-filter');
+    if (filter && !$('#browser-dialog').classList.contains('browser-empty-mode')) {
+      filter.focus();
+      filter.select?.();
+    }
+    return;
+  }
   event.preventDefault(); openChatFind();
 });
 api.onState(applyState);

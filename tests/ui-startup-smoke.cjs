@@ -194,6 +194,14 @@ app.whenReady().then(async () => {
     window.destroy(); controller.close(); clearTimeout(deadline); app.exit(0);
     return;
   }
+  if (process.argv.includes('--workspace-browser-only')) {
+    phase = 'workspace browser fixture';
+    await require('./workspace-browser-ui-check.cjs')(window, controller, {
+      captureDir: path.resolve(__dirname, '../.scratch/workspace-browser'),
+    });
+    window.destroy(); controller.close(); clearTimeout(deadline); app.exit(0);
+    return;
+  }
   const titlebar = await window.webContents.executeJavaScript(`(() => {
     const header = document.querySelector('main > header');
     const action = document.querySelector('#browse-session');
@@ -5700,6 +5708,8 @@ app.whenReady().then(async () => {
   assert.match(resultPreview, /The wiki was read\./);
   assert.doesNotMatch(resultPreview, /Queued the task|Hidden comparison|Outdated result/);
   console.log('Direct result sidebar preview replaces the queued acknowledgement passed');
+  phase = 'workspace browser checks';
+  await require('./workspace-browser-ui-check.cjs')(window, controller);
   phase = 'Mosaic light and dark layouts';
   await require('./mosaic-ui-check.cjs')(window);
   agents.closing = true;
