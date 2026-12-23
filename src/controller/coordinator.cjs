@@ -9,6 +9,7 @@ const { parseAutoEffort, autoEffortMode } = require('../../ui/agent-state.js');
 const { capabilities } = require('../providers/capabilities.cjs');
 const { asksForStronger } = require('../routing/smart-router.cjs');
 const { SPOKEN_NOTE } = require('../speech.cjs');
+const { localStamp } = require('../routine-time.cjs');
 
 // History summaries: Codex and the CLIs run frontier models with large contexts, so they take ~32k-token chunks, four at a
 // time; API and local models keep 16k-character chunks (a local model may have a small context). A 1.5M-character chat
@@ -137,6 +138,7 @@ function messages(session, images = null) {
     id: i.id, role: i.type === 'agentMessage' ? 'assistant' : i.type === 'toolStep' ? 'step' : 'user',
     ...(i.groupSpeaker ? { speaker: i.groupSpeaker.name } : {}),
     ...(i.type === 'agentMessage' && i.routeLabel ? { model: i.routeLabel } : {}),
+    ...(i.createdAt ? { sentAt: localStamp(i.createdAt) } : {}),
     // A step's title and, for image steps, its answers; a Hub tool's result JSON stays out of the history.
     text: i.type === 'toolStep' ? [i.title, ...(imageTools.NAMES.has(i.tool) ? i.lines || [] : [])].join('\n')
       : i.type === 'agentResult' ? agentResultText(i)
@@ -483,6 +485,7 @@ module.exports = {
         previousWorker: agentResult?.agentId || session.hubWorker || null, agents: this.agents.tool(this, session, 'agents_list', {}), toolResults: [] };
       if (session.group) context.group = { name: session.title, owner: this.agents.hubName(), members: groupChats.members(this.agents, session),
         note: 'Answer as the Hub unless a task needs a helper. Group membership grants no additional access. Do not broadcast messages to every member.' };
+      context.now = localStamp(Date.now());
       context.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       if (effortNote || spoken) context.harnessNote = [effortNote, spoken ? SPOKEN_NOTE.trim() : null].filter(Boolean).join('\n');
       // The chat's /goal, like a worker's (controller.send): only with the user's own turns.

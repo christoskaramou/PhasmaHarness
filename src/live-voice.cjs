@@ -5,6 +5,7 @@ const { EventEmitter } = require('node:events');
 const path = require('node:path');
 const { JevKey } = require('./providers/jev-key.cjs');
 const { SPOKEN_NOTE } = require('./speech.cjs');
+const { localStamp } = require('./routine-time.cjs');
 const { wantsVoiceOff } = require('../ui/voice-core.js');
 
 const GEMINI_MODELS = [
@@ -200,7 +201,7 @@ function formatBotUpdate({ kind = 'completed', botName = 'Workspace bot', text =
 }
 
 function buildInstructions(target = {}, { bridge = false } = {}) {
-  const parts = [SPOKEN_NOTE.trim(), LIVE_TOOL_NOTE, LIVE_UPDATE_NOTE];
+  const parts = [SPOKEN_NOTE.trim(), LIVE_TOOL_NOTE, LIVE_UPDATE_NOTE, `This call started on ${localStamp(Date.now())}, the user's local time.`];
   if (bridge)
     parts.push(LIVE_BRIDGE_NOTE);
   if (typeof target.systemPrompt === 'string' && target.systemPrompt.trim())

@@ -2624,7 +2624,7 @@ test('Workers: a supervisor’s new sub-bots are workers at one effort lower (or
   // The same rule as a short note on the user's own turns (fourth live run), never on a returned result.
   const inputs = () => leadBot.client.calls.filter(call => call.method === 'turn/start').map(call => call.params.input[0].text);
   await leadBot.send({ id: chat.id, text: 'Build the four features.', mode: medium, task: 'off' });
-  assert.match(inputs().at(-1), /^\[Harness: Workers are on for this bot[^\]]*give each to a worker[^\]]*\]\n\nBuild the four features\./);
+  assert.match(inputs().at(-1), /^\[Harness: Workers are on for this bot[^\]]*give each to a worker[^\]]*\]\n\n\[Harness time: [^\]]*\]\n\nBuild the four features\./);
   complete(leadBot, chat);
   await until(() => !leadBot.busy);
   await leadBot.send({ id: chat.id, text: 'Worker result: done.', mode: medium, task: 'off', agentReply: true });

@@ -9,6 +9,12 @@ function formatter(timeZone) {
   return formatters.get(timeZone);
 }
 
+// A moment as a model reads it, on this PC's clock: "Tuesday 22 December 2026 at 09:14".
+const localStamp = at => new Date(at).toLocaleString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+// Goes before each message a bot gets, never in its instructions, which must stay the same for the prompt cache
+// (2026-12-22, the user: every model knows the time).
+const timeNote = () => `[Harness time: ${localStamp(Date.now())}, the user's local time.]\n\n`;
+
 function parts(at, zone) {
   return Object.fromEntries(formatter(zone).formatToParts(at).filter(part => part.type !== 'literal')
     .map(part => [part.type, Number(part.value)]));
@@ -75,4 +81,4 @@ function once(value) {
     next: { at, key: `once:${value.date}T${value.time}@${value.timeZone}` } };
 }
 
-module.exports = { calendar, next, once };
+module.exports = { localStamp, timeNote, calendar, next, once };

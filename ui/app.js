@@ -6568,6 +6568,7 @@ $('#composer').addEventListener('submit', async event => {
   try {
     if (!selectedId) await createDraftSession();
     sentHistory = null; sentHistoryIndex = -1;
+    repliedItem = lastMessage(current())?.id;
     drafts.set(selectedId, ''); $('#prompt').value = ''; updatePreview();
     imageDrafts.delete(selectedId); fileDrafts.delete(selectedId); renderImages();
     scrollChatToEnd();
@@ -6639,6 +6640,7 @@ async function applyCopy(workspace) {
 // A message that could not be sent goes back to its chat's composer, unless something new was typed there meanwhile.
 function restoreDraft(id, text, images, error, files = []) {
   const key = draftKey(id);
+  repliedItem = null;
   if (!(drafts.get(key) || '').trim()) {
     drafts.set(key, text);
     if (key === draftKey() && !$('#prompt').value) $('#prompt').value = text;
@@ -6761,7 +6763,7 @@ $('#stop').onclick = () => stopBot().catch(notify);
 
 // Reply suggestions (Settings → General): after the AI answers, its suggested next message shows as grey text in the
 // composer and stays grey while the draft matches its start. Right arrow at the end of the draft accepts it.
-let suggestion = null, suggestionAsked = '';
+let suggestion = null, suggestionAsked = '', suggestionAskedAt = 0;
 const promptGhost = Object.assign(document.createElement('div'), { id: 'prompt-ghost', hidden: true });
 promptGhost.setAttribute('aria-hidden', 'true');
 document.body.append(promptGhost);
@@ -6773,11 +6775,14 @@ function lastMessage(session) {
 // can write (never in a sub-bot's chat, nor while a bot works on another bot's task).
 // /suggestion asks for one answer's suggestion even when Reply suggestions is off; it applies to that answer only.
 let forcedSuggestionItem = null;
+// The answer just replied to: its suggestion stays away from the emptied composer until the sent message shows in the
+// chat, which takes a moment on a phone.
+let repliedItem = null;
 function suggestionTarget(session) {
   const last = lastMessage(session);
   const idle = session && state.busy !== session.id && !session.pendingMessage && !session.queue?.length && !session.compacting;
   const enabled = state.settings.replySuggestions !== false || forcedSuggestionItem === last?.id;
-  return enabled && idle && !readOnlyNote() && last?.type === 'agentMessage' ? last : null;
+  return enabled && idle && last?.id !== repliedItem && !readOnlyNote() && last?.type === 'agentMessage' ? last : null;
 }
 function renderSuggestion() {
   const session = current(), target = suggestionTarget(session);
@@ -6785,6 +6790,7 @@ function renderSuggestion() {
   const key = target ? `${session.id}:${target.id}` : '';
   if (key && key !== suggestionAsked) {
     suggestionAsked = key;
+    suggestionAskedAt = Date.now();
     api.replySuggestion(session.id).then(result => {
       // Checked again on arrival: the user may have sent, switched chats or turned suggestions off meanwhile.
       if (result && current()?.id === session.id && suggestionTarget(current())?.id === result.itemId) {
@@ -6795,6 +6801,16 @@ function renderSuggestion() {
   }
   showSuggestion();
 }
+// Back after a break: ask again, so last night's "good night" is not offered in the morning. Harness answers with the same
+// suggestion until it is hours old (SUGGESTION_STALE_MS), so this rarely costs a call, and never while nobody is there.
+function refreshSuggestion() {
+  if (!suggestionAsked || Date.now() - suggestionAskedAt < 600000 || state?.settings.replySuggestions === false) return;
+  suggestion = null;
+  suggestionAsked = '';
+  renderSuggestion();
+}
+// Capture: a stale suggestion is gone before Right arrow or a tap could accept it.
+for (const type of ['focus', 'pointermove', 'pointerdown', 'keydown']) window.addEventListener(type, refreshSuggestion, true);
 function showSuggestion() {
   const prompt = $('#prompt'), typed = prompt.value, text = suggestion?.text || '';
   const matches = text.length > typed.length && text.toLowerCase().startsWith(typed.toLowerCase());

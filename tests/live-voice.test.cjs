@@ -385,6 +385,7 @@ test('Gemini Live end-to-end: setup, audio, transcripts, interrupt, turnComplete
   assert.deepEqual(setupMsg.setup.outputAudioTranscription, {});
   assert.equal(setupMsg.setup.tools[0].functionDeclarations[0].name, 'ask_bot');
   assert.match(setupMsg.setup.systemInstruction.parts[0].text, /ask_bot/);
+  assert.match(setupMsg.setup.systemInstruction.parts[0].text, /This call started on \w+day.* \d{4}.*\d{2}:\d{2}/);
   assert.match(setupMsg.setup.systemInstruction.parts[0].text, /src\/speech\.cjs/);
 
   // Send 16 kHz PCM audio

@@ -32,6 +32,24 @@ test('a reply suggestion comes from the model that wrote the last answer, once p
   assert.ok(calls[0].request.schema.required.includes('suggestion'));
 });
 
+test('a suggestion knows the time: messages carry when they were sent, and one from last night is written again in the morning', async t => {
+  const night = new Date(2026, 11, 21, 23, 30).getTime(), morning = new Date(2026, 11, 22, 9, 14).getTime();
+  t.mock.timers.enable({ apis: ['Date'], now: night });
+  const { controller, session, calls } = chat();
+  session.items[1].createdAt = night;
+  await controller.replySuggestion('s');
+  t.mock.timers.setTime(night + 3600000);
+  await controller.replySuggestion('s');
+  assert.equal(calls.length, 1, 'still fresh an hour later');
+  t.mock.timers.setTime(morning);
+  await controller.replySuggestion('s');
+  assert.equal(calls.length, 2, 'last night\'s suggestion is not offered in the morning');
+  const prompt = JSON.parse(calls[1].request.prompt);
+  assert.match(prompt.now, /Tuesday.*22 December 2026.*09:14/);
+  assert.match(prompt.conversation[1].sentAt, /Monday.*21 December 2026.*23:30/);
+  assert.equal('sentAt' in prompt.conversation[0], false, 'a message without a saved time claims none');
+});
+
 test('a long answer reaches the suggestion model with its ending and a marked omission, not cut mid-sentence', async () => {
   const answer = 'Start. ' + 'x'.repeat(3000) + ' It ends with this sentence.';
   const { controller, calls } = chat({ items: [

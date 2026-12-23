@@ -5169,6 +5169,7 @@ main > header { min-height:76px; border-bottom:1px solid var(--border); }
 @media (max-width:1050px) { .header-action-label { display:none; } }
 #session-icon { display:flex; }
 #messages { max-width:900px; }
+#turn-error { max-width:900px; margin:4px auto 12px; }
 .welcome { max-width:740px; margin:80px auto 35px; }
 .welcome h2 { font-size:calc(27px * var(--font-scale, 1)); letter-spacing:-.6px; font-weight:500; text-align:center; margin-bottom:30px; }
 .suggestions { display:flex; justify-content:center; flex-wrap:wrap; }

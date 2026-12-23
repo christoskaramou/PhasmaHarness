@@ -1614,6 +1614,9 @@ test('with Jev image assist the Hub gets image numbers, asks Jev, reads one only
   await until(() => session.items.at(-1)?.text === 'It shows a chart.');
   const reading = calls.slice(from).filter(call => call.request.schema.properties.action);
   assert.deepEqual(reading.map(call => call.request.images), [[], [image]]);
+  const timed = JSON.parse(reading[0].request.prompt), stamp = /^\w+day.* \d{4}.*\d{2}:\d{2}$/;
+  assert.match(timed.now, stamp, 'Hub knows the time');
+  assert.match(timed.conversation.at(-1).sentAt, stamp, 'and when each message was sent');
   assert.match(JSON.parse(reading[0].request.prompt).attachedImages, /^\[Image 2 is attached but not shown, to save tokens/);
   assert.deepEqual(JSON.parse(reading[0].request.prompt).conversation.filter(message => message.role === 'user').map(message => message.text),
     ['What is wrong here? [Image 1 attached]', 'Read the chart [Image 2 attached]'], 'the Hub history names earlier images');

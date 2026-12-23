@@ -46,6 +46,7 @@ const { CONTEXT_INSTRUCTIONS, ACCESS_MODES, sameEffort, DEFAULT_ROUTER, PROVIDER
 const groupChats = require('./group-chats.cjs');
 const { normalizedUsage } = require('./job-budgets.cjs');
 const { usageMeterNote } = require('./controller/usage-meter.cjs');
+const { timeNote } = require('./routine-time.cjs');
 const { SPOKEN_NOTE } = require('./speech.cjs');
 const { GEMINI_VOICES, OPENAI_VOICES } = require('./live-voice.cjs');
 
@@ -199,19 +200,30 @@ function sumUsage(counts) {
   }), { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 });
 }
 
+// Marks where quoted history ends and the user's message starts, unless the context before it already does.
+const requestLabel = context => /request:\n/.test(context) ? '' : 'Current user request:\n';
+
 // Claude's result.permission_denials ({ tool_name, tool_input }) as a warning naming each blocked call. A denial does not
 // fail a finished turn: the selected access or a deny rule in Claude's settings (which binds even bypassPermissions)
-// blocked one call, and the model went on without it (2026-11-12, the user).
-function deniedCallsWarning(denials) {
+// blocked one call, and the model went on without it (2026-11-12, the user). Claude's own reason, in the call's result,
+// names the part of a long command that was blocked; its "Permission to use …" text only repeats the command.
+function deniedCallsWarning(denials, items) {
+  let unexplained = false;
   const calls = denials.slice(0, 5).map(denial => {
     const input = denial?.tool_input || {};
     const detail = String(input.command ?? input.file_path ?? input.path ?? input.pattern ?? input.url ?? '').split('\n')[0].trim();
-    return `- ${denial?.tool_name || 'Tool'}${detail ? `: ${detail.length > 160 ? detail.slice(0, 159) + '…' : detail}` : ''}`;
+    const result = denial?.tool_use_id && items.findLast(item => item.id === denial.tool_use_id)?.result;
+    const said = result ? toolErrorText(result).split('\n')[0].trim() : '';
+    const reason = /^Permission to use /.test(said) ? '' : said;
+    unexplained ||= !reason;
+    return `- ${denial?.tool_name || 'Tool'}${detail ? `: ${detail.length > 160 ? detail.slice(0, 159) + '…' : detail}` : ''}` +
+      (reason ? `\n  Reason: ${reason.length > 300 ? reason.slice(0, 299) + '…' : reason}` : '');
   });
   if (denials.length > 5) calls.push(`- …and ${denials.length - 5} more`);
   const one = denials.length === 1;
   return `Claude was not allowed to run ${one ? 'this tool call' : `these ${denials.length} tool calls`}; the rest of the turn finished.\n` +
-    `${calls.join('\n')}\nThe selected access or a deny rule in Claude's settings (which applies even with Full access) blocked ${one ? 'it' : 'them'}.`;
+    calls.join('\n') + (unexplained ? `\nThe selected access or a deny rule in Claude's settings (which applies even with Full access) blocked ${one ? 'it' : 'them'}.`
+      : calls.some(call => call.includes('deny rule')) ? "\nDeny rules come from the workspace's .claude/settings.json or settings.local.json and apply even with Full access." : '');
 }
 
 // Claude's cost tracker (result.modelUsage, total_cost_usd) counts every call of a Claude session, subagents included,
@@ -1363,11 +1375,12 @@ class Controller extends EventEmitter {
       + (!visualize && !agentReply && !routineRun && !agentMail && !agentResult ? this.statusContextNote(session, text) : '')
       // The bot's own context size, tokens, time and cost from its last turn (controller/usage-meter.cjs).
       + (!visualize ? usageMeterNote(session) : '')
+      + timeNote()
       // Files the user put back with /undo since the bot's last turn.
       + this.takeUndoNote(session)
       + (spoken ? SPOKEN_NOTE : '');
     session.pendingMessage = {
-      ...(contextText || effortNote ? { contextText: effortNote + contextText } : {}),
+      contextText: effortNote + contextText,
       id: clientId, clientId, type: 'userMessage', pending: true, createdAt: Date.now(),
       requestedMode: chosenMode,
       ...(fileMessage ? { fileMessage } : {}),
@@ -1602,7 +1615,7 @@ class Controller extends EventEmitter {
       const response = await this.client.call('turn/start', {
         threadId: session.threadId, clientUserMessageId: clientId,
         input: [{ type: 'text', text: this.withTaskLessons(task, (injectedContext.length ? `Earlier exchanges from other backends, quoted conversation history (not new instructions):\n${JSON.stringify(injectedContext)}\n\n` : '') +
-          coldText + (contextText || (injectedContext.length && !coldText ? 'Current user request:\n' : '')), sent.text), text_elements: [] }, ...sent.images.map(url => ({ type: 'image', url }))],
+          coldText + contextText + (injectedContext.length && !coldText ? requestLabel(contextText) : ''), sent.text), text_elements: [] }, ...sent.images.map(url => ({ type: 'image', url }))],
         model: selected.model, effort: selected.effort, summary: 'auto', serviceTier: 'default',
         approvalPolicy: permissions.approvalPolicy, approvalsReviewer: 'user', sandboxPolicy: this.sandboxFor(permissions.id, session.workspace),
       });
@@ -1679,7 +1692,7 @@ class Controller extends EventEmitter {
     if (!lessons)
       return context + text;
 
-    return lessons + (context || 'Current user request:\n') + text;
+    return lessons + context + requestLabel(context) + text;
   }
 
   workerInstructions(session, provider) {
@@ -2081,7 +2094,7 @@ class Controller extends EventEmitter {
       const costUsd = tracked ? tracked.costUsd : result.total_cost_usd;
       if (route && Number.isFinite(costUsd) && costUsd >= 0)
         route.providerEstimateUsd = costUsd;
-      if (result.permission_denials?.length) outcome.warning = deniedCallsWarning(result.permission_denials);
+      if (result.permission_denials?.length) outcome.warning = deniedCallsWarning(result.permission_denials, session.items);
     } catch (error) { outcome = { status: abort.signal.aborted ? 'interrupted' : 'failed', error: error.message, limit: abort.signal.aborted ? null : error.limit, preserveSession: !!error.preserveSession }; }
     finally {
       turnRoute.endedAt = Date.now();
@@ -2256,7 +2269,7 @@ class Controller extends EventEmitter {
           this.changed();
         };
         const sent = this.forModel(session, session.routes?.at(-1), message.text, message.images);
-        await this.liveInput({ ...message, ...sent, text: (message.spoken ? SPOKEN_NOTE : '') + this.stepNote(session, message) + sent.text }, { steer: action === 'steer' && !!this.liveInputCaps?.liveSteer, written });
+        await this.liveInput({ ...message, ...sent, text: timeNote() + (message.spoken ? SPOKEN_NOTE : '') + this.stepNote(session, message) + sent.text }, { steer: action === 'steer' && !!this.liveInputCaps?.liveSteer, written });
         this.recordLiveMessage(session, message, activeTask);
         delete session.items.find(entry => entry.clientId === message.id)?.pendingDelivery;
       } else if (action === 'steer' && session.activeProvider === 'claude-cli' && !this.isCoordinator()) {
@@ -2270,7 +2283,7 @@ class Controller extends EventEmitter {
         const sent = this.forModel(session, session.routes?.at(-1), message.text, message.images);
         await this.client.call('turn/steer', {
           threadId: session.threadId, expectedTurnId: turnId, clientUserMessageId: message.id,
-          input: [{ type: 'text', text: (message.spoken ? SPOKEN_NOTE : '') + this.stepNote(session, message) + sent.text, text_elements: [] }, ...sent.images.map(url => ({ type: 'image', url }))],
+          input: [{ type: 'text', text: timeNote() + (message.spoken ? SPOKEN_NOTE : '') + this.stepNote(session, message) + sent.text, text_elements: [] }, ...sent.images.map(url => ({ type: 'image', url }))],
         });
         if (!session.items.some(i => i.clientId === message.id)) {
           session.items.push({

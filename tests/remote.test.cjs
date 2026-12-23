@@ -299,7 +299,8 @@ test('public browser assets expose the UI with a network CSP, while source, keys
   assert.equal(manifest.status, 200);
   assert.equal(manifest.headers.get('content-type'), 'application/manifest+json');
   const app = await manifest.json();
-  assert.deepEqual([app.start_url, app.scope, app.display, app.icons.map(icon => icon.sizes)], ['/ui/index.html', '/ui/', 'standalone', ['192x192', '512x512']]);
+  assert.deepEqual([app.start_url, app.scope, app.display, app.icons.map(icon => [icon.sizes, icon.purpose])],
+    ['/ui/index.html', '/ui/', 'standalone', [['192x192', undefined], ['512x512', undefined], ['512x512', 'maskable']]]);
   for (const icon of app.icons)
     assert.equal((await f.request('/ui/' + icon.src)).headers.get('content-type'), 'image/png', icon.src);
   assert.ok(!html.includes(f.key));

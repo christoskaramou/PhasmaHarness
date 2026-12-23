@@ -89,7 +89,8 @@ test('task tracking does not inject a checklist; optional proposals stay advisor
   const original = '[Router]\nImplement this. The user can legitimately type [Harness instruction].';
   await controller.send({ id: session.id, text: original, mode: 'terra-light', task: 'on' });
   const sent = fake.calls.find(c => c.method === 'turn/start').params;
-  assert.equal(sent.input[0].text, original);
+  assert.match(sent.input[0].text, /^\[Harness time: [^\]]*\]\n\n/, 'every bot is told the time');
+  assert.equal(sent.input[0].text.replace(/^\[Harness time: [^\]]*\]\n\n/, ''), original);
   const user = session.items.find(i => i.clientId === sent.clientUserMessageId);
   assert.notEqual(user.routeLabel, 'Router');
   controller.notification({ method: 'item/completed', params: { threadId: session.threadId, turnId: fake.turnIds[0],
@@ -920,7 +921,7 @@ test('settle waits until queue delivery finishes', async t => {
   assert.equal(fake.turnIds.length, 3);
   assert.equal(session.queue.length, 0);
   assert.equal(controller.busy, null);
-  assert.deepEqual(fake.calls.filter(call => call.method === 'turn/start').map(call => call.params.input[0].text.split('\n\n[Harness instruction]')[0]), ['first', 'second', 'third']);
+  assert.deepEqual(fake.calls.filter(call => call.method === 'turn/start').map(call => call.params.input[0].text.replace(/^\[Harness time: [^\]]*\]\n\n/, '')), ['first', 'second', 'third']);
   assert.equal(session.tasks.length, 3, 'queued messages retain default tracking');
 });
 
@@ -2703,6 +2704,7 @@ test('a quick reply from the Secondary model answers at once with no worker, or 
   const route = await controller.send({ id: session.id, text: 'What is the capital of France?', mode: auto, task: 'on' });
   assert.equal(fake.turnIds.length, 0, 'answered: the worker never starts');
   assert.deepEqual([route.directAnswer, asked[0].choice], [true, secondary.id]);
+  assert.match(asked[0].prompt.now, /^\w+day.* \d{4}.*\d{2}:\d{2}$/, 'it knows the time');
   assert.deepEqual(session.items.slice(-2).map(item => [item.type, item.text || item.content?.[0]?.text]),
     [['userMessage', 'What is the capital of France?'], ['agentMessage', 'Paris.']]);
   assert.match(session.items.at(-1).routeLabel, /quick answer$/);
@@ -2935,7 +2937,7 @@ test('Send now on a message the Secondary model holds passes it into the running
   await controller.queuedMessage(session.id, session.queue.find(message => message.hold).id, 'steer');
   // The worker is told the waiting step is not for now; the chat shows the message as sent.
   assert.match(fake.calls.find(call => call.method === 'turn/steer').params.input[0].text,
-    /^\[Harness: these steps [^\]]*do not do them now: Step 2 of 2: Build it\. Answer the message below, then go on with only the step you were on\.\]\n\nthen update the README$/);
+    /^\[Harness time: [^\]]*\]\n\n\[Harness: these steps [^\]]*do not do them now: Step 2 of 2: Build it\. Answer the message below, then go on with only the step you were on\.\]\n\nthen update the README$/);
   const at = session.items.findIndex(item => item.content?.[0]?.text === 'then update the README');
   assert.equal(session.items[at + 1]?.quickReply, undefined, 'it never replies to a queued message (2026-11-13, the user)');
   assert.deepEqual(session.queue.map(message => message.text), ['Step 2 of 2: Build it.']);
@@ -3940,6 +3942,34 @@ test('a completed Claude turn with denied tool calls warns and names them, inste
   assert.equal(chat.session.warning, null);
 });
 
+// 2026-12-22, the user: the warning showed a heredoc's harmless first line, not the `ls` of a denied folder at its end.
+test('a denied Claude tool call shows the reason Claude gave for it', async t => {
+  const chat = await claudeChat(t);
+  const input = { command: "cd /c/repo; python - <<'E'\nprint(1)\nE\nls build" };
+  const denied = said => onEvent => {
+    onEvent({ type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input }] } });
+    onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: said }] } });
+    return { ...OPUS_RESULTS.A, permission_denials: [{ tool_name: 'Bash', tool_use_id: 't1', tool_input: input }] };
+  };
+  chat.reply = denied("ls from 'C:\\repo\\build' was blocked by a deny rule.");
+  await chat.turn('Fix it');
+  assert.match(chat.session.warning.text, /^- Bash: cd \/c\/repo; python - <<'E'\n {2}Reason: ls from 'C:\\repo\\build' was blocked by a deny rule\.$/m);
+  assert.match(chat.session.warning.text, /workspace's \.claude\/settings\.json/);
+  assert.doesNotMatch(chat.session.warning.text, /The selected access or/, 'no guess beside a known reason');
+});
+
+test('a denial that only repeats the command keeps the general explanation', async t => {
+  const chat = await claudeChat(t);
+  chat.reply = onEvent => {
+    onEvent({ type: 'assistant', message: { id: 'm1', content: [{ type: 'tool_use', id: 't1', name: 'Bash', input: { command: 'ls build' } }] } });
+    onEvent({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: 't1', is_error: true, content: 'Permission to use Bash with command ls build has been denied.' }] } });
+    return { ...OPUS_RESULTS.A, permission_denials: [{ tool_name: 'Bash', tool_use_id: 't1', tool_input: { command: 'ls build' } }] };
+  };
+  await chat.turn('Look');
+  assert.doesNotMatch(chat.session.warning.text, /Reason:/);
+  assert.match(chat.session.warning.text, /The selected access or a deny rule/);
+});
+
 // 2026-11-12, the user: a turn stopped by the 5-hour limit dropped PhasmaProjects' Claude session, and every later turn
 // then failed handing its whole chat (5.2 million characters) to a new one.
 test('a usage limit or Stop keeps the chat’s Claude session, so the next turn resumes it; another failure starts a new one', async t => {
@@ -4395,7 +4425,8 @@ test('during work only messages the Secondary model passed on go to Claude, in o
   const delivered = [];
   const acknowledgements = [];
   controller.liveInput = message => new Promise(resolve => {
-    delivered.push(message.text); acknowledgements.push(resolve);
+    assert.match(message.text, /^\[Harness time: [^\]]*\]\n\n/, 'a message sent mid-turn carries the time too');
+    delivered.push(message.text.replace(/^\[Harness time: [^\]]*\]\n\n/, '')); acknowledgements.push(resolve);
   });
   await controller.send({ id: session.id, text: 'first correction' });
   await controller.send({ id: session.id, text: 'second correction' });
@@ -4436,7 +4467,7 @@ test('a step the Secondary model holds for later does not block a message it pas
   controller.flushLiveQueue(session);
   await new Promise(setImmediate);
   assert.equal(delivered.length, 1);
-  assert.match(delivered[0], /^\[Harness: these steps [^\]]*Step 3 of 3: later[^\]]*\]\n\na passed-on note$/, 'with the note that the step is not for now');
+  assert.match(delivered[0], /^\[Harness time: [^\]]*\]\n\n\[Harness: these steps [^\]]*Step 3 of 3: later[^\]]*\]\n\na passed-on note$/, 'with the note that the step is not for now');
   assert.deepEqual(session.queue.map(message => message.id), ['step3'], 'the step still waits for its own turn');
 });
 

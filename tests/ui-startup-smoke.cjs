@@ -3992,15 +3992,17 @@ app.whenReady().then(async () => {
       warning: { text: 'Claude was not allowed to run this tool call; the rest of the turn finished.\\n- Bash: ls build', messageId: 'denied-turn' } });
     render();
     const box = document.querySelector('#turn-error'), shown = [box.hidden, box.textContent];
+    const offset = Math.abs(box.getBoundingClientRect().left - document.querySelector('#messages').getBoundingClientRect().left);
     chat.routes = [...chat.routes, { messageId: 'later-turn' }]; render();
     const later = box.hidden;
     Object.assign(chat, saved); render();
-    return [...shown, later];
+    return [...shown, later, offset];
   })()`);
   assert.equal(deniedWarning[0], false, 'the warning is shown');
   assert.match(deniedWarning[1], /^Warning: Claude was not allowed to run this tool call;[^]*- Bash: ls build$/);
   assert.doesNotMatch(deniedWarning[1], /Turn failed/);
   assert.equal(deniedWarning[2], true, 'a later turn hides it');
+  assert.ok(deniedWarning[3] < 1, 'the warning lines up with the message column');
   console.log('Denied Claude tool calls show as a warning on the latest turn only passed');
   const selectableButtons = await window.webContents.executeJavaScript(`(() => {
     const buttons = [...document.querySelectorAll('button,button *,[role=button],[role=button] *,input[type=button],input[type=submit],input[type=reset]')];
@@ -5457,6 +5459,33 @@ app.whenReady().then(async () => {
     return { accepted, diverged, long, rect: { x: Math.floor(rect.x), y: Math.floor(rect.y), width: Math.ceil(rect.width), height: Math.ceil(rect.height) } };
   })()`));
   fs.writeFileSync(path.resolve(__dirname, '../.scratch/reply-suggestion-long.png'), (await window.webContents.capturePage(suggestionUi.rect)).toPNG());
+  // Back after a break: the first key or mouse move hides the old suggestion and asks again (last night's "good night").
+  const afterBreak = await window.webContents.executeJavaScript(`(async () => {
+    const prompt = document.querySelector('#prompt'), ghost = document.querySelector('#prompt-ghost');
+    prompt.value = '';
+    showSuggestion();
+    window.dispatchEvent(new Event('pointermove'));
+    const recent = ghost.hidden;
+    suggestionAskedAt -= 3600000;
+    window.dispatchEvent(new Event('pointermove'));
+    const asking = ghost.hidden;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    return [recent, asking, ghost.hidden];
+  })()`);
+  assert.deepEqual(afterBreak, [false, true, false], 'after a break the suggestion is asked for again');
+  // Sent from a phone: until the sent message shows in the chat, the suggestion does not come back to the emptied composer.
+  assert.deepEqual(await window.webContents.executeJavaScript(`(async () => {
+    const prompt = document.querySelector('#prompt'), ghost = document.querySelector('#prompt-ghost');
+    const composer = document.querySelector('#composer'), before = ghost.hidden;
+    document.querySelector('#suggestion-accept').click();
+    const accepted = prompt.value;
+    composer.requestSubmit();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    render();
+    const sent = [prompt.value, ghost.hidden, document.querySelector('#suggestion-accept').hidden];
+    repliedItem = null;
+    return [before, accepted, ...sent];
+  })()`), [false, 'Now add tests for it.', '', true, true], 'sending the suggestion empties the composer');
   const suggestionOff = await window.webContents.executeJavaScript(`(async () => {
     state.settings.replySuggestions = false;
     render();
@@ -5531,7 +5560,7 @@ app.whenReady().then(async () => {
   })()`);
   ipcMain.removeHandler('replySuggestion');
   ipcMain.handle('replySuggestion', () => null);
-  assert.equal(suggestionCalls.length, 1, 'the same answer asks for a suggestion once');
+  assert.equal(suggestionCalls.length, 2, 'the same answer asks for a suggestion once, and again after a break');
   assert.deepEqual(suggestionUi.empty, { hidden: false, text: 'Now add tests for it.', placeholder: '', described: 'Suggested reply, Right arrow accepts: Now add tests for it.' });
   assert.deepEqual(suggestionUi.typed, { hidden: false, grey: ' tests for it.' });
   assert.equal(suggestionUi.aligned, true, 'the grey text sits over the composer');
