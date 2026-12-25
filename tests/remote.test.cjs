@@ -566,6 +566,17 @@ test('the browser view keeps its session on the device until the runner refuses 
   assert.equal(refused.login.hidden, false, 'and the connection key is asked for');
 });
 
+// 2026-12-26: /suggestion was listed in the browser view, which had no api.suggestNext to run it.
+test('every slash command calls only functions the browser view has, and /suggestion reaches the runner', async () => {
+  const { REMOTE_METHODS } = require('../src/remote.cjs');
+  const { window } = browserView([() => ({ ok: false, status: 401, json: async () => ({}) })]);
+  const commands = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8').match(/^const COMMANDS = \{[\s\S]*?^\};/m)[0];
+  const used = [...new Set([...commands.matchAll(/\bapi\.(\w+)\(/g)].map(match => match[1]))];
+  assert.ok(used.includes('suggestNext'));
+  assert.deepEqual(used.filter(method => typeof window.router[method] !== 'function'), []);
+  assert.ok(REMOTE_METHODS.has('suggestNext'));
+});
+
 // 2026-11-19: the phone's first state outgrew the 32 MB event cap again and the page could not load. A long state now
 // goes as parts, whatever its size.
 test('a state longer than one event arrives as parts that join to the same value, without splitting a surrogate pair', async t => {
