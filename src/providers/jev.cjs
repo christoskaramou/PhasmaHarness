@@ -122,7 +122,7 @@ class JevClient {
         if (signal?.aborted) throw Object.assign(new Error('Routing stopped.'), { name: 'AbortError' });
         if (deadline.aborted) throw new Error(`Jev timed out after ${timeoutMs / 1000} seconds.`);
         // Never surface response bodies, request headers or transport errors that could echo the key.
-        if ([401, 403].includes(error.status)) throw new Error('Jev rejected the API key. Check it in Settings.');
+        if ([401, 403].includes(error.status)) throw new Error(`Jev rejected the API key (HTTP ${error.status}). Check it in Settings.`);
         if ([429, 529].includes(error.status)) throw new Error('Jev is rate-limited or overloaded. Try again later.');
         if (error.status) throw Object.assign(new Error(`Jev request failed (HTTP ${error.status}).`), { status: error.status });
         const code = error.cause?.code || error.code;

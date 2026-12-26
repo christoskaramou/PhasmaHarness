@@ -22,7 +22,10 @@ class JevKey {
   save(key) {
     if (typeof key !== 'string' || !key.trim() || key.length > 4096 || /[\r\n]/.test(key.trim())) throw new Error(`Enter a valid ${this.label} API key.`);
     if (!this.encryption.isEncryptionAvailable()) throw new Error('OS key protection is unavailable on this host.');
-    const encrypted = this.encryption.encryptString(key.trim());
+    // Pasted keys often carry a "Bearer " prefix or surrounding quotes, which the server rejects.
+    const clean = key.trim().replace(/^bearer\s+/i, '').replace(/^(["'`])(.*)\1$/, '$2').trim();
+    if (!clean) throw new Error(`Enter a valid ${this.label} API key.`);
+    const encrypted = this.encryption.encryptString(clean);
     fs.mkdirSync(path.dirname(this.filename), { recursive: true });
     fs.writeFileSync(this.filename + '.tmp', encrypted, { mode: 0o600 });
     fs.renameSync(this.filename + '.tmp', this.filename);

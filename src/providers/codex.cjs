@@ -103,8 +103,9 @@ async function codexVersion(candidate) {
 
 let found = null;
 let finding = null;
-async function findCodex() {
-  if (found && fs.existsSync(found.command)) return found;
+// fresh: re-probe every install, so an update to either the npm or the app copy is seen without restarting Harness.
+async function findCodex(fresh = false) {
+  if (!fresh && found && fs.existsSync(found.command)) return found;
   if (finding) return finding;
   finding = discoverCodex();
   try { return await finding; } finally { finding = null; }
@@ -187,7 +188,7 @@ class CodexClient extends EventEmitter {
 
   async start() {
     this.closed = false;
-    const executable = await findCodex();
+    const executable = await findCodex(true);
     if (this.closed) throw new Error('Codex connection closed during discovery.');
     this.version = formatCodexVersion(executable.version);
     this.process = spawnOwned(spawn, executable.command, [...executable.args, 'app-server', ...withoutPersonalSetup(), '--stdio'], {
