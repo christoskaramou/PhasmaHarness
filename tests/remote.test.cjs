@@ -566,15 +566,16 @@ test('the browser view keeps its session on the device until the runner refuses 
   assert.equal(refused.login.hidden, false, 'and the connection key is asked for');
 });
 
-// 2026-12-26: /suggestion was listed in the browser view, which had no api.suggestNext to run it.
-test('every slash command calls only functions the browser view has, and /suggestion reaches the runner', async () => {
+// 2026-12-26: /suggestion and Settings > Connectors were shown in the browser view, which lacked the functions they call.
+test('slash commands and the Connectors page call only functions the browser view has, and the runner accepts them', async () => {
   const { REMOTE_METHODS } = require('../src/remote.cjs');
   const { window } = browserView([() => ({ ok: false, status: 401, json: async () => ({}) })]);
   const commands = fs.readFileSync(path.join(__dirname, '../ui/app.js'), 'utf8').match(/^const COMMANDS = \{[\s\S]*?^\};/m)[0];
-  const used = [...new Set([...commands.matchAll(/\bapi\.(\w+)\(/g)].map(match => match[1]))];
-  assert.ok(used.includes('suggestNext'));
+  const connectors = fs.readFileSync(path.join(__dirname, '../ui/connectors.js'), 'utf8');
+  const used = [...new Set([...(commands + connectors).matchAll(/\bapi\.(\w+)\(/g)].map(match => match[1]))];
   assert.deepEqual(used.filter(method => typeof window.router[method] !== 'function'), []);
-  assert.ok(REMOTE_METHODS.has('suggestNext'));
+  for (const method of ['suggestNext', 'connectorList', 'connectorSave', 'connectorAction'])
+    assert.ok(used.includes(method) && REMOTE_METHODS.has(method), method);
 });
 
 // 2026-11-19: the phone's first state outgrew the 32 MB event cap again and the page could not load. A long state now
