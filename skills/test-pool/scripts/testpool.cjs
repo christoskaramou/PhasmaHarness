@@ -14,7 +14,7 @@ const PLATFORMS = ['win32', 'linux', 'darwin'];
 const SKIP_EXIT = 77;
 const JEV_URL = 'https://api.typesafe.ai/v1/systemone';
 const JEV_MODEL = 'jev-1.13.0';
-const DEFAULTS = { autoRun: true, budgetSec: 900, jev: 'auto', maxBlocks: 2, stickyRuns: 3, firstRunWindowMin: 120, skipConfidence: 0.75, expensiveConfidence: 0.9, keepRuns: 20 };
+const DEFAULTS = { autoRun: true, budgetSec: 900, parallel: 1, limits: {}, jev: 'auto', maxBlocks: 2, stickyRuns: 3, firstRunWindowMin: 120, skipConfidence: 0.75, expensiveConfidence: 0.9, keepRuns: 20 };
 const ID = /^[a-z0-9][a-z0-9-]{0,63}$/;
 const timing = { graceMs: 10000 }; // wait for output pipes after exit; tests shorten it
 const JEV_RULE = 'An AI coding agent just finished a reply in this repository. Decide whether one pooled regression test should run now. ' +
@@ -61,6 +61,10 @@ function validate(raw) {
     if (!Number.isInteger(settings[key]) || settings[key] < 0) errors.push(`settings.${key} must be a non-negative integer`);
   for (const key of ['skipConfidence', 'expensiveConfidence'])
     if (!(settings[key] >= 0 && settings[key] <= 1)) errors.push(`settings.${key} must be between 0 and 1`);
+  const positive = value => Number.isInteger(value) && value > 0;
+  if (!positive(settings.parallel)) errors.push('settings.parallel must be a positive integer');
+  if (!settings.limits || typeof settings.limits !== 'object' || Array.isArray(settings.limits)) errors.push('settings.limits must map resource names to positive integers');
+  else for (const [name, limit] of Object.entries(settings.limits)) if (!positive(limit)) errors.push(`settings.limits.${name} must be a positive integer`);
   const step = (where, s) => {
     if (typeof s.command !== 'string' || !s.command.trim()) errors.push(`${where}.command must be a non-empty string`);
     if (s.commandWindows !== undefined && (typeof s.commandWindows !== 'string' || !s.commandWindows.trim())) errors.push(`${where}.commandWindows must be a non-empty string`);
@@ -90,12 +94,13 @@ function validate(raw) {
     if (t.cost !== undefined && !COSTS.includes(t.cost)) errors.push(`${where}.cost must be one of ${COSTS.join(', ')}`);
     if (t.paths !== undefined && !(Array.isArray(t.paths) && t.paths.every(p => typeof p === 'string' && p.trim()))) errors.push(`${where}.paths must be an array of globs`);
     if (t.needs !== undefined && !(Array.isArray(t.needs) && t.needs.every(n => Object.hasOwn(setups, n)))) errors.push(`${where}.needs must list setup ids`);
-    for (const flag of ['always', 'enabled']) if (t[flag] !== undefined && typeof t[flag] !== 'boolean') errors.push(`${where}.${flag} must be true or false`);
+    if (t.uses !== undefined && !(Array.isArray(t.uses) && t.uses.every(u => typeof u === 'string' && u.trim()))) errors.push(`${where}.uses must be an array of resource names`);
+    for (const flag of ['always', 'enabled', 'exclusive']) if (t[flag] !== undefined && typeof t[flag] !== 'boolean') errors.push(`${where}.${flag} must be true or false`);
     if (t.origin !== undefined && (typeof t.origin !== 'object' || typeof t.origin.problem !== 'string')) errors.push(`${where}.origin.problem must describe the solved problem`);
     step(where, t);
   });
   if (errors.length) return { errors };
-  return { errors, catalog: { settings, setups, tests: tests.map(t => ({ cost: 'medium', timeoutSec: 300, paths: [], needs: [], enabled: true, ...t })) } };
+  return { errors, catalog: { settings, setups, tests: tests.map(t => ({ cost: 'medium', timeoutSec: 300, paths: [], needs: [], uses: [], enabled: true, ...t })) } };
 }
 
 function loadCatalog(root) {
@@ -425,33 +430,90 @@ async function execute(root, catalog, chosen, changed, { log = () => {} } = {}) 
   const extraEnv = { TESTPOOL_ROOT: root, TESTPOOL_RUN_DIR: runDir, TESTPOOL_CHANGED_FILE: changedFile };
   // Within a cost, the likeliest-needed first, so the time budget cuts the least relevant tests.
   const order = [...chosen].sort((a, b) => COSTS.indexOf(a.test.cost) - COSTS.indexOf(b.test.cost) || (b.rank ?? 1) - (a.rank ?? 1) || a.test.id.localeCompare(b.test.id));
-  const started = Date.now(), setups = {}, results = [];
-  for (const c of order) {
-    const t = c.test;
-    if (Date.now() - started > catalog.settings.budgetSec * 1000) { results.push({ id: t.id, status: 'not-run', reason: 'time budget used up' }); continue; }
-    let blocked = null;
-    for (const need of t.needs) {
-      if (!setups[need]) {
+  const started = Date.now(), { budgetSec, parallel, limits } = catalog.settings;
+  const setups = new Map(); // setup id -> { promise, result }; result stays null while it runs
+  const waiting = [...order], running = new Set(), finished = new Map();
+  let failure = null, wake = () => {};
+
+  // A setup runs inside the first test that needs it, so it holds that test's place and resources; others wait for it.
+  const setup = need => {
+    if (!setups.has(need)) {
+      const entry = { result: null };
+      setups.set(need, entry);
+      entry.promise = (async () => {
         log(`setup ${need} ...`);
-        setups[need] = await runStep(`setup-${need}`, catalog.setups[need], root, runDir, extraEnv);
-        setups[need].setup = true;
-        log(`setup ${need}: ${setups[need].status}`);
-      }
-      if (setups[need].status !== 'pass') { blocked = setups[need]; break; }
+        const r = await runStep(`setup-${need}`, catalog.setups[need], root, runDir, extraEnv);
+        r.setup = true;
+        log(`setup ${need}: ${r.status}`);
+        entry.result = r;
+        wake();
+        return r;
+      })();
     }
-    if (blocked) { results.push({ id: t.id, status: 'blocked', reason: `setup ${blocked.id.replace(/^setup-/, '')} ${blocked.status}` }); continue; }
+    return setups.get(need).promise;
+  };
+  const runTest = async c => {
+    const t = c.test;
+    for (const need of t.needs) {
+      const s = await setup(need);
+      if (s.status !== 'pass') return { id: t.id, status: 'blocked', reason: `setup ${need} ${s.status}` };
+    }
     log(`run ${t.id} ...`);
     const r = await runStep(t.id, t, root, runDir, extraEnv);
     r.reason ??= c.reason; r.why = c.reason;
-    results.push(r);
     log(`${t.id}: ${r.status}${r.reason && r.status !== 'pass' ? ` (${r.reason})` : ''}`);
+    return r;
+  };
+  const start = c => {
+    waiting.splice(waiting.indexOf(c), 1);
+    running.add(c);
+    runTest(c).then(r => { finished.set(c, r); }, error => { failure ??= error; }).finally(() => { running.delete(c); wake(); });
+  };
+
+  const free = name => [...running].filter(c => c.test.uses.includes(name)).length < (Object.hasOwn(limits, name) ? limits[name] : 1);
+  // The first waiting test, in order, that may start now. One held back by a resource or a running setup lets later ones
+  // pass; an exclusive one does not, so it only waits for the tests ahead of it. With nothing running, the first waiting
+  // test can always start, so parallel 1 is plain order.
+  const next = () => {
+    if (running.size >= parallel || [...running].some(c => c.test.exclusive)) return null;
+    for (const c of waiting) {
+      const unmet = c.test.needs.map(need => setups.get(need)).find(s => s?.result?.status !== 'pass');
+      if (unmet?.result) return c; // its setup failed: reported as blocked without waiting for a resource
+      if (c.test.exclusive) return running.size ? null : c;
+      if (!unmet && c.test.uses.every(free)) return c;
+    }
+    return null;
+  };
+
+  while (waiting.length || running.size) {
+    for (;;) {
+      if (failure) waiting.length = 0; // the runner itself broke: let what runs finish, then throw below
+      if (Date.now() - started > budgetSec * 1000)
+        for (const c of waiting.splice(0)) finished.set(c, { id: c.test.id, status: 'not-run', reason: 'time budget used up' });
+      const c = next();
+      if (!c) break;
+      start(c);
+    }
+    if (running.size) await new Promise(resolve => { wake = resolve; });
+  }
+  if (failure) throw failure;
+
+  // Reported in start order, whatever finished first; a setup stands where the first test that used it does.
+  const results = order.map(c => finished.get(c)), ran = new Set();
+  for (const c of order) {
+    for (const need of c.test.needs) {
+      const s = setups.get(need)?.result;
+      if (!s) break;
+      ran.add(s);
+      if (s.status !== 'pass') break;
+    }
   }
   const at = new Date().toISOString();
-  const lines = [...Object.values(setups), ...results].filter(r => r.status !== 'not-run')
+  const lines = [...ran, ...results].filter(r => r.status !== 'not-run')
     .map(r => JSON.stringify({ at, id: r.id, status: r.status, ms: r.ms ?? 0, why: r.why || null, changed: changed.length }));
   if (lines.length) fs.appendFileSync(path.join(runsDir(root), 'history.jsonl'), lines.join('\n') + '\n');
   pruneRuns(root, catalog.settings.keepRuns);
-  return { runDir, results, setups: Object.values(setups) };
+  return { runDir, results, setups: [...ran] };
 }
 
 // ---------- report ----------

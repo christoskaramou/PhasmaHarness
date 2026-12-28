@@ -84,6 +84,8 @@ If the repository has no pool, create one with `init`. Skip this for vendored or
 | `cost` | `cheap` is under 10 s. `medium` is under 2 min. `expensive` is longer, or launches apps or the GPU. Expensive tests run only when Jev's run probability reaches `settings.expensiveConfidence` (default 0.9); below that they are listed as suggestions. |
 | `needs` | Setup ids, such as a build, that run once per check before the tests that need them. A failed setup is reported as the failure. |
 | `requires` | Paths that must exist. If one is missing, the test is skipped rather than failed. |
+| `uses` | Things this test cannot freely share, such as `["game"]`. See "Running tests side by side". |
+| `exclusive` | `true` runs the test with nothing beside it, for speed measurements. |
 | `always` | `true` runs the test after every change. Use it only for cheap sanity checks. |
 | `enabled` | `false` parks a test. |
 | `origin` | The problem you solved, the fix, the date, and optionally the commit. |
@@ -94,6 +96,20 @@ The test environment has these variables:
 - `TESTPOOL_RUN_DIR` (a scratch and log folder)
 - `TESTPOOL_CHANGED_FILE` (the changed paths, one per line)
 - `TESTPOOL_TEST_ID`
+
+## Running tests side by side
+
+Tests run one at a time unless the catalog asks for more:
+
+```json
+"settings": { "parallel": 4, "limits": { "game": 2, "build": 1 } }
+```
+
+- `settings.parallel` is how many tests may run at once (default 1).
+- `settings.limits` is how many of them may use one resource at once. A resource named in `uses` but not here allows 1.
+- Before raising `parallel`, give tests that share an app, a port, the GPU or an output file the same `uses` name. All tests of a check share `TESTPOOL_RUN_DIR`, so put the test id in the names of files written there.
+- A setup runs as part of the first test that needs it and holds that test's `uses`.
+- An `exclusive` test waits for the tests ahead of it, and later tests wait for it.
 
 ## Commands
 

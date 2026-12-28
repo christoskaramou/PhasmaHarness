@@ -346,6 +346,167 @@ test('within a cost the likeliest-needed tests start first, so the budget cuts t
   assert.deepEqual(r.outcome.results.map(x => [x.id, x.status]), [['b', 'pass'], ['a', 'not-run']]);
 });
 
+// Pooled steps that record when they start and end and can wait for each other ("start:b", "end:b"). Two steps that wait
+// for each other's start only pass when they really run together, so no test below depends on how long anything takes.
+const STEP = `const fs = require('fs'), path = require('path');
+const file = path.join(process.env.TESTPOOL_RUN_DIR, 'events.txt'), id = process.env.TESTPOOL_TEST_ID, [code, ...peers] = process.argv.slice(2);
+const mark = word => fs.appendFileSync(file, word + ':' + id + '\\n');
+const leave = status => { mark('end'); process.exit(status); };
+mark('start');
+const until = Date.now() + 10000;
+(function wait() {
+  const seen = fs.readFileSync(file, 'utf8').split('\\n');
+  if (peers.every(peer => seen.includes(peer))) return setTimeout(leave, 100, Number(code));
+  if (Date.now() > until) { console.log(id + ' never saw ' + peers); leave(9); }
+  else setTimeout(wait, 20);
+})();`;
+const step = (code, ...peers) => `${NODE} step.js ${code} ${peers.join(' ')}`;
+async function runPool(t, body, opts = {}) {
+  const dir = repo(t, { 'step.js': STEP });
+  catalog(dir, body);
+  const log = [];
+  const result = await pool.check(dir, { all: true, jevKey: null, ...opts, log: message => { log.push(message); opts.log?.(message, dir); } });
+  const events = fs.readFileSync(path.join(result.outcome.runDir, 'events.txt'), 'utf8').trim().split('\n');
+  return { dir, log, result, events, statuses: result.outcome.results.map(r => [r.id, r.status]) };
+}
+// The most of these steps that ran at the same moment.
+function peak(events, ids) {
+  let now = 0, most = 0;
+  for (const [word, id] of events.map(event => event.split(':'))) if (!ids || ids.includes(id)) most = Math.max(most, now += word === 'start' ? 1 : -1);
+  return most;
+}
+
+test('catalog validation covers parallel, limits, uses and exclusive', () => {
+  const plain = pool.validate({ version: 1, tests: [testEntry('a')] }).catalog;
+  assert.deepEqual([plain.settings.parallel, plain.settings.limits, plain.tests[0].uses], [1, {}, []]);
+  assert.deepEqual(pool.validate({ version: 1, settings: { parallel: 4, limits: { game: 2, build: 1 } }, tests: [testEntry('a', { uses: ['game'], exclusive: true })] }).errors, []);
+  const errors = body => pool.validate({ version: 1, tests: [], ...body }).errors;
+  for (const parallel of [0, -1, 1.5, '4', null]) assert.deepEqual(errors({ settings: { parallel } }), ['settings.parallel must be a positive integer']);
+  for (const limits of [null, [], 'game']) assert.deepEqual(errors({ settings: { limits } }), ['settings.limits must map resource names to positive integers']);
+  assert.deepEqual(errors({ settings: { limits: { game: 0, build: 1 } } }), ['settings.limits.game must be a positive integer']);
+  for (const uses of ['game', [''], [1]]) assert.deepEqual(errors({ tests: [testEntry('a', { uses })] }), ['tests[0] (a).uses must be an array of resource names']);
+  assert.deepEqual(errors({ tests: [testEntry('a', { exclusive: 'yes' })] }), ['tests[0] (a).exclusive must be true or false']);
+});
+
+test('without settings.parallel tests run one at a time in the same order, whatever uses and exclusive say', async t => {
+  const { log, events, statuses } = await runPool(t, {
+    setups: { build: { command: step(0) } },
+    tests: [
+      testEntry('d', { cost: 'medium', command: step(0) }), testEntry('c', { command: step(1), exclusive: true }),
+      testEntry('b', { command: step(0), needs: ['build'], uses: ['game'] }), testEntry('a', { command: step(0), uses: ['game'] }),
+    ],
+  });
+  assert.deepEqual(log, ['run a ...', 'a: pass', 'setup build ...', 'setup build: pass', 'run b ...', 'b: pass', 'run c ...', 'c: fail (exit 1)', 'run d ...', 'd: pass']);
+  assert.deepEqual(events, ['a', 'setup-build', 'b', 'c', 'd'].flatMap(id => [`start:${id}`, `end:${id}`]));
+  assert.deepEqual(statuses, [['a', 'pass'], ['b', 'pass'], ['c', 'fail'], ['d', 'pass']]);
+});
+
+test('parallel tests respect each resource limit, and one waiting for a resource lets later tests start', async t => {
+  // g3 and s2 must wait; s1 comes after g3 in order and still has to run beside the first three.
+  const first = ['free', 'g1', 'g2', 's1'], together = step(0, ...first.map(id => `start:${id}`));
+  const { events, statuses } = await runPool(t, { settings: { parallel: 4, limits: { game: 2 } }, tests: [
+    testEntry('free', { command: together }), ...['g1', 'g2'].map(id => testEntry(id, { command: together, uses: ['game'] })),
+    testEntry('g3', { command: step(0), uses: ['game'] }),
+    testEntry('s1', { command: together, uses: ['constructor'] }), testEntry('s2', { command: step(0), uses: ['constructor', 'game'] }),
+  ] });
+  assert.deepEqual(statuses, ['free', 'g1', 'g2', 'g3', 's1', 's2'].map(id => [id, 'pass']));
+  assert.equal(peak(events), 4);
+  assert.equal(peak(events, ['g1', 'g2', 'g3', 's2']), 2, 'limits.game is 2');
+  assert.equal(peak(events, ['s1', 's2']), 1, 'a resource without a limit allows one');
+});
+
+test('an exclusive test runs alone and later tests do not slip in ahead of it', async t => {
+  const { events, statuses } = await runPool(t, { settings: { parallel: 3 }, tests: [
+    testEntry('a', { command: step(0, 'start:b') }), testEntry('b', { command: step(0, 'start:a') }),
+    testEntry('measure', { command: step(0), exclusive: true }),
+    testEntry('y', { command: step(0, 'start:z') }), testEntry('z', { command: step(0, 'start:y') }),
+  ] });
+  assert.deepEqual(statuses, ['a', 'b', 'measure', 'y', 'z'].map(id => [id, 'pass']));
+  // The third place stays empty while a and b run: y starting there could keep measure waiting.
+  assert.deepEqual(events.slice(4, 6), ['start:measure', 'end:measure'], events.join(' '));
+});
+
+test('a setup runs once before every test that needs it, while other tests run; a failed one blocks them all', async t => {
+  // The setup waits for "other", which only gets the second place if n2 does not hold it while it waits.
+  const { events, result, statuses } = await runPool(t, {
+    settings: { parallel: 2 },
+    setups: { build: { command: step(0, 'start:other') }, broken: { command: step(1) } },
+    tests: [
+      testEntry('n1', { command: step(0, 'start:n2'), needs: ['build'] }), testEntry('n2', { command: step(0, 'start:n1'), needs: ['build'] }),
+      testEntry('other', { command: step(0, 'start:setup-build') }),
+      testEntry('x1', { needs: ['build', 'broken'] }), testEntry('x2', { needs: ['broken'], exclusive: true }),
+    ],
+  });
+  assert.deepEqual(statuses, [['n1', 'pass'], ['n2', 'pass'], ['other', 'pass'], ['x1', 'blocked'], ['x2', 'blocked']]);
+  for (const id of ['setup-build', 'setup-broken']) assert.equal(events.filter(event => event === `start:${id}`).length, 1, `${id} runs once`);
+  for (const id of ['n1', 'n2']) assert.ok(events.indexOf('end:setup-build') < events.indexOf(`start:${id}`), `${id} waits for the setup`);
+  assert.deepEqual(result.outcome.setups.map(s => [s.id, s.status]), [['setup-build', 'pass'], ['setup-broken', 'fail']]);
+  assert.match(result.report, /^Test pool: 1 failed, 3 passed, 2 blocked\./);
+
+  // p1 reaches its second setup while p2 already runs it.
+  const shared = await runPool(t, {
+    settings: { parallel: 2 },
+    setups: { one: { command: step(0, 'start:setup-two') }, two: { command: step(0, 'end:setup-one') } },
+    tests: [testEntry('p1', { command: step(0), needs: ['one', 'two'] }), testEntry('p2', { command: step(0), needs: ['two'] })],
+  });
+  assert.deepEqual(shared.statuses, [['p1', 'pass'], ['p2', 'pass']]);
+  assert.equal(shared.events.filter(event => event === 'start:setup-two').length, 1, 'a setup two tests reach together runs once');
+  assert.ok(shared.events.indexOf('end:setup-two') < shared.events.indexOf('start:p1'), 'p1 waits for the setup p2 started');
+});
+
+test('with parallel tests the used-up budget starts nothing new and lets running tests finish', async t => {
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const { statuses, result } = await runPool(t, { settings: { parallel: 2, budgetSec: 1 }, tests: [
+    testEntry('a', { command: step(0, 'start:b') }), testEntry('b', { command: step(0, 'end:a') }), testEntry('c', { command: step(0) }), testEntry('d', { command: step(0) }),
+  ] }, { log: message => { if (message === 'a: pass') now += 2000; } });
+  assert.deepEqual(statuses, [['a', 'pass'], ['b', 'pass'], ['c', 'not-run'], ['d', 'not-run']]);
+  assert.match(result.report, /Not run: c \(time budget used up\), d \(time budget used up\)/);
+});
+
+test('a timeout beside another test kills only its own processes, and each keeps its own log', async t => {
+  const hang = `const { spawn } = require('child_process');
+const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+require('fs').writeFileSync('pids', process.pid + ' ' + c.pid);
+console.log('hanging');
+setInterval(() => {}, 1000);`;
+  // Ends only after the runner has reported the timeout next to it.
+  const survivor = `console.log('surviving');
+const until = Date.now() + 20000;
+setInterval(() => { if (require('fs').existsSync('timed-out')) process.exit(0); if (Date.now() > until) process.exit(9); }, 20);`;
+  const dir = repo(t, { 'hang.js': hang, 'survivor.js': survivor });
+  catalog(dir, { settings: { parallel: 2 }, tests: [testEntry('hang', { command: `${NODE} hang.js`, timeoutSec: 2 }), testEntry('survivor', { command: `${NODE} survivor.js` })] });
+  const r = await pool.check(dir, { all: true, jevKey: null, log: message => { if (message.startsWith('hang: timeout')) write(dir, { 'timed-out': '' }); } });
+  assert.deepEqual(r.outcome.results.map(x => [x.id, x.status, x.reason]), [['hang', 'timeout', 'timed out after 2 s'], ['survivor', 'pass', 'requested']]);
+  await new Promise(resolve => setTimeout(resolve, 300));
+  for (const pid of fs.readFileSync(path.join(dir, 'pids'), 'utf8').split(' ').map(Number)) assert.ok(!running(pid), `process ${pid} still running`);
+  const logOf = id => fs.readFileSync(path.join(r.outcome.runDir, `${id}.log`), 'utf8');
+  assert.match(logOf('hang'), /hanging/); assert.doesNotMatch(logOf('hang'), /surviving/);
+  assert.match(logOf('survivor'), /surviving/); assert.doesNotMatch(logOf('survivor'), /hanging/);
+});
+
+test('parallel results, history and report keep the start order, not the finish order', async t => {
+  const { dir, events, result, statuses } = await runPool(t, { settings: { parallel: 3 }, tests: [
+    testEntry('a', { command: step(0, 'end:b') }), testEntry('b', { command: step(1, 'end:c') }), testEntry('c', { command: step(0) }),
+  ] });
+  assert.deepEqual(events.filter(event => event.startsWith('end')), ['end:c', 'end:b', 'end:a'], 'they finish in reverse');
+  const expected = [['a', 'pass'], ['b', 'fail'], ['c', 'pass']];
+  assert.deepEqual(statuses, expected);
+  const runs = path.join(dir, '.testpool/runs');
+  assert.deepEqual(fs.readFileSync(path.join(runs, 'history.jsonl'), 'utf8').trim().split('\n').map(JSON.parse).map(h => [h.id, h.status]), expected);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(runs, 'last.json'), 'utf8')).results.map(r => [r.id, r.status]), expected);
+  assert.match(result.report, /Passed: a \(requested\), c \(requested\)/);
+});
+
+test('an error in the runner itself waits for the tests already running before it surfaces', async t => {
+  const dir = repo(t, { 'step.js': STEP });
+  catalog(dir, { settings: { parallel: 2 }, tests: ['a', 'b', 'c'].map(id => testEntry(id, { command: step(0) })) });
+  const log = [];
+  await assert.rejects(pool.check(dir, { all: true, jevKey: null, log: message => { log.push(message); if (message === 'run b ...') throw new Error('broken runner'); } }), /broken runner/);
+  assert.deepEqual(log, ['run a ...', 'run b ...', 'a: pass']);
+  assert.equal(fs.existsSync(path.join(dir, '.testpool/runs/lock')), false);
+});
+
 test('hook replies per agent: Claude and Codex block with exit 2, Cursor sends a follow-up, retries are capped', async t => {
   const dir = repo(t, { 'src/x.cpp': '1\n' });
   catalog(dir, { settings: { maxBlocks: 2 }, tests: [testEntry('broken', { paths: ['src/**'], command: failCmd })] });
