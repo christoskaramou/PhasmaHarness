@@ -2738,7 +2738,8 @@ app.whenReady().then(async () => {
     const popover = document.querySelector('#bot-alerts');
     localStorage.removeItem('botAlertsRead'); botAlerts.seen = {}; botAlerts.read = {};
     const entries = allAlertEntries;
-    allAlertEntries = () => [{ level: 'warning', title: 'Skill store warning', key: 'smoke-alert', at: Date.now(), chat: 'Chat' }];
+    const at = Date.now(); // one time: a row's text shows its seconds, and the rows are found again by that text
+    allAlertEntries = () => [{ level: 'warning', title: 'Skill store warning', key: 'smoke-alert', at, chat: 'Chat' }];
     botAlerts.id = ${JSON.stringify(profile.id)}; fillBotAlerts();
     const rows = () => [...popover.querySelectorAll('.bot-alert')];
     const first = rows()[0];
@@ -2750,7 +2751,7 @@ app.whenReady().then(async () => {
     const menu = popover.querySelector('.bot-alert-menu'), shown = !menu.hidden, label = menu.textContent;
     menu.querySelector('button').click(); await Promise.resolve();
     api.copyText = copy;
-    allAlertEntries = () => [{ level: 'error', title: 'Failed · npm test', key: 'smoke-alert-2', at: Date.now(), chat: 'Chat' }, { level: 'warning', title: 'Skill store warning', key: 'smoke-alert', at: Date.now(), chat: 'Chat' }];
+    allAlertEntries = () => [{ level: 'error', title: 'Failed · npm test', key: 'smoke-alert-2', at, chat: 'Chat' }, { level: 'warning', title: 'Skill store warning', key: 'smoke-alert', at, chat: 'Chat' }];
     fillBotAlerts();
     const markAll = [...popover.querySelectorAll('button')].find(button => button.textContent === 'Mark all as read');
     const markAllEnabled = !!markAll && !markAll.disabled;
