@@ -41,66 +41,93 @@ let loadOlderButton = null;
   }).observe(conversation);
 }
 
-const sidebarResizer = $('#sidebar-resizer');
-let sidebarWidth = null, sidebarDrag = null;
-try {
-  const saved = Number(localStorage.getItem('sidebarWidth'));
-  if (Number.isFinite(saved) && saved >= 200 && saved <= 520) sidebarWidth = saved;
-} catch { /* Layout still works when storage is unavailable. */ }
-// Keep 480px for the conversation plus the 6px divider.
-function sidebarMaxWidth() { return Math.max(200, Math.min(520, innerWidth - 486)); }
+// A column is resized at its divider: drag, arrow keys (Shift for bigger steps), Home and End; double-click or Enter resets
+// it. `side` is 1 for a column left of its divider and -1 for one right of it.
+function columnDivider(handle, column, key, side, maxWidth) {
+  const divider = { width: null, describe };
+  let drag = null;
+  try {
+    const saved = Number(localStorage.getItem(key));
+    if (Number.isFinite(saved) && saved >= 200 && saved <= 520) divider.width = saved;
+  } catch { /* Layout still works when storage is unavailable. */ }
+  const size = () => column.getBoundingClientRect().width;
+  function set(width) { divider.width = Math.round(Math.max(200, Math.min(maxWidth(), width))); renderSidebarWidth(); }
+  function save() {
+    try {
+      if (divider.width === null) localStorage.removeItem(key);
+      else localStorage.setItem(key, String(divider.width));
+    } catch { /* Keep the current size even if it cannot be saved. */ }
+  }
+  function finish(keep) {
+    if (!drag) return;
+    const { id, saved } = drag; drag = null;
+    if (keep) save(); else { divider.width = saved; renderSidebarWidth(); }
+    document.body.classList.remove('resizing-sidebar');
+    if (handle.hasPointerCapture(id)) handle.releasePointerCapture(id);
+  }
+  function describe() {
+    const width = Math.round(size());
+    for (const [name, value] of Object.entries({ valuemin: 200, valuemax: maxWidth(), valuenow: width, valuetext: `${width} pixels` }))
+      handle.setAttribute(`aria-${name}`, String(value));
+  }
+  handle.onpointerdown = event => {
+    if (event.button !== 0 || event.isPrimary === false) return;
+    event.preventDefault(); handle.focus();
+    drag = { id: event.pointerId, x: event.clientX, width: size(), saved: divider.width };
+    handle.setPointerCapture(event.pointerId);
+    document.body.classList.add('resizing-sidebar');
+  };
+  handle.onpointermove = event => { if (event.pointerId === drag?.id) set(drag.width + side * (event.clientX - drag.x)); };
+  handle.onpointerup = event => { if (event.pointerId === drag?.id) finish(true); };
+  handle.onpointercancel = handle.onlostpointercapture = event => { if (event.pointerId === drag?.id) finish(false); };
+  handle.ondblclick = () => { divider.width = null; renderSidebarWidth(); save(); };
+  handle.onkeydown = event => {
+    if (event.key === 'Escape' && drag) { event.preventDefault(); finish(false); return; }
+    if (drag) return;
+    if (event.key === 'Enter') { event.preventDefault(); handle.ondblclick(); return; }
+    const step = side * (event.shiftKey ? 50 : 10);
+    const next = { ArrowLeft: size() - step, ArrowRight: size() + step, Home: 200, End: maxWidth() }[event.key];
+    if (next === undefined) return;
+    event.preventDefault(); set(next); save();
+  };
+  window.addEventListener('blur', () => finish(false));
+  return divider;
+}
+// Phones show one screen at a time (showPhoneChat, and the same query in ui/style.css).
+const phoneLayout = matchMedia('(max-width:720px), (max-height:500px)');
+// The Tasks panel is a column right of the chat while the chat keeps its 480px, else it lies over the chat's right side.
+const tasksPanel = $('#tasks-panel');
+let tasksDocked = false, tasksBesideBrowser = false, tasksWidth = 280, tasksMaxWidth = 520;
+try { tasksPanel.hidden = localStorage.getItem('tasksPanel') !== 'open'; } catch { tasksPanel.hidden = true; }
+const botDivider = columnDivider($('#sidebar-resizer'), $('#agents-sidebar'), 'sidebarWidth', 1, () => sidebarMaxWidth());
+const tasksDivider = columnDivider($('#tasks-resizer'), tasksPanel, 'tasksWidth', -1, () => tasksMaxWidth);
+// Keep 480px for the conversation plus the 6px divider, and the Tasks panel's column.
+function sidebarMaxWidth(panel = tasksDocked ? tasksWidth : 0) { return Math.max(200, Math.min(520, innerWidth - 486 - panel)); }
 function renderSidebarWidth() {
   const sidebar = $('#agents-sidebar');
-  if (sidebarWidth === null) sidebar.style.removeProperty('width');
-  else sidebar.style.width = `${Math.max(200, Math.min(sidebarMaxWidth(), sidebarWidth))}px`;
+  if (botDivider.width === null) sidebar.style.removeProperty('width');
+  else sidebar.style.width = `${Math.max(200, Math.min(sidebarMaxWidth(0), botDivider.width))}px`;
   const width = Math.round(sidebar.getBoundingClientRect().width);
   document.documentElement.style.setProperty('--sidebar-width', `${width}px`);
-  sidebarResizer.setAttribute('aria-valuemin', '200');
-  sidebarResizer.setAttribute('aria-valuemax', String(sidebarMaxWidth()));
-  sidebarResizer.setAttribute('aria-valuenow', String(width));
-  sidebarResizer.setAttribute('aria-valuetext', `${width} pixels`);
+  placeTasksPanel(innerWidth - width - 486);
+  botDivider.describe(); tasksDivider.describe();
 }
-function saveSidebarWidth() {
-  try {
-    if (sidebarWidth === null) localStorage.removeItem('sidebarWidth');
-    else localStorage.setItem('sidebarWidth', String(sidebarWidth));
-  } catch { /* Keep the current size even if it cannot be saved. */ }
+// `room`: what the bot list and 480px of chat leave free.
+function placeTasksPanel(room) {
+  const open = !tasksPanel.hidden, root = document.documentElement.style;
+  tasksDocked = open && room >= 200;
+  tasksPanel.classList.toggle('overlay', !tasksDocked);
+  // 584px: the smallest Session/Files/Changes dialog (560px) and its margins, which moves beside the panel when it fits.
+  tasksMaxWidth = Math.max(200, Math.min(520, tasksDocked ? room : innerWidth - 584));
+  tasksWidth = Math.min(tasksMaxWidth, tasksDivider.width ?? 280);
+  tasksBesideBrowser = open && !phoneLayout.matches && innerWidth >= tasksWidth + 584;
+  root.setProperty('--tasks-width', `${tasksWidth}px`);
+  root.setProperty('--tasks-column', `${tasksDocked ? tasksWidth : 0}px`);
+  root.setProperty('--browser-right', `${tasksBesideBrowser ? tasksWidth + 12 : 12}px`);
+  $('#browse-tasks').classList.toggle('active', open);
+  $('#browse-tasks').setAttribute('aria-pressed', String(open));
 }
-function finishSidebarResize(save) {
-  if (!sidebarDrag) return;
-  const drag = sidebarDrag; sidebarDrag = null;
-  if (save) saveSidebarWidth(); else { sidebarWidth = drag.saved; renderSidebarWidth(); }
-  document.body.classList.remove('resizing-sidebar');
-  if (sidebarResizer.hasPointerCapture(drag.id)) sidebarResizer.releasePointerCapture(drag.id);
-}
-sidebarResizer.onpointerdown = event => {
-  if (event.button !== 0 || event.isPrimary === false) return;
-  event.preventDefault(); sidebarResizer.focus();
-  sidebarDrag = { id: event.pointerId, x: event.clientX, width: $('#agents-sidebar').getBoundingClientRect().width, saved: sidebarWidth };
-  sidebarResizer.setPointerCapture(event.pointerId);
-  document.body.classList.add('resizing-sidebar');
-};
-sidebarResizer.onpointermove = event => {
-  if (!sidebarDrag || event.pointerId !== sidebarDrag.id) return;
-  sidebarWidth = Math.round(Math.max(200, Math.min(sidebarMaxWidth(), sidebarDrag.width + event.clientX - sidebarDrag.x)));
-  renderSidebarWidth();
-};
-sidebarResizer.onpointerup = event => { if (event.pointerId === sidebarDrag?.id) finishSidebarResize(true); };
-sidebarResizer.onpointercancel = sidebarResizer.onlostpointercapture = event => { if (event.pointerId === sidebarDrag?.id) finishSidebarResize(false); };
-sidebarResizer.ondblclick = () => { sidebarWidth = null; renderSidebarWidth(); saveSidebarWidth(); };
-sidebarResizer.onkeydown = event => {
-  if (event.key === 'Escape' && sidebarDrag) { event.preventDefault(); finishSidebarResize(false); return; }
-  if (sidebarDrag) return;
-  if (event.key === 'Enter') { event.preventDefault(); sidebarResizer.ondblclick(); return; }
-  const step = event.shiftKey ? 50 : 10;
-  const width = $('#agents-sidebar').getBoundingClientRect().width;
-  const next = { ArrowLeft: width - step, ArrowRight: width + step, Home: 200, End: sidebarMaxWidth() }[event.key];
-  if (next === undefined) return;
-  event.preventDefault(); sidebarWidth = Math.max(200, Math.min(sidebarMaxWidth(), next));
-  renderSidebarWidth(); saveSidebarWidth();
-};
 window.addEventListener('resize', renderSidebarWidth);
-window.addEventListener('blur', () => finishSidebarResize(false));
 renderSidebarWidth();
 
 // Backend capabilities come from the main process; unknown or missing providers run through Codex.
@@ -1011,7 +1038,6 @@ async function selectAgent(id, groupId = null, record = true) {
 
 // Phones show one screen at a time, like phone chat apps: the bot list (body.phone-list) or the open chat. Opening a
 // chat from the list adds one history entry, so the phone's back gesture returns to the list instead of leaving.
-const phoneLayout = matchMedia('(max-width:720px), (max-height:500px)');
 let phoneChatEntry = false;
 
 function showPhoneChat() {
@@ -2703,7 +2729,7 @@ function jevHealth() {
   const time = since.toLocaleString([], today ? { hour: '2-digit', minute: '2-digit' } : { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   return `Unavailable since ${time}: ${health.error}${uses.length ? ` Meanwhile ${uses.join(', ')}.` : ''}`;
 }
-const BROWSER_HEADER_BUTTONS = '#browse-session, #browse-files, #browse-changes';
+const BROWSER_HEADER_BUTTONS = '#browse-tasks, #browse-session, #browse-files, #browse-changes';
 const BROWSER_MODIFIER_KEYS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'AltGraph', 'CapsLock', 'NumLock', 'ScrollLock']);
 const BROWSER_MARKDOWN_RE = /\.(?:md|markdown|mdx)$/i;
 const BROWSER_BINARY_MARKER = 'Binary file: text preview unavailable.';
@@ -2847,6 +2873,8 @@ function isInsideBrowserDialog(target) {
   const dialog = $('#browser-dialog');
   return !!(dialog && target && (target === dialog || dialog.contains?.(target) || target.closest?.('#browser-dialog')));
 }
+// The Tasks panel is used beside the browser, so working in it is no outside action.
+function keepsBrowserOpen(target) { return isInsideBrowserDialog(target) || !!target?.closest?.('#tasks-panel'); }
 function isOutsideDialogRect(dialog, event) {
   if (typeof event?.clientX !== 'number' || typeof event?.clientY !== 'number') return false;
   const rect = dialog.getBoundingClientRect?.();
@@ -3721,7 +3749,7 @@ document.addEventListener('pointerdown', event => {
   if (!dialog?.open || browserOpening) return;
   const target = event.target;
   const modalBackdrop = target === dialog && dialog.matches?.(':modal') && isOutsideDialogRect(dialog, event);
-  if (!modalBackdrop && isInsideBrowserDialog(target)) return;
+  if (!modalBackdrop && keepsBrowserOpen(target)) return;
   if (!modalBackdrop && event.button === 0 && target?.closest?.(BROWSER_HEADER_BUTTONS)) return;
   closeBrowser();
 }, true);
@@ -3730,7 +3758,7 @@ document.addEventListener('click', event => {
   if (!dialog?.open || browserOpening) return;
   const target = event.target;
   const modalBackdrop = target === dialog && dialog.matches?.(':modal') && isOutsideDialogRect(dialog, event);
-  if (!modalBackdrop && isInsideBrowserDialog(target)) return;
+  if (!modalBackdrop && keepsBrowserOpen(target)) return;
   if (!modalBackdrop && target?.closest?.(BROWSER_HEADER_BUTTONS)) return;
   closeBrowser();
 }, true);
@@ -3738,7 +3766,7 @@ document.addEventListener('focusin', event => {
   const dialog = $('#browser-dialog');
   if (!dialog?.open || browserOpening) return;
   const target = event.target;
-  if (isInsideBrowserDialog(target)) return;
+  if (keepsBrowserOpen(target)) return;
   if (target?.closest?.(BROWSER_HEADER_BUTTONS)) return;
   closeBrowser();
 }, true);
@@ -3746,7 +3774,7 @@ document.addEventListener('keydown', event => {
   const dialog = $('#browser-dialog');
   if (!dialog?.open || browserOpening) return;
   if (BROWSER_MODIFIER_KEYS.has(event.key) || event.key === 'Escape') return;
-  if (isInsideBrowserDialog(event.target) || isInsideBrowserDialog(document.activeElement)) return;
+  if (keepsBrowserOpen(event.target) || keepsBrowserOpen(document.activeElement)) return;
   if (event.target?.closest?.(BROWSER_HEADER_BUTTONS) && (event.key === 'Enter' || event.key === ' ')) return;
   closeBrowser();
 }, true);
@@ -3754,7 +3782,7 @@ for (const outsideEvent of ['input', 'change', 'submit', 'contextmenu']) {
   document.addEventListener(outsideEvent, event => {
     const dialog = $('#browser-dialog');
     if (!dialog?.open || browserOpening) return;
-    if (isInsideBrowserDialog(event.target)) return;
+    if (keepsBrowserOpen(event.target)) return;
     closeBrowser();
   }, true);
 }
@@ -3763,7 +3791,7 @@ document.addEventListener('beforetoggle', event => {
   if (!dialog?.open || browserOpening) return;
   const target = event.target;
   if (!target || target === dialog || target.id === 'saved-popup') return;
-  if (isInsideBrowserDialog(target)) return;
+  if (keepsBrowserOpen(target)) return;
   if (event.newState === 'open' && (target.tagName === 'DIALOG' || target.hasAttribute?.('popover'))) {
     closeBrowser();
   }
@@ -3787,7 +3815,7 @@ function runningTasks(session) {
   const waiting = commands.filter(item => now - item.createdAt < LONG_COMMAND_MS);
   clearTimeout(longCommandTimer);
   if (waiting.length)
-    longCommandTimer = setTimeout(renderBackgroundTasks, Math.min(...waiting.map(item => item.createdAt + LONG_COMMAND_MS - now)) + 50);
+    longCommandTimer = setTimeout(() => { renderBackgroundTasks(); renderTasksPanel(); }, Math.min(...waiting.map(item => item.createdAt + LONG_COMMAND_MS - now)) + 50);
 
   const long = commands.filter(item => !waiting.includes(item))
     .map(item => ({ id: item.processId, description: item.command, type: 'command', startedAt: item.createdAt }));
@@ -4053,6 +4081,7 @@ function render() {
   renderProviderConnections();
   window.HarnessTips?.render();
   renderJobActivity(session);
+  renderTasksPanel();
   renderMessages(session);
   renderRequest();
   renderCommandPanel();
@@ -5766,6 +5795,168 @@ async function runVisualizeCommand(prompt) {
   if (result?.queued) notify('Visualization queued.');
   return true;
 }
+// The Tasks panel (2026-12-29, the user): the chat's task list, which the bot's Secondary model keeps, and the work running
+// now. The list is rebuilt only when what it shows changes; the message, the list's scroll box and the input stay in place.
+const taskDrafts = new Map(); // chat id -> text typed in "Add a task…"
+const tasksSaving = new Map(); // entry id -> the state being saved (null while removing)
+let tasksKey = '', tasksDoneOpen = true;
+let tasksFocus = null; // the control a redraw or a save took the focus from
+function showTasksPanel(open) {
+  tasksPanel.hidden = !open;
+  try { localStorage.setItem('tasksPanel', open ? 'open' : 'closed'); } catch { /* It still opens and closes. */ }
+  renderSidebarWidth();
+  if (open && !tasksBesideBrowser) closeBrowser(); // it would open behind the browser
+  renderTasksPanel();
+}
+$('#browse-tasks').onclick = () => showTasksPanel(tasksPanel.hidden);
+$('#tasks-close').onclick = () => { showTasksPanel(false); $('#browse-tasks').focus(); };
+$('#tasks-secondary-open').onclick = () => {
+  const hub = selectedAgent === 'main', profile = state.agents?.find(agent => agent.id === selectedAgent);
+  if (!profile) return;
+  (hub ? editHub : editAgent)(profile);
+  const select = $(hub ? '#hub-secondary' : '#agent-secondary');
+  select.scrollIntoView({ block: 'center' });
+  select.focus();
+};
+$('#tasks-add').oninput = event => taskDrafts.set(selectedId, event.target.value);
+$('#tasks-add').onkeydown = async event => {
+  const input = event.target, title = input.value.trim(), id = selectedId;
+  // preventDefault also keeps the window's Escape (stop the running turn) from firing.
+  if (event.key === 'Escape') event.preventDefault();
+  if (event.key !== 'Enter' || event.isComposing) return;
+  event.preventDefault();
+  if (!title || !id || input.readOnly) return;
+  input.readOnly = true;
+  try {
+    await saveTasks(id, { tasks: [{ title, state: 'todo' }] });
+    taskDrafts.delete(id);
+    if (selectedId === id) input.value = '';
+  } catch (error) { notify(error); }
+  finally { input.readOnly = false; renderTasksPanel(); }
+};
+async function saveTasks(id, change) {
+  const list = await api.editTasks(id, change);
+  const chat = state?.sessions.find(session => session.id === id);
+  if (chat && Array.isArray(list)) chat.taskList = list; // the state update that brings it can come later
+}
+async function changeTask(entry, change, saving) {
+  tasksSaving.set(entry.id, saving);
+  renderTasksPanel();
+  try { await saveTasks(selectedId, change); }
+  catch (error) { notify(error); }
+  finally { tasksSaving.delete(entry.id); renderTasksPanel(); }
+}
+function renderTasksPanel() {
+  if (tasksPanel.hidden || !state) return;
+  const session = current(), editable = !!session && !readOnlyNote();
+  const jobs = conversationJobs(session).filter(job => !job.directTask);
+  const entries = (session?.taskList || []).map(entry => {
+    // A bot's current job is listed before its queued ones.
+    const job = entry.state === 'doing' && entry.agentId ? jobs.find(job => job.agentId === entry.agentId) : null;
+    return { ...entry, bot: state.agents?.find(agent => agent.id === entry.agentId)?.name || entry.agentName || '',
+      jobId: job?.jobId, status: job?.status };
+  });
+  const joined = new Set(entries.map(entry => entry.jobId));
+  const live = [...jobs.filter(job => !joined.has(job.jobId)).map(({ jobId, agentId, name, status, title }) => ({ jobId, agentId, name, status, title })),
+    ...runningTasks(session).map(({ id, description }) => ({ id, title: description }))];
+  const secondaryOff = !readOnlyNote() && state.secondaryId === 'off'; // also before a bot's first chat
+  const list = $('#tasks-list'), input = $('#tasks-add'), sameChat = list.dataset.chat === (session?.id || '');
+  const key = JSON.stringify([session?.id, editable, secondaryOff, entries, live, [...tasksSaving]]);
+  if (key === tasksKey) return;
+  tasksKey = key;
+  $('#tasks-secondary').hidden = !secondaryOff;
+  input.hidden = !editable;
+  if (!sameChat) { input.value = taskDrafts.get(session?.id) || ''; tasksFocus = null; }
+  list.dataset.chat = session?.id || '';
+  const scroll = sameChat ? list.scrollTop : 0;
+  if (list.contains(document.activeElement)) tasksFocus = { ...document.activeElement.dataset };
+  const having = value => entries.filter(entry => entry.state === value);
+  const rows = items => items.map(entry => taskRow(entry, editable));
+  const sections = [
+    taskSection('Working on', [...rows(having('doing')), ...live.map(liveTaskRow)]),
+    taskSection('Needs you', rows(having('needs-you'))),
+    taskSection('To do', rows(having('todo'))),
+    taskSection('Done', rows(having('done').sort((a, b) => b.updatedAt - a.updatedAt)), true),
+  ].filter(Boolean);
+  list.replaceChildren(...(sections.length ? sections : [element('p', 'tasks-empty', 'No tasks yet.')]));
+  list.scrollTop = scroll;
+  if (!tasksFocus) return;
+  // A control that is still being saved gets the focus back with a later redraw, unless the user went elsewhere.
+  const control = [...list.querySelectorAll('[data-control]')].find(node => node.dataset.control === tasksFocus.control && node.dataset.id === tasksFocus.id);
+  if (control?.disabled && [null, document.body].includes(document.activeElement)) return;
+  if ([null, document.body].includes(document.activeElement)) control?.focus({ preventScroll: true });
+  tasksFocus = null;
+}
+function taskSection(title, rows, collapsible = false) {
+  if (!rows.length) return null;
+  const section = element(collapsible ? 'details' : 'section', 'task-section'), heading = element('h3', '', `${title} `);
+  heading.append(element('span', '', String(rows.length)));
+  if (!collapsible) { section.append(heading, ...rows); return section; }
+  const summary = element('summary');
+  taskControl(summary, 'done', '');
+  summary.append(heading);
+  section.open = tasksDoneOpen;
+  summary.onclick = () => { tasksDoneOpen = !section.open; }; // before the click toggles it
+  section.append(summary, ...rows);
+  return section;
+}
+function taskControl(node, control, id) { node.dataset.control = control; node.dataset.id = id; return node; }
+function taskTitle(title) {
+  const node = element('span', 'task-title', title);
+  node.title = title;
+  return node;
+}
+function taskRow(entry, editable) {
+  const saving = tasksSaving.has(entry.id);
+  const row = element('div', `task-row${entry.state === 'done' ? ' done' : ''}`), body = element('div', 'task-body');
+  const check = taskControl(element('input'), 'check', entry.id);
+  check.type = 'checkbox';
+  check.checked = (tasksSaving.get(entry.id) || entry.state) === 'done';
+  check.disabled = !editable || saving;
+  check.setAttribute('aria-label', entry.title);
+  check.onchange = () => {
+    const next = check.checked ? 'done' : 'todo';
+    changeTask(entry, { tasks: [{ id: entry.id, state: next }] }, next);
+  };
+  body.append(taskTitle(entry.title));
+  if (entry.source === 'user' || entry.bot) {
+    const by = element('small', 'task-by');
+    if (entry.source === 'user') by.append(element('span', '', entry.bot ? 'You ·' : 'You'));
+    if (entry.bot) {
+      const name = entry.jobId ? taskControl(goalButton('task-bot', '', 'Show the task’s details', () => openJobDetails(entry.jobId)), 'job', entry.jobId)
+        : element('span', 'task-bot');
+      if (entry.jobId) name.setAttribute('aria-label', `${entry.bot}: show the task’s details`);
+      name.append(HarnessMosaic.icon(entry.agentId, entry.agentId === 'main'), element('span', '', entry.bot));
+      by.append(name);
+    }
+    if (entry.status) by.append(element('span', '', `· ${entry.status}`));
+    body.append(by);
+  }
+  row.append(check, body);
+  if (editable) {
+    const remove = taskControl(goalButton('task-remove', '×', 'Remove task', () => changeTask(entry, { remove: [entry.id] }, null)), 'remove', entry.id);
+    remove.setAttribute('aria-label', `Remove task: ${entry.title}`);
+    remove.disabled = saving;
+    row.append(remove);
+  }
+  return row;
+}
+function liveTaskRow(item) {
+  const row = element(item.jobId ? 'button' : 'div', 'task-row live'), body = element('span', 'task-body');
+  body.append(taskTitle(item.title));
+  if (item.jobId) {
+    row.type = 'button';
+    taskControl(row, 'job', item.jobId);
+    row.onclick = () => openJobDetails(item.jobId);
+    const by = element('small', 'task-by'), name = element('span', 'task-bot');
+    name.append(HarnessMosaic.icon(item.agentId, item.agentId === 'main'), element('span', '', item.name));
+    by.append(name, element('span', '', `· ${item.status}`));
+    body.append(by);
+  }
+  row.append(element('span', 'task-running'), body);
+  return row;
+}
+
 // /goal clear and the Goal bar's ×.
 async function clearGoal() {
   if (!selectedId) throw new Error('Open a chat first.');

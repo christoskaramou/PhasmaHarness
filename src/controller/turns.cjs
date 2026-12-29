@@ -345,6 +345,7 @@ module.exports = {
     session.replyOwnSubBot = false;
     session.activeTaskId = null;
     this.changed();
+    this.endTaskTurn(session, task);
     this.settle(session);
   },
 

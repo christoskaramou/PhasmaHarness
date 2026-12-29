@@ -153,6 +153,8 @@ class Agents extends EventEmitter {
     }
     this.migrateConversations();
     this.routines = new Routines(this);
+    // No turn survives a restart, so a Tasks panel keeps 'doing' only for work still open at another bot.
+    for (const controller of this.allControllers()) for (const session of controller.data.sessions) controller.settleTaskList(session);
     for (const controller of this.allControllers()) if (repaired.has(controller) || controller.data.sessions.some(session =>
       [session.delegation, ...(session.delegationQueue || [])].some(job => job?.recovery))) controller.save();
     this.pruneBudgets();
@@ -2176,6 +2178,7 @@ class Agents extends EventEmitter {
     job.state = session.status; job.delivered = true; delete job.deliveryError;
     this.dropEndedMail(session);
     controller.save();
+    sourceController.queueTaskList(source); // a job that ends without a turn there leaves nothing at 'doing'
     this.cleanupTransient(controller.agentId);
   }
 

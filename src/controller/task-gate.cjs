@@ -264,6 +264,7 @@ const taskGate = {
     session.updated = Date.now();
     try { this.save(); } catch { /* the slot is already released in memory */ }
     this.changed();
+    this.endTaskTurn(session, active);
     this.settle(session);
   },
 

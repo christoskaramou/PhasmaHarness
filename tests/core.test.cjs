@@ -126,6 +126,8 @@ async function setup(t, { secondary = true, quick = false } = {}) {
   if (secondary) controller.data.settings.secondaryModel = controller.data.settings.routerPreset;
   // Tests that count model calls run without quick replies (controller/direct-answer.cjs); quick: true keeps them.
   if (!quick) controller.readMessage = () => Promise.resolve(null);
+  // The Secondary model's Tasks panel calls have their own tests (task-list.test.cjs).
+  controller.readTaskList = () => null;
   t.after(() => { controller.close(); fs.rmSync(directory, { recursive: true, force: true }); });
   return { controller, fake, smartRouter };
 }

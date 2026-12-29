@@ -47,6 +47,7 @@ const groupChats = require('./group-chats.cjs');
 const { normalizedUsage } = require('./job-budgets.cjs');
 const { usageMeterNote } = require('./controller/usage-meter.cjs');
 const { timeNote } = require('./routine-time.cjs');
+const { taskListNote } = require('./task-list.cjs');
 const { SPOKEN_NOTE } = require('./speech.cjs');
 const { GEMINI_VOICES, OPENAI_VOICES } = require('./live-voice.cjs');
 
@@ -1376,6 +1377,8 @@ class Controller extends EventEmitter {
       // The bot's own context size, tokens, time and cost from its last turn (controller/usage-meter.cjs).
       + (!visualize ? usageMeterNote(session) : '')
       + timeNote()
+      // The Tasks panel (controller/task-list.cjs), with the user's own turns only, like the goal.
+      + (!agentReply && !routineRun && !agentMail && !agentResult ? taskListNote(session.taskList, '\n\n') : '')
       // Files the user put back with /undo since the bot's last turn.
       + this.takeUndoNote(session)
       + (spoken ? SPOKEN_NOTE : '');
@@ -1490,9 +1493,12 @@ class Controller extends EventEmitter {
       }
       if (quickResult?.kind === 'answer') {
         const done = this.finishQuickAnswer(session, { text, clientId, quick: quickResult, selected });
-        if (done) return done;
+        if (done) { this.endTaskTurn(session); return done; }
       }
       if (this.stopping.has(id)) throw new Error('Turn was stopped before sending.');
+      // The Secondary model puts the user's request on the Tasks panel, in the background (controller/task-list.cjs).
+      if (!visualize && !agentMail && (session.userTurn || agentResult))
+        this.beginTaskTurn(session, { messageId: clientId, text, agentResult, resend: failover });
       if (!this.available(selected)) throw new Error('Selected model is disabled or not available.');
       if (images.length && selected.images === false && !this.jevImageAssist()) throw new Error('Enable image support for this model, or Jev image assist, before sending images.');
       if (failover) selected = { ...selected, failover: true }; // recorded on the route for the decision trace
@@ -1680,6 +1686,7 @@ class Controller extends EventEmitter {
     if (this.busy === id && !this.gate) this.busy = null;
     if (!this.gate) { session.activeTaskId = null; session.replyAgentId = null; session.replyOwnSubBot = false; }
     this.changed();
+    this.endTaskTurn(session, task);
     this.settle(session);
     error.turnFailed = true;
     throw error;
@@ -2780,6 +2787,7 @@ class Controller extends EventEmitter {
   }
 
   close() {
+    this.taskListClosed = true;
     this.stopTestPools().catch(error => this.log?.error('Test pool cleanup failed', { message: error.message }));
     this.claude.close(); this.cursor.close();
     for (const backend of this.nativeCLIs.values()) Promise.resolve(backend.close()).catch(error => this.log.error('Native CLI close failed', { message: error.message }));
@@ -2819,6 +2827,7 @@ for (const methods of [
   require('./controller/reflection.cjs'),
   require('./controller/trials.cjs'),
   require('./controller/chat-scan.cjs'),
+  require('./controller/task-list.cjs'),
   require('./controller/dream.cjs'),
   require('./controller/cold-start.cjs'),
   require('./controller/direct-answer.cjs'),

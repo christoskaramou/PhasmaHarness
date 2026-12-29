@@ -10,6 +10,7 @@ const { capabilities } = require('../providers/capabilities.cjs');
 const { asksForStronger } = require('../routing/smart-router.cjs');
 const { SPOKEN_NOTE } = require('../speech.cjs');
 const { localStamp } = require('../routine-time.cjs');
+const { taskListNote } = require('../task-list.cjs');
 
 // History summaries: Codex and the CLIs run frontier models with large contexts, so they take ~32k-token chunks, four at a
 // time; API and local models keep 16k-character chunks (a local model may have a small context). A 1.5M-character chat
@@ -475,6 +476,9 @@ module.exports = {
         message.internal = true;
       if (choice) session.routes.push({ ...choice, at: Date.now(), messageId: message.id, turnId });
       this.save(); this.changed();
+      // The Tasks panel follows the user's requests and the results they brought back (controller/task-list.cjs).
+      if (agentResult || (!agentReply && !agentMail && !routineRun))
+        this.beginTaskTurn(session, { messageId: message.id, text, agentResult });
       const scoped = session.delegation?.projectScope && path.relative(session.workspace, session.delegation.projectScope);
       const history = messages(scoped ? { ...session, items: session.items.slice(session.delegation.historyStartIndex ?? session.delegation.startIndex ?? 0) } : session,
         this.jevImageAssist() ? imageTools.imageNumbers(session) : null);
@@ -491,6 +495,8 @@ module.exports = {
       // The chat's /goal, like a worker's (controller.send): only with the user's own turns.
       if (session.goal && !agentReply && !agentMail && !agentResult && !routineRun)
         context.pinnedGoal = { goal: session.goal, note: 'Standing context the user pinned with /goal: work toward it, but the current request takes priority. Do not restate the goal.' };
+      const taskList = !agentReply && !agentMail && !agentResult && !routineRun ? taskListNote(session.taskList) : '';
+      if (taskList) context.taskList = taskList;
       if (seen.text !== text) context.attachedImages = seen.text.slice(text.length).trim();
       let reply, comparison = null, quietResult = false;
       let continued = false, modelRetried = false;
@@ -678,7 +684,7 @@ module.exports = {
     } finally {
       this.coordinatorAbort = null; this.smartRouter.abort = null; this.activeTurns.delete(session.id); this.stopping.delete(session.id);
       session.turnId = null; session.updated = Date.now(); session.replyBudgetId = null; this.busy = null;
-      this.save(); this.changed(); this.settle(session);
+      this.save(); this.changed(); this.endTaskTurn(session); this.settle(session);
     }
   },
 

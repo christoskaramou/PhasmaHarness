@@ -9,7 +9,7 @@ const WATCH_ONLY = 'This bot works for the bot that made it; only that bot gives
 function registerRunnerCommands(handle, { runner, ask, normalizeImage, openFolder, stopDownloads, linkShell, voiceOwner = () => 'desktop' }) {
   const { controller, agents, documents, updater } = runner;
   const register = handle;
-  const chatMutations = new Set(['create', 'permissions', 'rename', 'setGoal', 'requestReview', 'visualize', 'archive', 'deleteSession', 'queuedMessage', 'compact', 'clearConversation', 'undoTurn', 'trustWorkspace']);
+  const chatMutations = new Set(['create', 'permissions', 'rename', 'setGoal', 'editTasks', 'requestReview', 'visualize', 'archive', 'deleteSession', 'queuedMessage', 'compact', 'clearConversation', 'undoTurn', 'trustWorkspace']);
   handle = (name, handler) => register(name, (...args) => {
     if (chatMutations.has(name)) {
       const agentId = name === 'create' ? args[2] : name === 'clearConversation' ? args[0]
@@ -193,6 +193,7 @@ function registerRunnerCommands(handle, { runner, ask, normalizeImage, openFolde
   });
   handle('compact', id => agents.owner(id).compact(id));
   handle('setGoal', (id, text) => agents.owner(id).setGoal(id, text));
+  handle('editTasks', (id, change) => agents.owner(id).editTasks(id, change));
   // These commands answer later, so a failure is written into the chat (commandFailed) and the window gets { failed }
   // to put the typed command back; it is thrown only when there is no chat to write in.
   const noted = (name, call) => async (id, ...args) => {

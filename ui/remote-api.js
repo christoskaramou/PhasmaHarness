@@ -179,7 +179,7 @@
   for (const method of ['bootstrap', 'saveAgent', 'renameHub', 'saveGroup', 'deleteAgent',
     'browseWorkspace', 'settings', 'create', 'permissions', 'load', 'image', 'stepDetail', 'rename',
     'archive', 'deleteSession', 'preview', 'send', 'stop', 'reviseJob', 'reconcileJob', 'jobBudget',
-    'stopArtifactRun', 'artifactAction', 'stopDownloads', 'appInfo', 'runnerInfo', 'updateStatus', 'queuedMessage', 'backgroundTask', 'replySuggestion', 'suggestNext', 'suggestWiki', 'summarizeLast', 'adviseChat', 'setGoal', 'requestReview', 'visualize', 'compact',
+    'stopArtifactRun', 'artifactAction', 'stopDownloads', 'appInfo', 'runnerInfo', 'updateStatus', 'queuedMessage', 'backgroundTask', 'replySuggestion', 'suggestNext', 'suggestWiki', 'summarizeLast', 'adviseChat', 'setGoal', 'editTasks', 'requestReview', 'visualize', 'compact',
     'clearConversation', 'acknowledgeTask', 'applyCopy', 'undoComparison', 'undoRule', 'dreamNow', 'dismissSkillNotice', 'previewUndo', 'undoTurn', 'trustWorkspace', 'proposeWiki', 'answer', 'answerConfirmation', 'renewModels', 'providerModels', 'providerUsage',
     'connectorList', 'connectorSave', 'connectorAction', 'openFile', 'linkImage', 'routineList',
     'voiceInfo', 'speechInfo', 'speechPrepare', 'voicePlan', 'voiceLiveStatus', 'voiceLiveStart', 'voiceLiveStop'])

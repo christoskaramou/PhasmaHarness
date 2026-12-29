@@ -165,15 +165,15 @@ module.exports = {
     return { saved: true, id: note.id };
   },
 
-  // One structured call in the background, aborted on close like reflections.
-  backgroundCall(owner, preset, request, then) {
+  // One structured call in the background, aborted on close like reflections. `failed` is its line in the log.
+  backgroundCall(owner, preset, request, then, failed = 'Chat scan failed') {
     const abort = new AbortController();
     (this.reflections ||= new Set()).add(abort);
     return owner.smartRouter.complete({ ...request, timeoutMs: 60000 }, preset, abort)
       .then(({ decision }) => then(decision))
       .catch(error => {
         if (!abort.signal.aborted)
-          this.log.warn('Chat scan failed', { model: preset.label || preset.model, error: error.message });
+          this.log.warn(failed, { model: preset.label || preset.model, error: error.message });
       })
       .finally(() => this.reflections.delete(abort));
   },

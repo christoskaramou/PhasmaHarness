@@ -132,6 +132,12 @@
     </path>
    </svg><span class="header-action-label">Changes</span>
   </button>
+  <button aria-controls="tasks-panel" aria-label="Tasks" aria-pressed="false" class="compact-action" id="browse-tasks" title="Tasks" type="button">
+   <svg aria-hidden="true" fill="none" height="18" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="1.6" viewbox="0 0 24 24" width="18">
+    <path d="m3 6 1.5 1.5L7.5 4.5 M3 12.5 4.5 14l3-3 M3 19l1.5 1.5 3-3 M11.5 6H21 M11.5 12.5H21 M11.5 19H21">
+    </path>
+   </svg><span class="header-action-label">Tasks</span>
+  </button>
  </div>
 </header>
     <div id="update-banner" class="update-banner" role="status" hidden><span id="update-text"></span><button type="button" id="update-install">Update and restart</button><button type="button" id="update-notes">What's new</button><button type="button" id="update-dismiss" class="icon-button" aria-label="Hide until the next start">×</button></div>
@@ -184,6 +190,13 @@
 </div><button id="suggestion-accept" type="button" class="icon-button" aria-label="Use the suggested reply" title="Use the suggested reply" hidden><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h12M11 6l6 6-6 6M20 5v14"/></svg></button><button id="send" type="submit" aria-label="Send message" title="Send message">↑</button><button id="stop" type="button" class="stop" aria-label="Stop task" title="Stop task" hidden><svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true"><rect x="3" y="3" width="10" height="10" rx="1" fill="currentColor"/></svg></button></div></form>
     </div>
   </main>
+  <aside id="tasks-panel" aria-label="Tasks" hidden>
+    <div id="tasks-resizer" role="separator" tabindex="0" aria-label="Resize tasks" aria-controls="tasks-panel" aria-orientation="vertical" title="Drag to resize tasks. Arrow keys adjust; double-click or Enter resets."></div>
+    <div class="tasks-heading"><h2>Tasks</h2><button id="tasks-close" class="icon-button" type="button" title="Close tasks" aria-label="Close tasks"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>
+    <p id="tasks-secondary" hidden><button id="tasks-secondary-open" type="button">Enable secondary model</button><span>It keeps this list up to date.</span></p>
+    <div id="tasks-list"></div>
+    <input id="tasks-add" type="text" maxlength="200" placeholder="Add a task…" aria-label="Add a task" title="Enter adds it. The bot sees it with your next message." autocomplete="off" hidden>
+  </aside>
   <dialog id="commands-dialog" aria-labelledby="commands-title"><div class="dialog-heading"><h2 id="commands-title">Commands</h2><button type="button" class="close-dialog icon-button" aria-label="Close commands"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div><p class="hint">Type a command and press Enter, or choose one below. Commands apply to the selected agent.</p><div id="commands-list"></div></dialog>
   <dialog id="command-dialog" aria-labelledby="command-title" aria-describedby="command-description">
     <div class="dialog-heading"><h2 id="command-title"></h2><button type="button" class="close-dialog icon-button" aria-label="Close command"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button></div>

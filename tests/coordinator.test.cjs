@@ -299,6 +299,8 @@ async function setup(t) {
         return { decision };
       },
     }, options);
+    // The Secondary model's Tasks panel calls have their own tests (task-list.test.cjs).
+    c.readTaskList = () => null;
     c.claude.refresh = async () => c.claude.status;
     c.cursor.refresh = async () => c.cursor.status;
     return c;
