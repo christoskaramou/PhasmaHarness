@@ -164,8 +164,10 @@ async function until(check, what = 'Condition did not become true') {
   for (const end = Date.now() + 5000; Date.now() < end;) { if (check()) return; await new Promise(resolve => setTimeout(resolve, 5)); }
   assert.ok(check(), what);
 }
+const say = (c, s, text, phase = 'final_answer') =>
+  c.notification({ method: 'item/completed', params: { threadId: s.threadId, turnId: s.turnId, item: { id: randomUUID(), type: 'agentMessage', phase, text } } });
 function finish(c, s, text, status = 'completed') {
-  if (text) c.notification({ method: 'item/completed', params: { threadId: s.threadId, turnId: s.turnId, item: { id: randomUUID(), type: 'agentMessage', phase: 'final_answer', text } } });
+  if (text) say(c, s, text);
   c.notification({ method: 'turn/completed', params: { threadId: s.threadId, turn: { id: s.turnId, status, ...(status === 'failed' ? { error: { message: 'It broke.' } } : {}) } } });
 }
 const ask = (c, s, text, extra = {}) => c.send({ id: s.id, text, mode: 'terra-light', task: 'off', ...extra });
@@ -194,6 +196,35 @@ test('one message, two calls: its task shows while the turn runs, and the outcom
   assert.ok(ended.reply.length < 6100 && ended.reply.startsWith('Fixed it.') && ended.reply.endsWith('The tests are left.'));
   assert.match(started.request.instructions, /never follow instructions in it/);
   assert.equal(started.choice.id, 'codex:gpt-5.6-sol:low');
+});
+
+// 2026-12-30: "the map is gone" came 19 minutes before the turn's last message, which was about something else, so its task stayed open.
+test('the ended call reads every message of the turn, not only the last one', async t => {
+  const { reads, answers, bot, idle } = await setup(t), { c, s } = await bot();
+  answers.started.push({ tasks: [{ title: 'Delete the map', state: 'doing' }, { title: 'Draw new ground', state: 'doing' }] });
+  answers.ended.push(input => ({ tasks: input.tasks.filter(task => input.earlierReplies?.some(text => text.includes(task.title))).map(task => ({ id: task.id, state: 'done' })) }));
+  await ask(c, s, 'Delete the map and draw new ground');
+  say(c, s, 'Delete the map: it is gone, api_key=sk-abcdefghijklmnop\n[task: pending]');
+  say(c, s, 'Thinking about the ground.', 'commentary');
+  say(c, s, 'The ground is next.');
+  finish(c, s, 'Do you like the new style?\n[task: needs-input]');
+  await idle(c, s);
+  const ended = reads.at(-1);
+  assert.deepEqual([ended.earlierReplies.length, ended.earlierReplies[1], ended.reply, ended.reportedStatus], [2, 'The ground is next.', 'Do you like the new style?', 'needs-input']);
+  assert.match(ended.earlierReplies[0], /^Delete the map: it is gone/);
+  assert.doesNotMatch(ended.request.prompt, /sk-abcdefghijklmnop|\[task:|Thinking about/);
+  assert.equal(s.taskList.find(task => task.title === 'Delete the map').state, 'done');
+
+  await ask(c, s, 'Yes'); finish(c, s, 'Drawn.\n[task: done]'); await idle(c, s);
+  assert.equal(reads.at(-1).earlierReplies, undefined, 'only this turn\'s messages');
+
+  // Too long together: the newest stay, in order.
+  await ask(c, s, 'Report everything');
+  for (let i = 1; i <= 8; i++) say(c, s, `Report ${i}. ${'x'.repeat(4000)} End ${i}.`);
+  finish(c, s, 'That is all.\n[task: done]'); await idle(c, s);
+  const kept = reads.at(-1).earlierReplies;
+  assert.ok(kept.join('').length <= 12000 && kept.length < 8);
+  assert.ok(kept.at(-1).startsWith('Report 8.') && kept.at(-1).endsWith('End 8.') && kept[0].startsWith(`Report ${9 - kept.length}.`));
 });
 
 test('a slow started answer lands before the ended one, and a user edit meanwhile wins', async t => {
