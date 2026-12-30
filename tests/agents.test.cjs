@@ -182,6 +182,34 @@ test('a stop the Secondary model reads stops every bot the chat started, also fr
   complete(bot, chat);
 });
 
+test('a finished or stopped turn does not block an update; a running or unconfirmed one does', async t => {
+  // 2026-12-30, the user: "why does it always say resolve pending message submission… harness has nothing running". A
+  // finished turn keeps its submission (state completed) until the app restarts, and the check took it for one still going out.
+  const { updateBlockedReason } = require('../src/runner.cjs');
+  const { agents, add } = await setup(t);
+  const bot = await add('Idle'), chat = agents.conversation(bot, true);
+  assert.equal(updateBlockedReason(agents), null);
+  await start(bot, chat);
+  assert.match(updateBlockedReason(agents), /Finish or stop the current turn/);
+  complete(bot, chat);
+  await until(() => !bot.busy);
+  assert.equal(updateBlockedReason(agents), null, 'nothing runs once the turn is done');
+
+  // The next message failed before it was sent: a draft kept for retry, as in a chat that never ran a turn.
+  Object.assign(chat, { status: 'failed', pendingMessage: { content: [{ type: 'text', text: 'Keep this draft' }], error: 'Not available.' } });
+  assert.equal(updateBlockedReason(agents), null);
+  Object.assign(chat, { status: 'completed', pendingMessage: null });
+
+  await start(bot, chat);
+  await agents.stop(chat.id);
+  bot.notification({ method: 'turn/completed', params: { threadId: chat.threadId, turn: { id: chat.turnId, status: 'interrupted' } } });
+  await until(() => !bot.busy && !bot.stopping.size);
+  assert.equal(updateBlockedReason(agents), null, 'nor once it was stopped');
+
+  chat.submission.state = 'unconfirmed';
+  assert.match(updateBlockedReason(agents), /pending message submission/, 'a message that may still have gone out keeps blocking');
+});
+
 test('a direct-task router usage limit pauses before any fallback request', async t => {
   const { agents, add } = await setup(t);
   const bot = await add('Router limit'), chat = agents.conversation(bot, true);

@@ -214,10 +214,12 @@ function updateBlockedReason(agents) {
         controller.cleanupPending?.size || controller.blockedReason())
       return 'Wait for active work or process cleanup to finish before updating.';
     for (const session of controller.data.sessions) {
-      const failedDraft = session.status === 'failed' && session.pendingMessage?.error && !session.submission;
+      // A finished turn keeps its submission until the app restarts; only one that has not ended is still pending.
+      const submission = session.submission?.state === 'completed' ? null : session.submission;
+      const failedDraft = session.status === 'failed' && session.pendingMessage?.error && !submission;
       // Stopped or crashed before sending (cancelled assignments included): restart keeps the draft for retry.
-      const stoppedDraft = session.status === 'interrupted' && !session.submission;
-      if (session.submission || session.queueSending || (session.pendingMessage && !failedDraft && !stoppedDraft))
+      const stoppedDraft = session.status === 'interrupted' && !submission;
+      if (submission || session.queueSending || (session.pendingMessage && !failedDraft && !stoppedDraft))
         return 'Resolve the pending message submission before updating.';
       // Paused messages and saved reports survive restart and cannot start work on their own.
       if (!session.queuePaused && (session.queue?.length || session.items?.some(item => item.pendingReply)))
