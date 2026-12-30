@@ -1259,7 +1259,7 @@ class Controller extends EventEmitter {
     // A message that asks for a stronger model is done by Hub itself: its chat runs it as a tool turn on the strongest Hub
     // model, and no agent is started for it (agent tools are refused for that turn, see bridgeTool and helperToolCall).
     // Hub's Secondary model reads its messages first (2026-11-06, the user): a stop stops Hub and the bots it started
-    // (stopFromHub); "higher", "more", "max" or a stronger model runs that tool turn; a named effort is Hub's (Low or
+    // (stopFromMessage); "higher", "more", "max" or a stronger model runs that tool turn; a named effort is Hub's (Low or
     // Medium). Hub counts as busy meanwhile, so another message queues (and is read there, readQueued). Without a read (no
     // Secondary model, or it failed), Hub's words decide as before.
     const hubReads = this.isCoordinator() && !visualize && !agentReply && !routineRun && !wikiTaskId && !this.planPreset() && !agentResult && !agentMail && !session.group && !!this.secondaryPick();
@@ -1282,7 +1282,7 @@ class Controller extends EventEmitter {
         return { stopped: true };
       }
       if (hubRead) this.suggestDrop(session, hubRead.drop);
-      if (hubRead?.stop) return this.stopFromHub(session, { text, images, fileMessage, read: hubRead });
+      if (hubRead?.stop) return this.stopFromMessage(session, { text, images, fileMessage, read: hubRead });
     }
     // The effort it read (or held the message with), null for none; undefined when nothing read it, so the words decide.
     const hubAsked = !this.isCoordinator() ? undefined : hubRead ? hubRead.effort : triaged ? hubEffort ?? null : undefined;

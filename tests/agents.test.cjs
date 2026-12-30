@@ -141,6 +141,47 @@ test('a direct answer closes its tracked task, starts no worker turn and frees t
   assert.equal(chat.items.at(-1).text, 'Yes.');
 });
 
+test('a stop the Secondary model reads stops every bot the chat started, also from earlier turns, and says what stopped', async t => {
+  // 2026-12-30, the user: "secondary model hastily stops the main bot but not really and not everything". It ended only
+  // the running turn and the bots that turn had started; two from earlier turns went on while it said "Stopped."
+  const { agents, add, addWorker } = await setup(t);
+  const bot = await add('Lead'), chat = agents.conversation(bot, true);
+  const helper = await addWorker('Helper');
+  bot.smartRouter.complete = async request => ({ decision: request.schema?.properties?.kind
+    ? { kind: 'pass', text: '', stop: JSON.parse(request.prompt).message === 'stop', effort: 'none', when: 'now', deliver: 'now', drop: [] }
+    : { verdict: 'accept', findings: [] } });
+  const interrupts = c => c.client.calls.filter(call => call.method === 'turn/interrupt').length;
+
+  await start(bot, chat);
+  const job = agents.delegate(bot, chat, helper.agentId, 'Draw the lamps.');
+  await until(() => helper.activeTurns.has(job.sessionId));
+  complete(bot, chat);
+  await until(() => !bot.busy);
+  await start(bot, chat); // a later turn, which did not start the helper
+  await bot.send({ id: chat.id, text: 'stop', mode: 'terra-light', task: 'off' });
+  await until(() => chat.items.at(-1).quickReply);
+  assert.equal(chat.items.at(-1).text, 'Stopped, along with Helper.');
+  assert.equal(chat.items.findLast(item => item.type === 'userMessage').content[0].text, 'stop');
+  assert.deepEqual([interrupts(bot), interrupts(helper)], [1, 1]);
+  assert.deepEqual([chat.queue.every(message => message.agentReply), chat.queuePaused], [true, true], 'only the helper’s own result waits, as after the Stop button');
+  assert.equal(helper.session(job.sessionId).delegation.cancelled, true);
+  const turns = () => bot.client.calls.filter(call => call.method === 'turn/start').length, before = turns();
+  complete(bot, chat); complete(helper, helper.session(job.sessionId));
+  await until(() => !bot.busy && !helper.busy);
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(turns(), before, 'nothing starts again by itself');
+
+  // A stop that fails says so instead of "Stopped."
+  await start(bot, chat);
+  const stop = agents.stop;
+  agents.stop = async () => { throw new Error('The disk is full.'); };
+  await bot.send({ id: chat.id, text: 'stop', mode: 'terra-light', task: 'off' });
+  await until(() => chat.items.at(-1).quickReply && chat.items.at(-1).text !== 'Stopped, along with Helper.');
+  agents.stop = stop;
+  assert.match(chat.items.at(-1).text, /^Not everything stopped: The disk is full\. Use the Stop button/);
+  complete(bot, chat);
+});
+
 test('a direct-task router usage limit pauses before any fallback request', async t => {
   const { agents, add } = await setup(t);
   const bot = await add('Router limit'), chat = agents.conversation(bot, true);

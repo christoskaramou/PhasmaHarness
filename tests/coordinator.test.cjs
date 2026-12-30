@@ -3164,7 +3164,7 @@ test('Hub’s Secondary model reads its messages: efforts follow the read, a sto
   reads['stop everything'] = { stop: true };
   await send('stop everything');
   await until(() => worker.client.calls.some(call => call.method === 'turn/interrupt'));
-  await until(() => session.items.some(item => /^Stopped.*1 assignment it started\.$/.test(item.text || '')));
+  await until(() => session.items.some(item => /^Stopped(, along with)? Worker\.$/.test(item.text || '')));
 
   // "Higher" (or a stronger model) runs Hub's own redo turn at its highest Hub effort; no agent starts for it.
   await until(() => !hub.busy);
