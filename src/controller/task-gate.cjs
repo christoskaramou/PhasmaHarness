@@ -9,7 +9,7 @@ const { TAG: PROCESS_TAG, Watch, stopLeftovers, stopLeftoversAsync, spawnOwned, 
 const { CHECKER: PHASMA_GAME_CHECKS, restoreMcpOptIn } = require('../phasma-game-checks.cjs');
 const { FINAL, OUTPUT_CAP, canProposeWiki, capStream, childBlocksClear, confirmTermination, correctionText, repairText, createTask, gateOutcome, hasProjectWiki, identityFromProbe, lookupState, parentExitReaps, parseChecklist, resolveCitations, shouldTrack, summaryLine, validateChecks } = require('../tasks.cjs');
 const { accessMode, treeEntries } = require('./shared.cjs');
-const { stripTaskStatus } = require('../routing/task-state.cjs');
+const { readTaskStatus, stripTaskStatus } = require('../routing/task-state.cjs');
 
 // A Windows process's creation time (or nothing when it is gone), which tells this instance of a pid from a later reuse.
 const identityProbe = pid => ['-NoProfile', '-NonInteractive', '-Command',
@@ -417,15 +417,60 @@ const taskGate = {
   // skills/test-pool) runs in the background, so no reply waits for it. Only after Full-access turns, where the bot could
   // already run anything: after a Workspace turn the catalog and its scripts may be the bot's own, and Harness would run
   // them outside the sandbox. Gap, as with the old global Stop hooks: what a Workspace bot wrote earlier still runs on the
-  // next Full-access turn in that repository. Cursor bots still run the user's own Stop hook.
+  // next Full-access turn in that repository. Cursor bots too (2027-01-01: their global Stop hook is gone); where one is
+  // still installed, the script's change tracking leaves the second run nothing to check.
   testPoolAfterTurn(session) {
     if (!this.testPoolDue?.delete(session.id))
       return;
 
-    const trusted = session.access === 'danger-full-access' && session.activeProvider !== 'cursor' && !this.isCoordinator();
-    const root = trusted ? poolRoot(session.workspace) : null;
-    if (root)
-      this.startTestPool(root, session);
+    if (session.access !== 'danger-full-access' || this.isCoordinator())
+      return;
+
+    const root = poolRoot(session.workspace);
+    const pool = root ? this.startTestPool(root, session) : null;
+    this.setupAfterTurn(session, pool).catch(error => this.log?.warn('Project setup did not start', { message: error.message }));
+  },
+
+  // Once per project (2027-01-01, the user: automatic like the rest of Harness, for every provider): after the first
+  // Full-access turn that changed files, the bot gets the setup skill, which puts the project's quick checks in the test
+  // pool. From then on testPoolAfterTurn runs them. Not in an untrusted folder (a cloned project cannot steer a bot before
+  // the user has looked at it), nor a worktree or submodule (.git is a file there; the main folder has its own setup).
+  // ponytail: once per folder, ever; /setup runs it again. Key on the manifests if projects outgrow their first setup.
+  async setupAfterTurn(session, pool) {
+    const root = poolRoot(session.workspace, '.git');
+    if (!root || this.executionContext || session.group || session.groupChatId || !fs.statSync(path.join(root, '.git')).isDirectory() ||
+        !this.workspaceTrusted(session.workspace))
+      return;
+
+    const owner = this.trustOwner();
+    const done = owner.data.projectSetups ||= {};
+    const key = process.platform === 'win32' ? fs.realpathSync(root).toLowerCase() : fs.realpathSync(root);
+    const latest = () => session.items.findLast(item => item.type !== 'notice');
+    const last = latest();
+    const reply = session.items.findLast(item => item.type === 'agentMessage' && item.phase !== 'commentary');
+    // A bot that just asked the user something waits for the answer, not for this.
+    if (done[key] || readTaskStatus(reply?.text).status === 'needs-input')
+      return;
+
+    await pool;
+    await Promise.all([...(this.snapshotsPending?.values() || [])]);
+    // Anything that stands in the way now leaves it due for the next turn.
+    if (done[key] || !session.snapshots?.at(-1)?.changed || latest() !== last || this.busy || session.pendingMessage || session.queue?.length ||
+        session.archived || !this.data.sessions.includes(session) || session.access !== 'danger-full-access' || this.testPoolsClosed || this.agents?.closing ||
+        this.agents?.backgroundQuota(this, session, session.routes?.at(-1)))
+      return;
+
+    done[key] = { at: Date.now() };
+    owner.save();
+    try {
+      await this.send({ id: session.id, text: `Set up ${path.basename(root)} for its bots (automatic, once per project).`,
+        contextText: this.skillNote(session, 'setup', 'Harness started this by itself after the first change in this project; the user is not waiting for it.'),
+        routineRun: { id: 'setup', name: 'Setup', occurrenceId: randomUUID() } });
+    } catch (error) {
+      delete done[key];
+      owner.save();
+      throw error;
+    }
   },
 
   startTestPool(root, session) {

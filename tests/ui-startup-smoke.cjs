@@ -3331,7 +3331,7 @@ app.whenReady().then(async () => {
   delete oldConversation.goal;
   await window.webContents.executeJavaScript('applyState(' + JSON.stringify(agents.snapshot()) + '); true');
   assert.equal((await goalBar()).hidden, true);
-  const commandNames =['/help', '/compact', '/clear', '/stop', '/restart', '/agents', '/settings', '/context', '/usage', '/model', '/effort', '/access', '/switch', '/export', '/status', '/undo', '/suggestion', '/wiki', '/tldr', '/advisor', '/goal', '/review', '/visualize'];
+  const commandNames =['/help', '/compact', '/clear', '/stop', '/restart', '/agents', '/settings', '/context', '/usage', '/model', '/effort', '/access', '/switch', '/export', '/status', '/undo', '/suggestion', '/wiki', '/tldr', '/advisor', '/goal', '/review', '/validate', '/setup', '/visualize'];
   const sentBeforeCommands = sent.length;
   let previewsBeforeCommands = previews;
   const typeCommand = text => window.webContents.executeJavaScript(`(() => {
@@ -3361,7 +3361,7 @@ app.whenReady().then(async () => {
   assert.equal(previews, previewsBeforeCommands + 1, 'text naming no command is previewed as a message');
   previewsBeforeCommands = previews;
   assert.deepEqual(await typeCommand('/'), commandNames, 'removing a prefix restores all commands');
-  assert.deepEqual(await typeCommand('/se'), ['/settings']);
+  assert.deepEqual(await typeCommand('/se'), ['/settings', '/setup']);
   await commandKey('Enter');
   // 2026-11-13, the user: Enter on a partial command only completes it; Enter on the full one runs it.
   assert.equal(await window.webContents.executeJavaScript('document.querySelector("#prompt").value'), '/settings');
@@ -3941,6 +3941,14 @@ app.whenReady().then(async () => {
   for (let i = 0; i < 100 && sent.length === sentBeforeCommands; i++) await new Promise(resolve => setTimeout(resolve, 10));
   assert.equal(sent.length, sentBeforeCommands + 1, 'an unknown slash command is sent as a message');
   assert.match(JSON.stringify(sent.at(-1)), /\/not-a-command and some text/);
+  // 2027-01-01, the user: /validate and /setup go to the bot as ordinary messages (the runner adds the skill).
+  await submit('/validate quick');
+  await until(() => sent.length === sentBeforeCommands + 2, '/validate is sent to the bot');
+  assert.deepEqual([sent.at(-1).id, sent.at(-1).text], [await window.webContents.executeJavaScript('selectedId'), '/validate quick']);
+  await submit('/setup');
+  await until(() => sent.length === sentBeforeCommands + 3, '/setup is sent to the bot');
+  assert.equal(sent.at(-1).text, '/setup');
+  assert.equal(await window.webContents.executeJavaScript('document.querySelector("#prompt").value'), '');
   console.log('Slash commands, selected-agent targeting and confirmed clear passed');
   // Right-click Clear chat works for another bot without switching chats or touching the open draft, disables when
   // a bot has no conversation yet, and clears the selected bot's draft when targeting it.

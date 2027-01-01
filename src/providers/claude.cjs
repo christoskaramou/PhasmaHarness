@@ -26,18 +26,22 @@ const ASK_NOTE = '\nHarness access: tool calls outside the pre-approved set wait
 const BACKGROUND_NOTE = '\nBackground work: after starting a background command or task, end your turn; its completion wakes you with a turn of its own. Never wait for it in the foreground (sleep loops, polling a file or log): the user\'s messages cannot reach you until that command ends. A subagent instead finishes its task before it reports.';
 
 // Bots get Harness's rules and skills, not the user's personal Claude Code setup: user settings (their hooks,
-// permissions, skills and subagents), the home CLAUDE.md and auto-memory stay out, and every plugin is off.
+// permissions, skills and subagents), the home CLAUDE.md and auto-memory stay out, and every plugin not in BOT_PLUGINS is off.
 // The workspace's own CLAUDE.md files load as they do outside Harness; project settings/hooks and MCP servers remain available.
-function withoutPersonalSetup() {
+// BOT_PLUGINS (2027-01-01, the user) load while they are installed and on in Claude Code itself. Not clangd-lsp: one clangd
+// per bot took 3.2 GB in PhasmaEngine. ponytail: a fixed list; make it a setting when it needs changing often.
+const BOT_PLUGINS = ['egm@egm', 'claude-code-setup@claude-plugins-official'];
+function withoutPersonalSetup(botPlugins = false) {
   const home = process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
-  let plugins = {};
+  let plugins = {}, chosen = {};
   try {
     plugins = JSON.parse(fs.readFileSync(path.join(home, 'plugins', 'installed_plugins.json'), 'utf8')).plugins || {};
-  } catch { /* none installed */ }
+    if (botPlugins) chosen = JSON.parse(fs.readFileSync(path.join(home, 'settings.json'), 'utf8')).enabledPlugins || {};
+  } catch { /* none installed, or none turned on */ }
 
   const settings = {
     claudeMdExcludes: [...new Set([path.join(home, 'CLAUDE.md'), path.join(os.homedir(), 'CLAUDE.md')].map(file => file.replace(/\\/g, '/')))],
-    enabledPlugins: Object.fromEntries(Object.keys(plugins).map(id => [id, false])),
+    enabledPlugins: Object.fromEntries(Object.keys(plugins).map(id => [id, BOT_PLUGINS.includes(id) && chosen[id] === true])),
     autoMemoryEnabled: false,
   };
   return ['--setting-sources', 'project,local', '--settings', JSON.stringify(settings)];
@@ -452,7 +456,8 @@ class ClaudeCLI {
     return new Promise((resolve, reject) => {
       if (signal?.aborted) return reject(new Error('Claude stopped.'));
       const args = ['-p', '--verbose', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages', '--model', model,
-        ...withoutPersonalSetup()];
+        // Classifier calls and read-only turns have no Skill tool to use a plugin with.
+        ...withoutPersonalSetup(!schema && access !== 'read-only')];
       const summarized = displaySummaries && summaryModel(this.models.find(m => m.aliases?.includes(model))?.model || model);
       if (summarized) args.push('--thinking-display', 'summarized');
       if (onInput && !schema) args.push('--replay-user-messages');

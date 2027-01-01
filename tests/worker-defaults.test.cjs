@@ -48,7 +48,8 @@ test('a relocated checkout loads full bundled skills without global skill folder
   }
   const withoutPaths = loaded.WORKER_INSTRUCTIONS.replaceAll(root.replace(/\\/g, '/'), '<root>');
   const descriptions = loaded.DEFAULT_SKILLS.map(name => loaded.skillDescription(name, loaded.readSkill(name)));
-  assert.ok(withoutPaths.length - descriptions.join('').length < 3100, 'fixed defaults and index scaffolding have their own budget');
+  // 3200 since the validate and setup entries (2027-01-01).
+  assert.ok(withoutPaths.length - descriptions.join('').length < 3200, 'fixed defaults and index scaffolding have their own budget');
   assert.ok(withoutPaths.length < 3100 + 300 * loaded.DEFAULT_SKILLS.length, 'each skill has its documented description allowance');
   for (const name of loaded.DEFAULT_SKILLS) assert.ok(loaded.skillDescription(name, loaded.readSkill(name)).length <= 300);
   assert.match(loaded.WORKER_INSTRUCTIONS, /caveman: OPT-IN/);
@@ -155,6 +156,39 @@ test('Claude bots leave out the personal setup: user settings, home CLAUDE.md, a
     const mcp = after.slice(0, after.findIndex(arg => arg.startsWith('--')));
     assert.deepEqual(mcp, schema ? ['{"mcpServers":{}}'] : [path.join(config, '.claude.json')], 'workers keep the user MCP servers; classifiers get none');
   }
+});
+
+// 2027-01-01, the user: the plugins added to Claude Code for bots too.
+test('Claude bots load the listed plugins while they are on in Claude Code; classifiers and read-only turns load none', async t => {
+  const fs = require('node:fs'), path = require('node:path');
+  const { claude: config } = personalHome(t);
+  withEnv(t, { CLAUDE_CONFIG_DIR: config });
+  const ids = ['egm@egm', 'claude-code-setup@claude-plugins-official', 'clangd-lsp@claude-plugins-official', 'superpowers@official'];
+  fs.writeFileSync(path.join(config, 'plugins', 'installed_plugins.json'), JSON.stringify({ version: 2, plugins: Object.fromEntries(ids.map(id => [id, [{}]])) }));
+  const cli = new ClaudeCLI();
+  let args;
+  cli.start = values => {
+    args = values;
+    const child = new EventEmitter();
+    child.stdin = new PassThrough(); child.stdout = new PassThrough(); child.stderr = new PassThrough();
+    setImmediate(() => {
+      child.stdout.write(JSON.stringify({ type: 'result', result: 'ok' }) + '\n');
+      child.emit('close', 0);
+    });
+    return child;
+  };
+  const loaded = async (enabledPlugins, options) => {
+    fs.writeFileSync(path.join(config, 'settings.json'), JSON.stringify({ enabledPlugins }));
+    await cli.run({ model: 'test', prompt: 'hello', ...options });
+    const sent = JSON.parse(args[args.indexOf('--settings') + 1]).enabledPlugins;
+    assert.deepEqual(Object.keys(sent), ids, 'every installed plugin is named, so none falls back to on');
+    return ids.filter(id => sent[id]);
+  };
+  const on = Object.fromEntries(ids.map(id => [id, true]));
+  for (const access of ['danger-full-access', 'workspace-write']) assert.deepEqual(await loaded(on, { access }), ids.slice(0, 2), access);
+  assert.deepEqual(await loaded({ ...on, 'egm@egm': false }, { access: 'danger-full-access' }), [ids[1]], 'off in Claude Code is off for bots');
+  assert.deepEqual(await loaded(on, { access: 'read-only' }), []);
+  assert.deepEqual(await loaded(on, { access: 'danger-full-access', schema: { type: 'object' } }), []);
 });
 
 test('Codex bots leave out the personal setup: hooks, plugins, memories, notify, personality and personal skills off, built-in skills kept', t => {

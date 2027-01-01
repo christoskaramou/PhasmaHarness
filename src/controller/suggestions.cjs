@@ -6,6 +6,7 @@ const { EFFORT_ORDER, withinCap } = require('../routing/effort-cap.cjs');
 const { parseAutoEffort, autoStep, effortVariants } = require('../../ui/agent-state.js');
 const { handoff } = require('../providers/claude.cjs');
 const roles = require('../agent-roles.cjs');
+const { readSkill, skillContent } = require('../worker-instructions.cjs');
 const { localStamp } = require('../routine-time.cjs');
 
 const SCHEMA = { type: 'object', properties: { suggestion: { type: 'string' } }, required: ['suggestion'], additionalProperties: false };
@@ -316,6 +317,18 @@ module.exports = {
     this.save();
     this.changed();
     return tldr;
+  },
+
+  // /validate and /setup (2027-01-01, the user) are ordinary messages; the bundled skill of that name goes with them, so
+  // they work with every provider. Bots also use both skills on their own (the skill index in worker-instructions.cjs).
+  commandNote(session, text) {
+    const name = /^\/(validate|setup)(?=\s|$)/i.exec(text.trim())?.[1].toLowerCase();
+    return name ? this.skillNote(session, name, `The user typed /${name}. Text after it is the scope.`) : '';
+  },
+
+  skillNote(session, name, why) {
+    const { body } = skillContent(readSkill(name, this.skillDirectories(session)));
+    return `<harness-skill name="${name}">\n${why} Follow this skill now.\n\n${body.trim()}\n</harness-skill>\n\n`;
   },
 
   async visualize(id, prompt = '', options = {}) {

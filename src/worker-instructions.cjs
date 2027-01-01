@@ -10,6 +10,8 @@ const SKILLS = {
   rtk: 'RTK usage details',
   caveman: 'OPT-IN ultra-compressed replies; use only when the user asks for caveman mode or fewer words',
   'test-pool': 'after a fix or task, add its regression test to .testpool; handle "Test pool:" failure reports',
+  validate: 'after changing code, run the project\'s quick checks and fix what broke; /validate only reports',
+  setup: 'put a project\'s quick checks in the test pool and find broken or missing bot setup; /setup',
 };
 const DEFAULT_SKILLS = Object.keys(SKILLS);
 const skillDir = name => path.resolve(__dirname, '..', 'skills', name);

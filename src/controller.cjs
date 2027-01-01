@@ -1381,7 +1381,9 @@ class Controller extends EventEmitter {
       + (!agentReply && !routineRun && !agentMail && !agentResult ? taskListNote(session.taskList, '\n\n') : '')
       // Files the user put back with /undo since the bot's last turn.
       + this.takeUndoNote(session)
-      + (spoken ? SPOKEN_NOTE : '');
+      + (spoken ? SPOKEN_NOTE : '')
+      // The user's own request, so /validate and /setup also work through Hub.
+      + (!agentReply ? this.commandNote(session, routingText) : '');
     session.pendingMessage = {
       contextText: effortNote + contextText,
       id: clientId, clientId, type: 'userMessage', pending: true, createdAt: Date.now(),
@@ -2276,7 +2278,7 @@ class Controller extends EventEmitter {
           this.changed();
         };
         const sent = this.forModel(session, session.routes?.at(-1), message.text, message.images);
-        await this.liveInput({ ...message, ...sent, text: timeNote() + (message.spoken ? SPOKEN_NOTE : '') + this.stepNote(session, message) + sent.text }, { steer: action === 'steer' && !!this.liveInputCaps?.liveSteer, written });
+        await this.liveInput({ ...message, ...sent, text: timeNote() + (message.spoken ? SPOKEN_NOTE : '') + this.commandNote(session, sent.text) + this.stepNote(session, message) + sent.text }, { steer: action === 'steer' && !!this.liveInputCaps?.liveSteer, written });
         this.recordLiveMessage(session, message, activeTask);
         delete session.items.find(entry => entry.clientId === message.id)?.pendingDelivery;
       } else if (action === 'steer' && session.activeProvider === 'claude-cli' && !this.isCoordinator()) {
@@ -2290,7 +2292,7 @@ class Controller extends EventEmitter {
         const sent = this.forModel(session, session.routes?.at(-1), message.text, message.images);
         await this.client.call('turn/steer', {
           threadId: session.threadId, expectedTurnId: turnId, clientUserMessageId: message.id,
-          input: [{ type: 'text', text: timeNote() + (message.spoken ? SPOKEN_NOTE : '') + this.stepNote(session, message) + sent.text, text_elements: [] }, ...sent.images.map(url => ({ type: 'image', url }))],
+          input: [{ type: 'text', text: timeNote() + (message.spoken ? SPOKEN_NOTE : '') + this.commandNote(session, sent.text) + this.stepNote(session, message) + sent.text, text_elements: [] }, ...sent.images.map(url => ({ type: 'image', url }))],
         });
         if (!session.items.some(i => i.clientId === message.id)) {
           session.items.push({

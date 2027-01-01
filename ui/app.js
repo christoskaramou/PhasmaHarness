@@ -5155,7 +5155,7 @@ function renderMessages(session, { scroll = true } = {}) {
     const routeIndex = routeIndices.get(session);
     const messageKey = item.clientId || item.id;
     const selected = item.type === 'userMessage' && messageKey !== undefined ? routeIndex.routeByMessageId.get(messageKey) || null : null;
-    const routine = item.routineRun?.id === 'test-pool' ? 'Test pool' : 'Routine · ' + item.routineRun?.name;
+    const routine = ['test-pool', 'setup'].includes(item.routineRun?.id) ? item.routineRun.name : 'Routine · ' + item.routineRun?.name;
     const who = item.type === 'userMessage' ? item.routineRun ? routine : 'You' : writer(item, session, routeIndex);
     // A comparison's batch report is replaced by its comparison card.
     const batch = item.hubBatch && !item.comparisonId && fleetState?.batchReports?.[item.hubBatch.id];
@@ -5626,6 +5626,17 @@ async function clearConversation(targetAgentId = null) {
   clearDrafts();
   if (viewingCleared) { renderImages(); updatePreview(); }
 }
+// Sent as an ordinary message; the runner adds the skill of that name (commandNote), so it queues and works with every provider.
+async function sendSkillCommand(name, scope) {
+  if (readOnlyNote()) throw new Error(readOnlyNote());
+  if (state.coordinator && !currentMode()) throw new Error('Choose a model in the main Bot’s Edit options.');
+  const text = scope ? `/${name} ${scope}` : `/${name}`;
+  if (!selectedId) { await createDraftSession(); clearVisualizeDraft(text); }
+  const id = selectedId;
+  scrollChatToEnd();
+  api.send({ id, text, mode: currentMode(), task: 'on' }).catch(error => restoreDraft(id, text, [], error));
+}
+
 const COMMANDS = {
   help: { description: 'Show available commands.', run: () => $('#commands-dialog').showModal() },
   compact: { description: 'Compact model context; keep the visible chat. Codex and Claude only.', run: () => {
@@ -5695,6 +5706,10 @@ const COMMANDS = {
     backgroundCommand('review', text, 'Starting the review…',
       api.requestReview(selectedId, text || ''), result => notify(`${result.reviewer} is reviewing the changes; its report will appear in this chat.`));
   } },
+  validate: { args: 'optional', description: 'Run this project’s own checks and report, without fixing anything: /validate [quick | full | what to check]. Bots also check their own changes.',
+    run: scope => sendSkillCommand('validate', scope) },
+  setup: { args: 'optional', description: 'Put this project’s quick checks in its automatic tests and list what its bots are missing: /setup [focus]. Harness runs it once per project by itself.',
+    run: focus => sendSkillCommand('setup', focus) },
   visualize: {
     args: 'optional',
     description: 'Create visual explanation image(s): /visualize [what to explain]. Prompts to pick another model if this one cannot create images.',

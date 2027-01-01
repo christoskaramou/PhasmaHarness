@@ -8,6 +8,7 @@ The repo contains these skills. Workers get a short defaults block and an index 
 - workflow: existing Harness/global instructions made repository-owned.
 - rtk: instructions for the RTK executable bundled in ../tools/bin (see ../tools/manifest.json).
 - test-pool: one regression test per solved problem in the project's .testpool/catalog.json; scripts/testpool.cjs picks tests after each reply (path rules + Jev) and runs them from a Stop hook. scripts/install.cjs installs the skill and hooks globally for Claude Code, Codex and Cursor.
+- validate and setup (2027-01-01): provider-neutral. Bots use validate on their own after changing code; Harness starts setup once per project (src/controller/task-gate.cjs `setupAfterTurn`). `/validate` and `/setup` send the skill text with the message (src/controller/suggestions.cjs `commandNote`).
 
 Existing project_context and Jev implementations stay in src/workspace and src/providers. No stale PE-only skill paths or duplicate router. Unrelated global plugins are not installed. Preserve skills/ in app archives.
 

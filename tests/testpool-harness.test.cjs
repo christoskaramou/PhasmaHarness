@@ -36,7 +36,7 @@ function repo() {
 function controller(fields = {}) {
   const sent = [];
   return { ...gate, testPoolDue: new Set(), isCoordinator: () => false, executionContext: false, smartRouter: null,
-    log: { warn() {} }, changed() {}, send: async message => { sent.push(message); }, sent, ...fields };
+    log: { warn() {} }, changed() {}, setupAfterTurn: async () => {}, send: async message => { sent.push(message); }, sent, ...fields };
 }
 
 const chat = (root, access = 'danger-full-access') => ({ id: 'chat', access, workspace: root,
@@ -97,7 +97,7 @@ test('a job’s failing pool only shows as a notice: its result already went bac
   assert.equal(session.noticeExpiresAt, null, 'a failure stays until the next run');
 });
 
-test('the pool runs after Full-access turns only, not after Read-only, Workspace, Cursor or Main Bot turns', () => {
+test('the pool runs after Full-access turns of every provider, not after Read-only, Workspace or Main Bot turns', () => {
   const root = repo();
   const runs = [];
   const turn = (session, fields = {}) => {
@@ -110,10 +110,10 @@ test('the pool runs after Full-access turns only, not after Read-only, Workspace
   turn(chat(path.join(root, '.testpool')));
   turn(chat(root, 'read-only'));
   turn(chat(root, 'workspace-write'));
-  turn({ ...chat(root), activeProvider: 'cursor' });
+  for (const activeProvider of ['codex', 'claude-cli', 'cursor', 'muse', 'antigravity', 'deepseek']) turn({ ...chat(root), activeProvider });
   turn(chat(root), { isCoordinator: () => true });
   turn(chat(os.tmpdir()));
-  assert.deepEqual(runs, [root, root], 'once per settled turn, found from a subfolder, only where the bot could already run anything');
+  assert.deepEqual(runs, Array(8).fill(root), 'once per settled turn, found from a subfolder, only where the bot could already run anything');
 });
 
 test('pooled tests get neither Harness’s Electron-as-Node switch nor its Jev key', async () => {
@@ -238,4 +238,82 @@ test('pool serialization keeps every waiting chat and treats Windows case aliase
   assert.equal(calls[2][0], 'third');
   releases.shift()(); await pending;
   assert.equal(calls.length, 3);
+});
+
+// 2027-01-01, the user: setup and validation run by themselves, for every provider.
+function setupBot(root, fields = {}) {
+  const data = { sessions: [] }, warnings = [];
+  const bot = controller({ data, saved: 0, save() { this.saved++; }, log: { warn: (...args) => warnings.push(args) }, warnings,
+    trustOwner() { return this; }, workspaceTrusted: () => true, startTestPool: () => null,
+    skillNote: (_session, name, why) => `<skill ${name}> ${why}`, ...fields });
+  bot.setupAfterTurn = gate.setupAfterTurn;
+  const open = (overrides = {}) => {
+    const session = { ...chat(root), snapshots: [{ changed: true }], ...overrides };
+    data.sessions.push(session);
+    return session;
+  };
+  const settle = async session => {
+    const started = [];
+    const run = bot.setupAfterTurn;
+    bot.setupAfterTurn = (...args) => { const done = run.apply(bot, args); started.push(done); return done; };
+    bot.testPoolDue.add(session.id);
+    bot.testPoolAfterTurn(session);
+    bot.setupAfterTurn = run;
+    await Promise.allSettled(started);
+  };
+  return { bot, open, settle, warnings };
+}
+
+test('the first change in a project starts its setup once, whatever the provider', async () => {
+  for (const activeProvider of ['codex', 'claude-cli', 'cursor', 'muse', 'antigravity', 'deepseek', 'openrouter']) {
+    const root = repo(), { bot, open, settle } = setupBot(root);
+    await settle(open({ activeProvider }));
+    assert.equal(bot.sent.length, 1, activeProvider);
+    assert.deepEqual([bot.sent[0].id, bot.sent[0].routineRun.id, bot.sent[0].routineRun.name], ['chat', 'setup', 'Setup'], 'not the user\'s own turn');
+    assert.match(bot.sent[0].contextText, /^<skill setup> Harness started this by itself/);
+    assert.ok(bot.saved > 0, 'remembered across restarts');
+    await settle(open({ id: 'second', workspace: path.join(root, '.testpool') }));
+    assert.equal(bot.sent.length, 1, 'once per project, a subfolder included');
+  }
+});
+
+test('setup waits for a turn that changed files and left nothing in its way, and stays due until then', async () => {
+  const root = repo(), { bot, open, settle, warnings } = setupBot(root);
+  const question = [{ type: 'agentMessage', phase: 'final_answer', text: 'Which one?\n\n[task: needs-input]' }];
+  const held = [['nothing changed', { snapshots: [{ changed: false }] }], ['no snapshot', { snapshots: [] }], ['a question is open', { items: question }],
+    ['a queued message', { queue: [{}] }], ['a group chat', { group: {} }], ['Workspace access', { access: 'workspace-write' }], ['archived', { archived: true }]];
+  for (const [why, overrides] of held) {
+    await settle(open(overrides));
+    assert.deepEqual(bot.sent, [], why);
+  }
+  for (const [why, fields] of [['untrusted folder', { workspaceTrusted: () => false }], ['a job', { executionContext: true }], ['the Main Bot', { isCoordinator: () => true }],
+    ['usage limit', { agents: { backgroundQuota: () => ({ reason: 'paused' }) } }], ['another turn', { busy: 'other' }]]) {
+    const before = Object.fromEntries(Object.keys(fields).map(key => [key, bot[key]]));
+    Object.assign(bot, fields);
+    await settle(open());
+    Object.assign(bot, before);
+    assert.deepEqual(bot.sent, [], why);
+  }
+  // A test pool failure goes to the bot first; the project's setup comes after a later turn.
+  const busyAfterPool = open();
+  bot.startTestPool = async () => { await null; busyAfterPool.items.push({ type: 'userMessage' }); };
+  await settle(busyAfterPool);
+  assert.deepEqual(bot.sent, []);
+  bot.startTestPool = async (_root, session) => { session.items.push({ type: 'notice', localOnly: true, bellOnly: true }); };
+  const send = bot.send;
+  bot.send = async () => { throw new Error('no provider connected'); };
+  await settle(open());
+  assert.match(warnings.at(-1)[1].message, /no provider connected/);
+  bot.send = send;
+  await settle(open());
+  assert.equal(bot.sent.length, 1, 'a passing pool\'s notice does not hold it back, and a failed start is tried again');
+});
+
+test('a worktree or submodule is not set up on its own', async () => {
+  const root = repo(), tree = `${root}-tree`;
+  made.push(tree);
+  git(root, 'worktree', 'add', '-q', tree);
+  const { bot, open, settle } = setupBot(tree);
+  await settle(open());
+  assert.deepEqual(bot.sent, []);
 });

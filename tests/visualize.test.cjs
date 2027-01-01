@@ -771,3 +771,72 @@ test('Antigravity empty generate_image output resolves brain-dir files and trail
   assert.equal(snapItem.hasImage, true);
   assert.equal(controller.image(chat.id, 'img:dot1', 0), `data:image/png;base64,${PNG_B64}`);
 });
+
+// 2027-01-01, the user: /validate and /setup for every project and provider.
+test('/validate and /setup carry their skill to the model, also into a running turn, and the chat shows only what was typed', async t => {
+  const { controller, fake } = await createController(t);
+  const session = controller.create();
+  const send = text => controller.send({ id: session.id, text, mode: 'codex:gpt-5.6-sol:medium', task: 'off' });
+  const shown = () => session.items.filter(item => item.type === 'userMessage').at(-1).content[0].text;
+
+  await send('/validate quick');
+  assert.match(fake.turnStarts[0].input[0].text, /<harness-skill name="validate">[\s\S]*Do not fix, commit[\s\S]*<\/harness-skill>[\s\S]*\/validate quick$/);
+
+  const live = [];
+  Object.assign(controller, { liveInput: async message => { live.push(message.text); }, liveInputCaps: { liveQueue: true, liveSteer: true } });
+  await send('/validate');
+  await controller.queuedMessage(session.id, session.queue[0].id, 'steer');
+  assert.equal(live.length, 1);
+  assert.match(live[0], /<harness-skill name="validate">[\s\S]*\/validate$/, 'a message sent into a running turn has them too');
+  controller.liveInput = null;
+
+  emitCodexCompleted(fake, session.threadId, 'turn-1', 'All checks passed.');
+  assert.ok(!session.items.filter(item => item.type === 'userMessage').some(item => item.content[0].text.includes('<harness-skill')));
+  await send('/setup MCP servers');
+  assert.match(fake.turnStarts.at(-1).input[0].text, /<harness-skill name="setup">[\s\S]*without stopping to ask[\s\S]*\/setup MCP servers$/);
+  assert.doesNotMatch(fake.turnStarts.at(-1).input[0].text, /\ndescription: /, 'the skill body only');
+  emitCodexCompleted(fake, session.threadId, `turn-${fake.seq}`, 'Set up.');
+  for (const text of ['/validated already?', 'run /validate later', '/setups']) {
+    await send(text);
+    assert.doesNotMatch(fake.turnStarts.at(-1).input[0].text, /<harness-skill/, text);
+    assert.equal(shown(), text);
+    emitCodexCompleted(fake, session.threadId, `turn-${fake.seq}`, 'ok');
+  }
+});
+
+// 2027-01-01, the user: nothing to type. The real controller and real file snapshots; only the model is a stand-in.
+test('the first turn that changes a project starts its setup by itself, once', async t => {
+  const { controller, fake, workspace } = await createController(t);
+  const git = (...args) => assert.equal(require('node:child_process').spawnSync('git', args, { cwd: workspace }).status, 0, args.join(' '));
+  git('init', '-q'); git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+  fs.writeFileSync(path.join(workspace, 'a.js'), '1\n');
+  git('add', '.'); git('commit', '-qm', 'init');
+  controller.fileSnapshots = true;
+  controller.data.settings.mode = 'codex:gpt-5.6-sol:medium'; // the bot's own model; nothing is routed here
+  const session = controller.create(workspace, 'danger-full-access');
+  const turn = async (text, change) => {
+    await controller.send({ id: session.id, text, mode: 'codex:gpt-5.6-sol:medium', task: 'off' });
+    if (change) fs.writeFileSync(path.join(workspace, 'a.js'), change);
+    emitCodexCompleted(fake, session.threadId, `turn-${fake.seq}`, 'Done.\n\n[task: done]');
+  };
+  const quiet = async () => {
+    for (let i = 0; i < 40; i++) await new Promise(resolve => setTimeout(resolve, 25));
+  };
+  await turn('What does a.js do?');
+  await quiet();
+  assert.equal(fake.turnStarts.length, 1, 'a question starts nothing');
+
+  await turn('Change a.js', '2\n');
+  for (let i = 0; i < 400 && fake.turnStarts.length < 3; i++) await new Promise(resolve => setTimeout(resolve, 25));
+  assert.equal(fake.turnStarts.length, 3, 'the setup started without a message from the user');
+  assert.match(fake.turnStarts[2].input[0].text, /<harness-skill name="setup">\nHarness started this by itself[\s\S]*## 2\. Do now[\s\S]*Set up ws for its bots/);
+  const message = session.items.filter(item => item.type === 'userMessage').at(-1) || session.pendingMessage;
+  assert.equal(message.routineRun.name, 'Setup');
+  assert.ok(!message.content[0].text.includes('<harness-skill'), 'the chat shows one plain line');
+
+  fs.writeFileSync(path.join(workspace, 'a.js'), '3\n');
+  emitCodexCompleted(fake, session.threadId, `turn-${fake.seq}`, 'Set up.\n\n[task: done]');
+  await turn('Change it again', '4\n');
+  await quiet();
+  assert.equal(fake.turnStarts.length, 4, 'neither its own changes nor later ones start it again');
+});
